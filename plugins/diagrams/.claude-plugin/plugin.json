@@ -1,0 +1,9 @@
+{
+  "name": "diagrams",
+  "version": "1.0.0",
+  "description": "Create, update, and validate AWS, Azure, and cross-cloud draw.io (.drawio) architecture diagrams with official cloud icons, zones, colour-coded flow legs, and an automated house-style validator.",
+  "author": {
+    "name": "Sal Belal"
+  },
+  "repository": "https://github.com/sbelal/agent-marketplace"
+}

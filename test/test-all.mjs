@@ -1579,6 +1579,7 @@ summary: >
   fs.mkdirSync(path.join(masterTeamWs, '.agents', 'rules', 'memory'), { recursive: true });
   const masterTeamRepo = addTeamRepository('master-org', 'https://github.com/org/master-org.git', 'Master Org', masterTeamWs);
   execFileSync('git', ['init', '-b', 'master'], { cwd: masterTeamRepo.dir, stdio: 'ignore' });
+  execFileSync('git', ['symbolic-ref', 'HEAD', 'refs/heads/master'], { cwd: masterTeamRepo.dir, stdio: 'ignore' });
   execFileSync('git', ['config', 'user.name', 'Test Agent'], { cwd: masterTeamRepo.dir, stdio: 'ignore' });
   execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: masterTeamRepo.dir, stdio: 'ignore' });
   fs.writeFileSync(path.join(masterTeamRepo.dir, 'README.md'), '# Master Team Repo\n', 'utf8');
@@ -2571,8 +2572,17 @@ Enforce standard conventions.
     const newCasePath = path.join(renameMemDir, 'case-rule.md');
     const oldCaseAlias = path.join(renameMemDir, 'Case-Rule.md');
     fs.writeFileSync(newCasePath, '---\nname: Case-Rule\ndescription: Case test\n---\n# Old\n', 'utf8');
+    let canTestAlias = true;
     try {
       fs.symlinkSync(newCasePath, oldCaseAlias);
+    } catch (err) {
+      if (err.code === 'EPERM') {
+        canTestAlias = false;
+      } else if (err.code !== 'EEXIST') {
+        throw err;
+      }
+    }
+    if (canTestAlias) {
       saveMemoryEntry(renameWs, {
         layer: 'workspace',
         slug: 'case-rule',
@@ -2583,8 +2593,6 @@ Enforce standard conventions.
         howToApply: 'Preserve file'
       });
       assert.equal(fs.existsSync(newCasePath), true, 'Target file must remain intact when oldSlug shares same inode');
-    } catch (err) {
-      if (err.code !== 'EPERM') throw err;
     }
 
     // 3. YAML parser: quoted commas in inline arrays and nested submap block scalars
@@ -3731,6 +3739,279 @@ related: [keep-target-53]
     );
   }
   console.log('  ✔ Passed: Deep plugin audit regression suite verified.\n');
+
+  // ==========================================
+  // TEST 54: Diagrams Plugin (Cross-Platform Manifests, Installer, Template Validation, Synthetic ASAR Lookup & Edge Cases)
+  // ==========================================
+  console.log('Test 54: Diagrams Plugin (Manifests, Installer, Template Validation, Synthetic ASAR Lookup & Edge Cases)...');
+  {
+    const { createRequire } = await import('node:module');
+    const { createHash } = await import('node:crypto');
+    const requireCjs54 = createRequire(import.meta.url);
+    const { getAvailablePlugins, installPlugin } = requireCjs54('../bin/plugin-manager.js');
+
+    const diagramsDir = path.resolve(process.cwd(), 'plugins', 'diagrams');
+    const validatorScript = path.join(diagramsDir, 'scripts', 'validate_drawio.py');
+    const templateDrawio = path.join(diagramsDir, 'references', 'template.drawio');
+    const skillMdPath = path.join(diagramsDir, 'skills', 'architecture-diagram', 'SKILL.md');
+
+    // 54.1 Manifest, catalog & file presence parity
+    for (const rel of [
+      'plugin.manifest.json',
+      'plugin.json',
+      '.claude-plugin/plugin.json',
+      'README.md',
+      'references/icons.md',
+      'references/style-guide.md',
+      'references/template.drawio',
+      'scripts/validate_drawio.py',
+      'skills/architecture-diagram/SKILL.md'
+    ]) {
+      assert.equal(fs.existsSync(path.join(diagramsDir, rel)), true, `plugins/diagrams/${rel} must exist`);
+    }
+
+    const marketplaceJson = JSON.parse(
+      fs.readFileSync(path.resolve(process.cwd(), '.claude-plugin', 'marketplace.json'), 'utf8')
+    );
+    const marketDiagrams = marketplaceJson.plugins.find(p => p.name === 'diagrams');
+    assert.ok(marketDiagrams, '.claude-plugin/marketplace.json must include diagrams');
+    assert.equal(marketDiagrams.source, './plugins/diagrams');
+
+    const available54 = getAvailablePlugins(process.cwd());
+    assert.ok(available54.some(p => p.id === 'diagrams'), 'getAvailablePlugins must discover diagrams');
+
+    // Verify installPlugin copies assets and excludes __pycache__
+    const pycacheDir = path.join(diagramsDir, 'scripts', '__pycache__');
+    const createdPycache = !fs.existsSync(pycacheDir);
+    if (createdPycache) fs.mkdirSync(pycacheDir, { recursive: true });
+    fs.writeFileSync(path.join(pycacheDir, 'dummy.pyc'), 'pyc', 'utf8');
+    const installWs54 = path.join(tempRoot, 'diagrams-install-ws');
+    const installHome54 = path.join(tempRoot, 'diagrams-install-home');
+    fs.mkdirSync(installWs54, { recursive: true });
+    fs.mkdirSync(installHome54, { recursive: true });
+    try {
+      const instRes = installPlugin('diagrams', process.cwd(), 'workspace', installWs54, installHome54);
+      assert.equal(instRes.success, true, 'installPlugin(diagrams) must succeed');
+      assert.equal(
+        fs.existsSync(path.join(instRes.targetPath, 'scripts', 'validate_drawio.py')),
+        true,
+        'Installed diagrams plugin must contain validate_drawio.py'
+      );
+      assert.equal(
+        fs.existsSync(path.join(instRes.targetPath, 'scripts', '__pycache__')),
+        false,
+        'installPlugin must exclude __pycache__ directories'
+      );
+    } finally {
+      if (createdPycache) {
+        fs.rmSync(pycacheDir, { recursive: true, force: true });
+      } else {
+        fs.rmSync(path.join(pycacheDir, 'dummy.pyc'), { force: true });
+      }
+    }
+
+    // 54.2 SKILL.md frontmatter & cross-platform references
+    const skillRaw = fs.readFileSync(skillMdPath, 'utf8');
+    const skillParsed = parseYamlFrontmatter(skillRaw);
+    assert.equal(skillParsed.frontmatter.name, 'architecture-diagram');
+    assert.equal(String(skillParsed.frontmatter['user-invocable']), 'true');
+    for (const token of ['${CLAUDE_PLUGIN_ROOT}', '<plugin-root>', 'style-guide.md', 'icons.md', 'template.drawio', 'validate_drawio.py']) {
+      assert.ok(skillRaw.includes(token), `SKILL.md must reference ${token}`);
+    }
+
+    // Resolve Python 3 binary
+    let pythonCmd = null;
+    for (const candidate of ['python3', 'python']) {
+      const probe = spawnSync(candidate, ['--version'], { encoding: 'utf8' });
+      if (probe.status === 0 && /Python 3\./.test(`${probe.stdout}${probe.stderr}`)) {
+        pythonCmd = candidate;
+        break;
+      }
+    }
+    assert.ok(pythonCmd, 'Python 3 must be available to test validate_drawio.py');
+
+    // 54.3 Structural validation of template.drawio without ASAR
+    const noAsarRun = spawnSync(pythonCmd, [validatorScript, templateDrawio], {
+      env: { ...process.env, DRAWIO_ASAR: path.join(tempRoot, 'missing-app.asar') },
+      encoding: 'utf8'
+    });
+    assert.equal(noAsarRun.status, 0, `validate_drawio.py failed on template.drawio: ${noAsarRun.stdout}\n${noAsarRun.stderr}`);
+    assert.ok(noAsarRun.stdout.includes('25 vertices, 10 edges, 8 icons, 3 zone corner icons'));
+    assert.ok(noAsarRun.stdout.includes('OK'));
+    assert.equal(/\bERROR\b/.test(noAsarRun.stdout), false, 'template.drawio must produce zero errors');
+
+    // 54.4 Synthetic Electron app.asar for full icon & --find verification
+    function buildSyntheticAsar(outPath, filesMap) {
+      const rootTree = { files: {} };
+      const chunks = [];
+      let offset = 0;
+
+      for (const [relPath, content] of Object.entries(filesMap)) {
+        const buf = Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8');
+        const hash = createHash('sha256').update(buf).digest('hex');
+        const parts = relPath.split('/').filter(Boolean);
+        let cur = rootTree;
+        for (let i = 0; i < parts.length - 1; i++) {
+          cur.files[parts[i]] ??= { files: {} };
+          cur = cur.files[parts[i]];
+        }
+        cur.files[parts[parts.length - 1]] = {
+          size: buf.length,
+          offset: String(offset),
+          integrity: { algorithm: 'SHA256', hash }
+        };
+        chunks.push(buf);
+        offset += buf.length;
+      }
+
+      const jsonBuf = Buffer.from(JSON.stringify(rootTree), 'utf8');
+      const alignedLen = (jsonBuf.length + 3) & ~3;
+      const pad = Buffer.alloc(alignedLen - jsonBuf.length, 0);
+      const header = Buffer.alloc(16);
+      header.writeUInt32LE(4, 0);
+      header.writeUInt32LE(8 + alignedLen, 4);
+      header.writeUInt32LE(4 + alignedLen, 8);
+      header.writeUInt32LE(jsonBuf.length, 12);
+      fs.writeFileSync(outPath, Buffer.concat([header, jsonBuf, pad, ...chunks]));
+    }
+
+    const mockAsarPath = path.join(tempRoot, 'mock-app.asar');
+    const lbSvg = '<svg width="64" height="64" viewBox="0 0 64 64"></svg>';
+    buildSyntheticAsar(mockAsarPath, {
+      'drawio/src/main/webapp/stencils/aws4.xml': [
+        '<shapes>',
+        '  <shape name="group_account"/>',
+        '  <shape name="group_vpc"/>',
+        '  <shape name="ecs"/>',
+        '  <shape name="application_load_balancer"/>',
+        '  <shape name="cloud_wan"/>',
+        '  <shape name="network_firewall"/>',
+        '  <shape name="s3"/>',
+        '  <shape name="lambda"/>',
+        '  <shape name="sns"/>',
+        '  <shape name="endpoints"/>',
+        '</shapes>'
+      ].join('\n'),
+      'drawio/src/main/webapp/js/diagramly/sidebar/Sidebar-AWS4.js': [
+        "var comp = 'shape=mxgraph.aws4.resourceIcon;fillColor=#ED7100;';",
+        "var net = 'shape=mxgraph.aws4.resourceIcon;fillColor=#8C4FFF;';",
+        "var gn = 'mxgraph.aws4';",
+        "createVertexTemplateEntry(comp + 'resourceIcon;resIcon=' + gn + '.lambda;foo', 78, 78, '', 'Lambda');",
+        "createVertexTemplateEntry(net + 'endpoints;foo', 78, 78, '', 'Endpoints');"
+      ].join('\n'),
+      'drawio/src/main/webapp/js/diagramly/sidebar/Sidebar-Azure2.js': [
+        "this.addAzure2NetworkingPalette(gn, r, sb, s + 'networking/');",
+        "Sidebar.prototype.addAzure2NetworkingPalette = function() {",
+        "  createVertexTemplateEntry(s + 'Load_Balancers.svg;', 64, 64, '', 'Load Balancers');",
+        "};"
+      ].join('\n'),
+      'drawio/src/main/webapp/img/lib/azure2/general/Subscriptions.svg': '<svg width="13" height="20" viewBox="0 0 13 20"></svg>',
+      'drawio/src/main/webapp/img/lib/azure2/networking/Virtual_Networks.svg': '<svg width="33" height="20" viewBox="0 0 33 20"></svg>',
+      'drawio/src/main/webapp/img/lib/azure2/networking/ExpressRoute_Circuits.svg': '<svg width="64px" height="59px" viewBox="0 0 64 59"></svg>',
+      'drawio/src/main/webapp/img/lib/azure2/networking/Firewalls.svg': '<svg width="64" height="54" viewBox="0 0 64 54"></svg>',
+      'drawio/src/main/webapp/img/lib/azure2/networking/Load_Balancers.svg': lbSvg,
+      'drawio/src/main/webapp/img/lib/azure2/other/Load_Balancers.svg': lbSvg,
+      'drawio/src/main/webapp/img/lib/azure2/containers/Kubernetes_Services.svg': '<svg width="64" height="56" viewBox="0 0 64 56"></svg>'
+    });
+
+    const withAsarRun = spawnSync(pythonCmd, [validatorScript, '--asar', mockAsarPath, templateDrawio], {
+      encoding: 'utf8'
+    });
+    assert.equal(withAsarRun.status, 0, `Template validation with mock ASAR failed: ${withAsarRun.stdout}\n${withAsarRun.stderr}`);
+    assert.equal(/\b(ERROR|WARN)\b/.test(withAsarRun.stdout), false, `template.drawio must have zero errors/warnings with valid ASAR, got:\n${withAsarRun.stdout}`);
+    assert.ok(withAsarRun.stdout.includes('OK'));
+
+    const findRun = spawnSync(pythonCmd, [validatorScript, '--asar', mockAsarPath, '--find', 'lambda', 'load balancer', 'nonexistentxyz'], {
+      encoding: 'utf8'
+    });
+    assert.equal(findRun.status, 0, `--find failed: ${findRun.stdout}\n${findRun.stderr}`);
+    assert.ok(findRun.stdout.includes('resIcon=mxgraph.aws4.lambda'), '--find must print AWS lambda resIcon');
+    assert.ok(findRun.stdout.includes('fillColor=#ED7100'), '--find must print AWS lambda fillColor');
+    assert.ok(findRun.stdout.includes('[service]'), '--find must print [service] kind');
+    assert.ok(findRun.stdout.includes('image=img/lib/azure2/networking/Load_Balancers.svg'), '--find must print Azure Load_Balancers path');
+    assert.ok(findRun.stdout.includes('width=64 height=64'), '--find must print scaled Azure icon size');
+    assert.ok(findRun.stdout.includes('(identical: other/)'), '--find must deduplicate identical-hash Azure icons');
+    assert.ok(findRun.stdout.includes('no match; try'), '--find must report no match for unknown terms');
+
+    // 54.5 Negative & boundary validation tests
+    const badXmlFile = path.join(tempRoot, 'bad.drawio');
+    fs.writeFileSync(badXmlFile, '<mxfile><unclosed></mxfile>', 'utf8');
+    const badXmlRun = spawnSync(pythonCmd, [validatorScript, badXmlFile], { encoding: 'utf8' });
+    assert.equal(badXmlRun.status, 1, 'Malformed XML must exit with code 1');
+    assert.ok(badXmlRun.stdout.includes('ERROR XML is not well-formed'));
+
+    const errorDrawio = path.join(tempRoot, 'errors.drawio');
+    fs.writeFileSync(errorDrawio, `
+<mxfile host="Electron">
+  <diagram id="d1" name="Errors">
+    <mxGraphModel pageWidth="400" pageHeight="400">
+      <root>
+        <mxCell id="badAws" value="Bad AWS" style="shape=mxgraph.aws4.resourceIcon;resIcon=mxgraph.aws4.nonexistent_icon;" vertex="1" parent="missingParent">
+          <mxGeometry x="20" y="20" width="78" height="78" as="geometry" />
+        </mxCell>
+        <mxCell id="a" value="Dup 1" style="shape=mxgraph.aws4.resourceIcon;resIcon=mxgraph.aws4.lambda;" vertex="1" parent="missingParent">
+          <mxGeometry x="20" y="20" width="78" height="78" as="geometry" />
+        </mxCell>
+        <mxCell id="a" value="Dup 2" style="shape=mxgraph.aws4.resourceIcon;resIcon=mxgraph.aws4.lambda;" vertex="1" parent="missingParent">
+          <mxGeometry x="40" y="40" width="78" height="78" as="geometry" />
+        </mxCell>
+        <mxCell id="azMissing" value="Missing Azure" style="image;image=img/lib/azure2/networking/Missing.svg;" vertex="1" parent="missingParent">
+          <mxGeometry x="30" y="30" width="64" height="64" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>`, 'utf8');
+    const errorRun = spawnSync(pythonCmd, [validatorScript, '--asar', mockAsarPath, errorDrawio], { encoding: 'utf8' });
+    assert.equal(errorRun.status, 1, 'Diagram with structural/icon errors must exit with code 1');
+    assert.ok(errorRun.stdout.includes("Missing the root cells id='0' and id='1'"));
+    assert.ok(errorRun.stdout.includes("Duplicate cell id 'a'"));
+    assert.ok(errorRun.stdout.includes('is not an AWS4 stencil'));
+    assert.ok(errorRun.stdout.includes('is not bundled with this draw.io'));
+    assert.ok(errorRun.stdout.includes('overlap'));
+    assert.ok(errorRun.stdout.includes('FAILED'));
+
+    const warnDrawio = path.join(tempRoot, 'warnings.drawio');
+    fs.writeFileSync(warnDrawio, `
+<mxfile host="Electron">
+  <diagram id="d2" name="Warnings">
+    <mxGraphModel pageWidth="300" pageHeight="300">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="zone1" value="Zone One" style="rounded=1;dashed=1;fillColor=none;strokeColor=#0078D4;container=1;" vertex="1" parent="1">
+          <mxGeometry x="20" y="20" width="200" height="120" as="geometry" />
+        </mxCell>
+        <mxCell id="ic1" value="Line 1&lt;br&gt;Line 2&lt;br&gt;Line 3" style="shape=mxgraph.aws4.resourceIcon;resIcon=mxgraph.aws4.lambda;verticalLabelPosition=bottom;" vertex="1" parent="zone1">
+          <mxGeometry x="10" y="5" width="78" height="78" as="geometry" />
+        </mxCell>
+        <mxCell id="outChild" value="Outside" style="rounded=1;fillColor=#0078D4;" vertex="1" parent="zone1">
+          <mxGeometry x="150" y="90" width="200" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="distorted" value="Distorted" style="image;image=img/lib/azure2/networking/Virtual_Networks.svg;" vertex="1" parent="1">
+          <mxGeometry x="260" y="260" width="64" height="64" as="geometry" />
+        </mxCell>
+        <mxCell id="legend" value="Flow: none" style="text;" vertex="1" parent="1">
+          <mxGeometry x="20" y="250" width="200" height="30" as="geometry" />
+        </mxCell>
+        <mxCell id="E1" value="go" style="strokeColor=#1F9B54;" edge="1" parent="1" source="ic1" target="distorted">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>`, 'utf8');
+    const warnRun = spawnSync(pythonCmd, [validatorScript, '--asar', mockAsarPath, warnDrawio], { encoding: 'utf8' });
+    assert.equal(warnRun.status, 0, `Warnings-only diagram should exit 0, got:\n${warnRun.stdout}`);
+    assert.ok(warnRun.stdout.includes('looks like an Azure component drawn as a blue box'));
+    assert.ok(warnRun.stdout.includes('distorts img/lib/azure2/networking/Virtual_Networks.svg'));
+    assert.ok(warnRun.stdout.includes("sits on the title of zone 'zone1'"));
+    assert.ok(warnRun.stdout.includes("likely spills over the border of zone 'zone1'"));
+    assert.ok(warnRun.stdout.includes("extends outside its container 'zone1'"));
+    assert.ok(warnRun.stdout.includes('Edge colour #1F9B54 is not explained in the legend'));
+    assert.ok(warnRun.stdout.includes('is larger than the page'));
+  }
+  console.log('  ✔ Passed: Diagrams plugin manifests, installer, template, ASAR lookup, and validator checks verified.\n');
 
   console.log('============================================================');
   console.log('🎉 ALL TESTS PASSED SUCCESSFULLY!');

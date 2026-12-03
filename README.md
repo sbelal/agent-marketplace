@@ -14,6 +14,7 @@ A universal, cross-platform plugin marketplace and monorepo engineered for **Goo
 | :--- | :---: | :---: | :--- | :--- |
 | **`knowledge-capture`** | `2.2.0` | Antigravity, Claude Code | Advanced multi-layered memory system (Workspace, Local Global Private, and Team Global) with full CQS stdio MCP server, workspace-partitioned SQLite FTS5 hybrid search, file fallback, JIT guardrails, `/kc-bootstrap`, and Git sync. | [`plugins/knowledge-capture/`](./plugins/knowledge-capture/) |
 | **`syran-persona`** | `1.1.0` | Antigravity, Claude Code | Adopts the Syran Logic Officer persona globally, providing dispassionate logical analysis, formal precision, and Bayesian probability counsel. | [`plugins/syran-persona/`](./plugins/syran-persona/) |
+| **`diagrams`** | `1.0.0` | Antigravity, Claude Code | Create, update, and validate AWS, Azure, and cross-cloud draw.io (`.drawio`) architecture diagrams with official cloud icons, zones, colour-coded flow legs, and an automated house-style validator. | [`plugins/diagrams/`](./plugins/diagrams/) |
 
 ---
 
@@ -80,6 +81,7 @@ claude plugin marketplace add https://github.com/sbelal/agent-marketplace.git
 # Install plugins
 claude plugin install knowledge-capture
 claude plugin install syran-persona
+claude plugin install diagrams
 
 # Keep plugins updated
 claude plugin update --all
@@ -116,17 +118,23 @@ agent-marketplace/
 │   │   ├── mcp-server/                       # Node.js stdio MCP server (CQS)
 │   │   ├── rules/AGENTS.md                   # Elicitation & update rules
 │   │   └── skills/                           # Slash command workflows
-│   └── syran-persona/                        # Pure logic officer persona plugin
+│   ├── syran-persona/                        # Pure logic officer persona plugin
+│   │   ├── plugin.json                       # Antigravity manifest
+│   │   ├── .claude-plugin/plugin.json        # Claude Code manifest
+│   │   ├── mcp_config.json                   # Antigravity MCP configuration
+│   │   ├── .mcp.json                         # Claude Code MCP configuration
+│   │   ├── hooks.json                        # Antigravity lifecycle hooks
+│   │   ├── hooks/hooks.json                  # Claude Code lifecycle hooks
+│   │   ├── bin/session-start.js              # Startup persona context injector
+│   │   ├── mcp-server/                       # Node.js stdio MCP server (CQS logic tools)
+│   │   ├── rules/AGENTS.md                   # Persona rule definition
+│   │   └── skills/                           # Slash command workflows (/syran-consult, /syran-status)
+│   └── diagrams/                             # Draw.io architecture diagram plugin
 │       ├── plugin.json                       # Antigravity manifest
 │       ├── .claude-plugin/plugin.json        # Claude Code manifest
-│       ├── mcp_config.json                   # Antigravity MCP configuration
-│       ├── .mcp.json                         # Claude Code MCP configuration
-│       ├── hooks.json                        # Antigravity lifecycle hooks
-│       ├── hooks/hooks.json                  # Claude Code lifecycle hooks
-│       ├── bin/session-start.js              # Startup persona context injector
-│       ├── mcp-server/                       # Node.js stdio MCP server (CQS logic tools)
-│       ├── rules/AGENTS.md                   # Persona rule definition
-│       └── skills/                           # Slash command workflows (/syran-consult, /syran-status)
+│       ├── references/                       # House style guide, icon traps, template.drawio
+│       ├── scripts/validate_drawio.py        # Structural & draw.io ASAR icon validator
+│       └── skills/architecture-diagram/      # Slash command workflow (/architecture-diagram)
 ├── LICENSE
 └── README.md
 ```
