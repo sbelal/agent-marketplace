@@ -7,6 +7,12 @@
   },
   "plugins": [
     {
+      "name": "architecture-drawings",
+      "description": "Create, update, and validate AWS, Azure, and cross-cloud draw.io (.drawio) architecture diagrams with official cloud icons, zones, colour-coded flow legs, and an automated house-style validator.",
+      "source": "./plugins/architecture-drawings",
+      "version": "1.0.0"
+    },
+    {
       "name": "knowledge-capture",
       "description": "Multi-layered persistent memory system with full CQS stdio MCP server, local SQLite FTS5 hybrid search, Memory Studio, proactive recall, and Git synchronization.",
       "source": "./plugins/knowledge-capture",

@@ -18,7 +18,7 @@ const {
   normalizePath
 } = require('./source-manager');
 
-const DEFAULT_EXCLUDES = ['.git', 'node_modules', '.DS_Store', 'Thumbs.db'];
+const DEFAULT_EXCLUDES = ['.git', 'node_modules', '__pycache__', '.DS_Store', 'Thumbs.db'];
 const VALID_PLUGIN_ID_RE = /^[a-zA-Z0-9_-]+$/;
 
 function getDefaultHomeDir() {

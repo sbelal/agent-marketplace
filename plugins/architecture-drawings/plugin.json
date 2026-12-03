@@ -1,0 +1,8 @@
+{
+  "name": "architecture-drawings",
+  "displayName": "Architecture Drawings (draw.io)",
+  "description": "Create, update, and validate AWS, Azure, and cross-cloud draw.io (.drawio) architecture diagrams with official cloud icons, zones, colour-coded flow legs, and an automated house-style validator.",
+  "version": "1.0.0",
+  "author": "Sal Belal",
+  "repository": "https://github.com/sbelal/agent-marketplace"
+}

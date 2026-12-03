@@ -112,7 +112,8 @@ function isMarketplaceSourceEntry(entryPath, repoRoot = '', homeDir = '') {
   try {
     if (fs.existsSync(entryPath)) {
       if (fs.existsSync(path.join(entryPath, 'knowledge-capture', 'plugin.json')) ||
-          fs.existsSync(path.join(entryPath, 'syran-persona', 'plugin.json'))) {
+          fs.existsSync(path.join(entryPath, 'syran-persona', 'plugin.json')) ||
+          fs.existsSync(path.join(entryPath, 'architecture-drawings', 'plugin.json'))) {
         return true;
       }
     }
