@@ -17,7 +17,7 @@ user-invocable: true
 
 Turn a design (an SDR, ADR, Confluence page, note or conversation) into a `.drawio` architecture diagram in the team's house style. The output should be rough but clean: the flow is easy to follow, nothing overlaps, and every cloud component has its official icon.
 
-> **Plugin script & reference location (`<plugin-root>`):** Bundled files live in this plugin's `references/` and `scripts/` directories. In Claude Code, `<plugin-root>` is `${CLAUDE_PLUGIN_ROOT}` (Claude Code substitutes the absolute install path). If `${CLAUDE_PLUGIN_ROOT}` appears literally (unsubstituted, e.g. in Antigravity), `<plugin-root>` is the `diagrams/` plugin directory itself (two levels above this `SKILL.md`, i.e. `../../`). Always quote paths. On Windows, use `python` or `py -3` if `python3` is not on `PATH`.
+> **Plugin script & reference location (`<plugin-root>`):** Bundled files live in this plugin's `references/` and `scripts/` directories. In Claude Code, `<plugin-root>` is `${CLAUDE_PLUGIN_ROOT}` (Claude Code substitutes the absolute install path). If `${CLAUDE_PLUGIN_ROOT}` appears literally (unsubstituted, e.g. in Antigravity), `<plugin-root>` is the `architecture-drawings/` plugin directory itself (two levels above this `SKILL.md`, i.e. `../../`). Always quote paths. On Windows, use `python` or `py -3` if `python3` is not on `PATH`.
 
 Read these before writing any XML:
 - `${CLAUDE_PLUGIN_ROOT}/references/style-guide.md` ([style-guide.md](../../references/style-guide.md)): the exact style strings, palette, zones, edges, panels and layout patterns.

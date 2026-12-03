@@ -1,4 +1,4 @@
-# Architecture Diagrams (`diagrams`)
+# Architecture Drawings (`architecture-drawings`)
 
 [![Platforms: Antigravity & Claude Code](https://img.shields.io/badge/Platforms-Antigravity%20%7C%20Claude%20Code-brightgreen.svg)]()
 
@@ -24,10 +24,10 @@ Install using the cross-platform marketplace CLI:
 
 ```bash
 # Install to workspace:
-npx git+https://github.com/sbelal/agent-marketplace.git --plugin diagrams --scope workspace
+npx git+https://github.com/sbelal/agent-marketplace.git --plugin architecture-drawings --scope workspace
 
 # Or install globally:
-npx git+https://github.com/sbelal/agent-marketplace.git --plugin diagrams --scope global
+npx git+https://github.com/sbelal/agent-marketplace.git --plugin architecture-drawings --scope global
 ```
 
 Or mount the entire monorepo via Source-Mode (`--source --scope global`). Restart your Antigravity IDE or CLI session to discover `/architecture-diagram`.
@@ -38,10 +38,10 @@ Install directly from the marketplace:
 
 ```bash
 claude plugin marketplace add https://github.com/sbelal/agent-marketplace.git
-claude plugin install diagrams
+claude plugin install architecture-drawings
 ```
 
-Invoke via `/diagrams:architecture-diagram` or natural-language prompts (e.g. *"draw an architecture diagram of..."*).
+Invoke via `/architecture-drawings:architecture-diagram` or natural-language prompts (e.g. *"draw an architecture diagram of..."*).
 
 ---
 

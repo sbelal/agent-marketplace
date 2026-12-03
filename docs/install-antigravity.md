@@ -66,8 +66,8 @@ npx git+https://github.com/sbelal/agent-marketplace.git --plugin knowledge-captu
 # Install specific plugin globally:
 npx git+https://github.com/sbelal/agent-marketplace.git --plugin syran-persona --scope global
 
-# Install Architecture Diagrams plugin to workspace:
-npx git+https://github.com/sbelal/agent-marketplace.git --plugin diagrams --scope workspace
+# Install Architecture Drawings plugin to workspace:
+npx git+https://github.com/sbelal/agent-marketplace.git --plugin architecture-drawings --scope workspace
 
 # Install all plugins to workspace:
 npx git+https://github.com/sbelal/agent-marketplace.git --plugin all --scope workspace
@@ -215,4 +215,4 @@ Newly copied plugin directories or `plugins.json` entries are mounted upon sessi
 1. Restart your Antigravity IDE session or open a new terminal prompt.
 2. Type `/` in chat to view newly available slash commands and skills.
 3. For `knowledge-capture`, verify MCP tools with `/kc-status` or ask the agent to run `get_memory_summary`.
-4. For `diagrams`, invoke `/architecture-diagram` or ask the agent to create a `.drawio` architecture diagram.
+4. For `architecture-drawings`, invoke `/architecture-diagram` or ask the agent to create a `.drawio` architecture diagram.

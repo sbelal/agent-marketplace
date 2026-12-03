@@ -3750,7 +3750,7 @@ related: [keep-target-53]
     const requireCjs54 = createRequire(import.meta.url);
     const { getAvailablePlugins, installPlugin } = requireCjs54('../bin/plugin-manager.js');
 
-    const diagramsDir = path.resolve(process.cwd(), 'plugins', 'diagrams');
+    const diagramsDir = path.resolve(process.cwd(), 'plugins', 'architecture-drawings');
     const validatorScript = path.join(diagramsDir, 'scripts', 'validate_drawio.py');
     const templateDrawio = path.join(diagramsDir, 'references', 'template.drawio');
     const skillMdPath = path.join(diagramsDir, 'skills', 'architecture-diagram', 'SKILL.md');
@@ -3767,35 +3767,35 @@ related: [keep-target-53]
       'scripts/validate_drawio.py',
       'skills/architecture-diagram/SKILL.md'
     ]) {
-      assert.equal(fs.existsSync(path.join(diagramsDir, rel)), true, `plugins/diagrams/${rel} must exist`);
+      assert.equal(fs.existsSync(path.join(diagramsDir, rel)), true, `plugins/architecture-drawings/${rel} must exist`);
     }
 
     const marketplaceJson = JSON.parse(
       fs.readFileSync(path.resolve(process.cwd(), '.claude-plugin', 'marketplace.json'), 'utf8')
     );
-    const marketDiagrams = marketplaceJson.plugins.find(p => p.name === 'diagrams');
-    assert.ok(marketDiagrams, '.claude-plugin/marketplace.json must include diagrams');
-    assert.equal(marketDiagrams.source, './plugins/diagrams');
+    const marketDiagrams = marketplaceJson.plugins.find(p => p.name === 'architecture-drawings');
+    assert.ok(marketDiagrams, '.claude-plugin/marketplace.json must include architecture-drawings');
+    assert.equal(marketDiagrams.source, './plugins/architecture-drawings');
 
     const available54 = getAvailablePlugins(process.cwd());
-    assert.ok(available54.some(p => p.id === 'diagrams'), 'getAvailablePlugins must discover diagrams');
+    assert.ok(available54.some(p => p.id === 'architecture-drawings'), 'getAvailablePlugins must discover architecture-drawings');
 
     // Verify installPlugin copies assets and excludes __pycache__
     const pycacheDir = path.join(diagramsDir, 'scripts', '__pycache__');
     const createdPycache = !fs.existsSync(pycacheDir);
     if (createdPycache) fs.mkdirSync(pycacheDir, { recursive: true });
     fs.writeFileSync(path.join(pycacheDir, 'dummy.pyc'), 'pyc', 'utf8');
-    const installWs54 = path.join(tempRoot, 'diagrams-install-ws');
-    const installHome54 = path.join(tempRoot, 'diagrams-install-home');
+    const installWs54 = path.join(tempRoot, 'arch-drawings-install-ws');
+    const installHome54 = path.join(tempRoot, 'arch-drawings-install-home');
     fs.mkdirSync(installWs54, { recursive: true });
     fs.mkdirSync(installHome54, { recursive: true });
     try {
-      const instRes = installPlugin('diagrams', process.cwd(), 'workspace', installWs54, installHome54);
-      assert.equal(instRes.success, true, 'installPlugin(diagrams) must succeed');
+      const instRes = installPlugin('architecture-drawings', process.cwd(), 'workspace', installWs54, installHome54);
+      assert.equal(instRes.success, true, 'installPlugin(architecture-drawings) must succeed');
       assert.equal(
         fs.existsSync(path.join(instRes.targetPath, 'scripts', 'validate_drawio.py')),
         true,
-        'Installed diagrams plugin must contain validate_drawio.py'
+        'Installed architecture-drawings plugin must contain validate_drawio.py'
       );
       assert.equal(
         fs.existsSync(path.join(instRes.targetPath, 'scripts', '__pycache__')),

@@ -30,8 +30,8 @@ claude plugin install knowledge-capture
 # Install Syran Logic Officer persona:
 claude plugin install syran-persona
 
-# Install Architecture Diagrams (draw.io):
-claude plugin install diagrams
+# Install Architecture Drawings (draw.io):
+claude plugin install architecture-drawings
 ```
 
 ### Enabling and Disabling Plugins
@@ -113,5 +113,5 @@ claude plugin marketplace remove agent-marketplace
 - `/syran-persona:syran-status`: Reports the operational readiness, directives, and MCP tool health of the Logic Officer.
 - **MCP Server Tools (`syran-logic`):** Automatically available to Claude Code: `syran_consult`, `syran_analyze_fallacies`, `syran_evaluate_probability`, and `syran_get_status`.
 
-### Architecture Diagrams (`diagrams`)
-- `/diagrams:architecture-diagram`: Creates or updates AWS, Azure, and cross-cloud `.drawio` architecture diagrams in the house style, using `references/style-guide.md`, `references/icons.md`, `references/template.drawio`, and `scripts/validate_drawio.py`.
+### Architecture Drawings (`architecture-drawings`)
+- `/architecture-drawings:architecture-diagram`: Creates or updates AWS, Azure, and cross-cloud `.drawio` architecture diagrams in the house style, using `references/style-guide.md`, `references/icons.md`, `references/template.drawio`, and `scripts/validate_drawio.py`.

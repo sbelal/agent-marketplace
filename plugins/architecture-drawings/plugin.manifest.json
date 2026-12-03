@@ -1,6 +1,6 @@
 {
-  "name": "diagrams",
-  "displayName": "Architecture Diagrams (draw.io)",
+  "name": "architecture-drawings",
+  "displayName": "Architecture Drawings (draw.io)",
   "version": "1.0.0",
   "description": "Create, update, and validate AWS, Azure, and cross-cloud draw.io (.drawio) architecture diagrams with official cloud icons, zones, colour-coded flow legs, and an automated house-style validator.",
   "author": "Sal Belal",

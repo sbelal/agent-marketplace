@@ -1,6 +1,6 @@
 # Icons: how to find them, plus the traps
 
-> **Plugin root (`<plugin-root>`):** In Claude Code, `<plugin-root>` is `${CLAUDE_PLUGIN_ROOT}`. In Antigravity (where `${CLAUDE_PLUGIN_ROOT}` is not substituted), `<plugin-root>` is the `diagrams/` plugin root directory (one directory above this `references/` folder). On Windows, use `python` or `py -3` if `python3` is not on `PATH`.
+> **Plugin root (`<plugin-root>`):** In Claude Code, `<plugin-root>` is `${CLAUDE_PLUGIN_ROOT}`. In Antigravity (where `${CLAUDE_PLUGIN_ROOT}` is not substituted), `<plugin-root>` is the `architecture-drawings/` plugin root directory (one directory above this `references/` folder). On Windows, use `python` or `py -3` if `python3` is not on `PATH`.
 
 `--find` is the source of truth. It searches the AWS4 and Azure icon sets in the installed draw.io by stencil name and display name, ranks exact matches first, and prints what you need to use the icon:
 
