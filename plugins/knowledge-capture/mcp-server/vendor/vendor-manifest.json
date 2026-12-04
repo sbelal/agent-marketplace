@@ -1,0 +1,28 @@
+{
+  "generator": "bin/build-vendor.js",
+  "bundles": [
+    {
+      "id": "js-yaml",
+      "path": "plugins/knowledge-capture/mcp-server/vendor/js-yaml.mjs",
+      "packages": {
+        "js-yaml": "5.5.0"
+      },
+      "license": "MIT",
+      "bytes": 57746,
+      "sha256": "8d8ffb3438679a79b94421ba2b4e50cb4f6c761aa22fbfb3a4f7a1e32f400bee"
+    },
+    {
+      "id": "d3-studio",
+      "path": "plugins/knowledge-capture/mcp-server/vendor/d3-studio.min.js",
+      "packages": {
+        "d3-selection": "3.0.1",
+        "d3-force": "3.0.1",
+        "d3-zoom": "3.0.1",
+        "d3-drag": "3.0.1"
+      },
+      "license": "ISC",
+      "bytes": 68755,
+      "sha256": "cc82e23880291b0bb41ac5367c32e76d8651e06797abb0211be6095fdc54006e"
+    }
+  ]
+}

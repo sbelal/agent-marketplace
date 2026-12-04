@@ -259,7 +259,8 @@ description: Lower tier private rule that should be shadowed
 
   const htmlCanvas = generateKnowledgeGraphHtml(ws1Root);
   assert.ok(htmlCanvas.includes('<!DOCTYPE html>'), 'Graph HTML generator must output valid document');
-  assert.ok(htmlCanvas.includes('d3@7.9.0/dist/d3.min.js'), 'Must embed pinned D3 v7 script reference');
+  assert.ok(htmlCanvas.includes('__KC_VENDOR_D3__'), 'Must inline vendored D3 studio bundle offline');
+  assert.equal(/<script\s+[^>]*src=/i.test(htmlCanvas), false, 'Studio HTML must have zero external script CDN references');
   assert.ok(htmlCanvas.includes('Memory Studio'), 'HTML canvas must include Memory Studio');
   assert.ok(htmlCanvas.includes('btn-connect-mode'), 'Must include Connect Mode button');
   assert.ok(htmlCanvas.includes('btn-export-patch'), 'Must include Export Patch button');
@@ -1255,7 +1256,8 @@ Always execute tests with timeout guards.
   assert.ok(inChatResult.embedTag.includes('studio-in-chat.html'));
   assert.ok(fs.existsSync(inChatResult.artifactPath), 'HTML artifact must be saved to disk');
   const inChatHtml = fs.readFileSync(inChatResult.artifactPath, 'utf8');
-  assert.ok(inChatHtml.includes('MiniD3'), 'Self-contained MiniD3 engine must be embedded for CSP compliance');
+  assert.ok(inChatHtml.includes('__KC_VENDOR_D3__'), 'Self-contained vendored D3 engine must be embedded offline for CSP compliance');
+  assert.equal(/<script\s+[^>]*src=/i.test(inChatHtml), false, 'In-chat Studio HTML must have zero external script CDN dependencies');
   assert.equal(inChatHtml.includes('tailwindcss.min.js'), false, 'Studio HTML must have zero external Tailwind CDN dependency');
   assert.ok(inChatHtml.includes('var(--background'), 'Antigravity theme token must be styled');
 
@@ -2811,60 +2813,27 @@ meta:
     assert.equal(autoStudio.compact, true, "mode: 'auto' in offline Antigravity must render compact UI");
     const autoHtml = fs.readFileSync(autoStudio.artifactPath, 'utf8');
 
-    // Execute MiniSelection / MiniDataSelection classes from generated HTML to verify .merge() & second .data() pass
-    const d3Start = autoHtml.indexOf("if (typeof d3 === 'undefined')");
-    const d3End = autoHtml.indexOf('const graphData =', d3Start);
-    assert.ok(d3Start > 0 && d3End > d3Start, 'Generated HTML must contain MiniD3 fallback');
-    const miniD3Code = autoHtml.slice(d3Start, d3End);
-    const makeEl = (tag) => {
-      const el = {
-        tagName: tag.toUpperCase(),
-        style: {},
-        attributes: {},
-        children: [],
-        parentNode: null,
-        _listeners: {},
-        classList: {
-          add() {}, remove() {}, contains() { return false; }
-        },
-        setAttribute(k, v) { this.attributes[k] = String(v); },
-        getAttribute(k) { return this.attributes[k] ?? null; },
-        removeAttribute(k) { delete this.attributes[k]; },
-        appendChild(child) { child.parentNode = this; this.children.push(child); return child; },
-        removeChild(child) { this.children = this.children.filter(c => c !== child); },
-        remove() {
-          if (this.parentNode) {
-            this.parentNode.children = this.parentNode.children.filter(c => c !== this);
-          }
-        },
-        addEventListener(ev, fn) { this._listeners[ev] = fn; },
-        querySelectorAll(sel) { return this.children.filter(c => c.tagName.toLowerCase() === sel.toLowerCase()); },
-        querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
-        getBoundingClientRect() { return { width: 800, height: 600 }; }
-      };
-      return el;
-    };
-    const rootSvg = makeEl('svg');
-    const vmCtx = {
-      document: {
-        querySelector(sel) { return sel === '#graph' ? rootSvg : null; },
-        querySelectorAll() { return []; },
-        createElementNS(_ns, tag) { return makeEl(tag); },
-        createElement(tag) { return makeEl(tag); }
-      },
-      window: {}
-    };
-    vm.runInNewContext(`${miniD3Code}\nthis.__d3 = window.d3;`, vmCtx);
-    const linkJoin1 = vmCtx.__d3.select('#graph').selectAll('line').data([{ id: 'l1', val: 1 }], d => d.id);
-    const linkEnter1 = linkJoin1.enter().append('line');
-    let mergedLinks = linkEnter1.merge(linkJoin1);
-    assert.equal(mergedLinks._elements.length, 1);
-    const linkJoin2 = mergedLinks.data([{ id: 'l1', val: 2 }, { id: 'l2', val: 3 }], d => d.id);
-    mergedLinks = linkJoin2.enter().append('line').merge(linkJoin2);
-    assert.equal(mergedLinks._elements.length, 2, 'MiniSelection.merge + second data() join must keep both elements');
-    const vals = [];
-    mergedLinks.attr('data-val', d => { vals.push(d.val); return d.val; });
-    assert.deepEqual(vals.sort((a, b) => a - b), [2, 3], 'Second data() join must bind updated datum onto existing element');
+    // Execute inlined vendored D3 bundle from generated HTML to verify offline exports & forceSimulation
+    const vendorScriptMatch51 = autoHtml.match(/<script>([\s\S]*?window\.__KC_VENDOR_D3__[\s\S]*?)<\/script>/);
+    assert.ok(vendorScriptMatch51, 'Generated HTML must inline vendored D3 studio bundle');
+    const vmCtx = { window: {}, document: {}, setTimeout, clearTimeout, setInterval, clearInterval, performance };
+    vmCtx.globalThis = vmCtx;
+    vm.runInNewContext(vendorScriptMatch51[1], vmCtx);
+    assert.equal(vmCtx.window.__KC_VENDOR_D3__, true, 'Vendored D3 bundle must flag __KC_VENDOR_D3__');
+    for (const fnName of ['select', 'zoom', 'drag', 'forceSimulation', 'forceLink', 'forceManyBody', 'forceCenter', 'forceCollide']) {
+      assert.equal(typeof vmCtx.window.d3?.[fnName], 'function', `Vendored D3 bundle must export d3.${fnName}`);
+    }
+    const simNodes51 = [{ id: 'a' }, { id: 'b' }];
+    const simLinks51 = [{ source: 'a', target: 'b' }];
+    const sim51 = vmCtx.window.d3.forceSimulation(simNodes51)
+      .force('link', vmCtx.window.d3.forceLink(simLinks51).id(d => d.id).distance(100))
+      .force('charge', vmCtx.window.d3.forceManyBody().strength(-280))
+      .force('center', vmCtx.window.d3.forceCenter(400, 300))
+      .force('collision', vmCtx.window.d3.forceCollide().radius(25))
+      .stop();
+    sim51.tick(5);
+    assert.equal(typeof simNodes51[0].x, 'number', 'Vendored d3.forceSimulation must compute node coordinates');
+    assert.equal(simLinks51[0].source, simNodes51[0], 'Vendored d3.forceLink must resolve string endpoints to node objects');
 
     // 2. indexer mtime invalidation, hybrid-search fallback full body & telemetry fallback slug
     await syncSqliteIndex(studioWs51); // resync clean index
@@ -3251,41 +3220,9 @@ meta:
       await authStudio.close();
     }
 
-    // Verify MiniD3 zoomed drag coordinate inversion
-    const matchZoom = studioHtml52.match(/window\.__MINI_D3__ = true;\s*window\.d3 = \(function\(\) \{[\s\S]*?\}\)\(\);/);
-    assert.ok(matchZoom, 'MiniD3 block must be present in Studio HTML');
-    const listeners = {};
-    const mockSvg = {
-      __zoomTransform: { scale: 1, tx: 0, ty: 0 },
-      addEventListener: (ev, cb) => { listeners[`svg:${ev}`] = cb; },
-      getBoundingClientRect: () => ({ left: 100, top: 50 })
-    };
-    const mockNodeEl = {
-      __data__: { id: 'n1', x: 0, y: 0 },
-      addEventListener: (ev, cb) => { listeners[`node:${ev}`] = cb; }
-    };
-    const sandbox52 = {
-      window: {
-        addEventListener: (ev, cb) => { listeners[`win:${ev}`] = cb; }
-      },
-      document: {
-        getElementById: (id) => (id === 'canvas' ? mockSvg : null)
-      }
-    };
-    vm.runInNewContext(matchZoom[0], sandbox52);
-    const zoomBehavior = sandbox52.window.d3.zoom().scaleExtent([0.2, 3]).on('zoom', () => {});
-    zoomBehavior({ _elements: [mockSvg] });
-    mockSvg.__zoomTransform = { scale: 2, tx: 50, ty: 20 };
-    let draggedCoords = null;
-    const dragBehavior = sandbox52.window.d3.drag()
-      .on('start', () => {})
-      .on('drag', (ev) => { draggedCoords = { x: ev.x, y: ev.y }; })
-      .on('end', () => {});
-    dragBehavior({ _elements: [mockNodeEl] });
-    listeners['node:mousedown']({ stopPropagation: () => {} });
-    listeners['win:mousemove']({ clientX: 250, clientY: 170 });
-    assert.equal(draggedCoords.x, 50, 'MiniD3 zoomed drag X must invert (250 - 100 - 50) / 2 = 50');
-    assert.equal(draggedCoords.y, 50, 'MiniD3 zoomed drag Y must invert (170 - 50 - 20) / 2 = 50');
+    // Verify vendored D3 bundle is inlined offline with zero external CDN dependencies
+    assert.ok(studioHtml52.includes('window.__KC_VENDOR_D3__'), 'Vendored D3 bundle must be inlined in Studio HTML');
+    assert.equal(/<script\s+[^>]*src=/i.test(studioHtml52), false, 'Studio HTML must not reference external CDN scripts');
 
     // 52.6 Syran uniform prior & mixed h.prior mass distribution
     const uniformSyran = evaluateProbability([
@@ -5111,6 +5048,30 @@ related: [keep-target-53]
       });
       assert.equal(sessionEndAg57.status, 0);
       assert.doesNotThrow(() => JSON.parse(sessionEndAg57.stdout.trim()), 'session-end.js must emit valid JSON for Antigravity');
+
+      // 57.6 Vendor bundle parity & standards-compliant YAML 1.2 support
+      const vendorCheck57 = spawnSync(process.execPath, [path.resolve('bin/build-vendor.js'), '--check'], { encoding: 'utf8' });
+      assert.equal(vendorCheck57.status, 0, `bin/build-vendor.js --check must pass: ${vendorCheck57.stderr}`);
+
+      const deepYaml57 = parseYamlFrontmatter([
+        '---',
+        'name: deep-yaml-57',
+        'defaults: &def',
+        '  owner: platform',
+        '  nested:',
+        '    tier: gold',
+        '    tags: [a, b]',
+        'service:',
+        '  config: *def',
+        '  keepBlock: |+',
+        '    line1',
+        '',
+        '---',
+        '# Body'
+      ].join('\n'));
+      assert.equal(deepYaml57.frontmatter.service?.config?.nested?.tier, 'gold', 'Vendored js-yaml must support deep nested maps and YAML anchors/aliases');
+      assert.deepEqual(deepYaml57.frontmatter.service?.config?.nested?.tags, ['a', 'b']);
+      assert.equal(deepYaml57.frontmatter.service?.keepBlock, 'line1\n\n', 'Vendored js-yaml must preserve explicit |+ keep chomping');
     } finally {
       process.env.KC_STORAGE_DIR = savedStorage57;
       if (savedEngine57 === undefined) delete process.env.KC_EMBEDDING_ENGINE;
