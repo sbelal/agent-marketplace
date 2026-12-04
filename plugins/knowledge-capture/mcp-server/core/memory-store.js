@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { execFileSync } from 'node:child_process';
-import { resolveStoragePaths, getGitExecEnv, getHomeDir } from './storage-paths.js';
+import { resolveStoragePaths, getGitExecEnv, getHomeDir, stripMdExt } from './storage-paths.js';
 import { createLayerProvider } from './layer-provider.js';
 import { parseYamlFrontmatter, serializeYamlFrontmatter, parseInlineArrayOrList } from './yaml-parser.js';
 import { findMarkdownFiles, scanLayerEntries } from '../retrieval/shadow-resolver.js';
@@ -23,13 +23,37 @@ export function validateSafeSlug(slug, label = 'memory slug') {
     !clean ||
     clean === '.' ||
     clean === '..' ||
+    clean.toUpperCase() === 'README' ||
     clean !== raw ||
     clean.includes('..') ||
     /[\\/\0\x00-\x1f]/.test(clean)
   ) {
-    throw new Error(`Invalid ${label}. Directory traversal is prohibited.`);
+    throw new Error(
+      clean.toUpperCase() === 'README'
+        ? `Invalid ${label}. 'README' is reserved.`
+        : `Invalid ${label}. Directory traversal is prohibited.`
+    );
   }
   return clean;
+}
+
+function shQuote(val) {
+  const s = String(val ?? '');
+  if (s && /^[a-zA-Z0-9._\/-]+$/.test(s)) return s;
+  return `'${s.replace(/'/g, "'\\''")}'`;
+}
+
+export function filterDirtyEntriesForSubdirs(repoDir, entries, excludeDirs = []) {
+  if (!Array.isArray(excludeDirs) || excludeDirs.length === 0) return entries;
+  const resolvedRoot = path.resolve(repoDir);
+  const relPrefixes = excludeDirs
+    .map(d => path.relative(resolvedRoot, path.resolve(d)).replace(/\\/g, '/').replace(/\/+$/, ''))
+    .filter(rel => rel && !rel.startsWith('..') && !path.isAbsolute(rel));
+  if (relPrefixes.length === 0) return entries;
+  return entries.filter(e => {
+    const f = String(e.file || '').replace(/\\/g, '/').replace(/\/+$/, '');
+    return !relPrefixes.some(p => f === p || f.startsWith(`${p}/`));
+  });
 }
 
 export function parsePorcelainZ(raw) {
@@ -87,7 +111,7 @@ export function evaluateEntryStaleness(verifiedString, nowMs = Date.now()) {
   };
 }
 
-export function queryGitRepoStatus(repoDir) {
+export function queryGitRepoStatus(repoDir, excludeDirs = []) {
   if (!fs.existsSync(path.join(repoDir, '.git'))) {
     return {
       isGit: false,
@@ -131,7 +155,7 @@ export function queryGitRepoStatus(repoDir) {
       stdio: ['ignore', 'pipe', 'ignore']
     });
 
-    const parsedEntries = parsePorcelainZ(porcelain);
+    const parsedEntries = filterDirtyEntriesForSubdirs(repoDir, parsePorcelainZ(porcelain), excludeDirs);
     const isClean = parsedEntries.length === 0;
     const uncommittedList = parsedEntries.map(e => e.raw);
     const uncommittedCount = parsedEntries.length;
@@ -166,12 +190,13 @@ export function queryGitRepoStatus(repoDir) {
       upstreamAhead,
       upstreamBehind
     };
-  } catch {
+  } catch (err) {
     return {
       isGit: true,
       branch: 'unknown',
       defaultBranch: 'main',
-      isClean: true,
+      isClean: false,
+      error: err?.message || 'Git status check failed',
       isPromoteBranch: false,
       uncommittedCount: 0,
       uncommittedList: [],
@@ -269,8 +294,8 @@ export function getMemorySummary(workspaceRoot, targetLayer = 'all', filterOptio
 export function getLayerStatistics(workspaceRoot) {
   const paths = resolveStoragePaths(workspaceRoot);
 
-  const workspaceFiles = findMarkdownFiles(paths.workspaceDir).filter(f => path.basename(f, '.md').toUpperCase() !== 'README');
-  const privateFiles = findMarkdownFiles(paths.privateDir).filter(f => path.basename(f, '.md').toUpperCase() !== 'README');
+  const workspaceFiles = findMarkdownFiles(paths.workspaceDir).filter(f => stripMdExt(f).toUpperCase() !== 'README');
+  const privateFiles = findMarkdownFiles(paths.privateDir).filter(f => stripMdExt(f).toUpperCase() !== 'README');
 
   let teamFiles = [];
   const hasConfiguredTeamRepos = Array.isArray(paths.settings?.teamRepos) && paths.settings.teamRepos.length > 0;
@@ -279,10 +304,10 @@ export function getLayerStatistics(workspaceRoot) {
       teamFiles.push(...findMarkdownFiles(tRepo.dir, {
         excludeDirs: tRepo.excludeDirs || null,
         excludeNestedGitRepos: Boolean(tRepo.excludeNestedGitRepos)
-      }).filter(f => path.basename(f, '.md').toUpperCase() !== 'README'));
+      }).filter(f => stripMdExt(f).toUpperCase() !== 'README'));
     }
   } else if (!hasConfiguredTeamRepos) {
-    teamFiles = findMarkdownFiles(paths.teamDir).filter(f => path.basename(f, '.md').toUpperCase() !== 'README');
+    teamFiles = findMarkdownFiles(paths.teamDir).filter(f => stripMdExt(f).toUpperCase() !== 'README');
   }
 
   const { allEntries, activeEntries } = scanLayerEntries(workspaceRoot, 'all');
@@ -336,19 +361,18 @@ export function getLayerStatistics(workspaceRoot) {
   if (paths.activeTeamDirs && paths.activeTeamDirs.length > 0) {
     const teamReposGit = [];
     for (const tRepo of paths.activeTeamDirs) {
-      const gStatus = queryGitRepoStatus(tRepo.dir);
-      if (gStatus.isGit) {
-        teamReposGit.push({ slug: tRepo.slug, name: tRepo.name, ...gStatus });
-      }
+      const gStatus = queryGitRepoStatus(tRepo.dir, tRepo.excludeDirs || []);
+      teamReposGit.push({ slug: tRepo.slug, name: tRepo.name, dir: tRepo.dir, ...gStatus });
     }
-    if (teamReposGit.length > 0) {
-      const hasUncommitted = teamReposGit.some(r => !r.isClean);
-      const onPromote = teamReposGit.find(r => r.isPromoteBranch);
-      const totalBehind = teamReposGit.reduce((acc, r) => acc + (r.upstreamBehind || 0), 0);
-      const totalAhead = teamReposGit.reduce((acc, r) => acc + (r.upstreamAhead || 0), 0);
-      const totalUncommitted = teamReposGit.reduce((acc, r) => acc + (r.uncommittedCount || 0), 0);
-      const allUncommittedList = teamReposGit.flatMap(r => (r.uncommittedList || []).map(l => `[${r.slug}] ${l}`));
-      const primaryRepo = onPromote || teamReposGit[0];
+    const gitRepos = teamReposGit.filter(r => r.isGit);
+    if (gitRepos.length > 0) {
+      const hasUncommitted = gitRepos.some(r => !r.isClean);
+      const onPromote = gitRepos.find(r => r.isPromoteBranch);
+      const totalBehind = gitRepos.reduce((acc, r) => acc + (r.upstreamBehind || 0), 0);
+      const totalAhead = gitRepos.reduce((acc, r) => acc + (r.upstreamAhead || 0), 0);
+      const totalUncommitted = gitRepos.reduce((acc, r) => acc + (r.uncommittedCount || 0), 0);
+      const allUncommittedList = gitRepos.flatMap(r => (r.uncommittedList || []).map(l => `[${r.slug}] ${l}`));
+      const primaryRepo = onPromote || gitRepos[0];
       teamGit = {
         isGit: true,
         isClean: !hasUncommitted,
@@ -359,6 +383,11 @@ export function getLayerStatistics(workspaceRoot) {
         isPromoteBranch: Boolean(onPromote),
         upstreamAhead: totalAhead,
         upstreamBehind: totalBehind,
+        repos: teamReposGit
+      };
+    } else if (teamReposGit.length > 0) {
+      teamGit = {
+        ...teamGit,
         repos: teamReposGit
       };
     }
@@ -429,9 +458,26 @@ export function resolveSingleMemoryContent(workspaceRoot, layer, slug, activeInd
     } else {
       match = layerProvider.findMemoryFile(cleanSlug, 'all');
       if (match) {
-        filePath = match.path;
-        resolvedLayer = match.layer;
-        resolvedTeamSlug = match.teamSlug || '';
+        let redirected = null;
+        try {
+          const rawMatch = fs.readFileSync(match.path, 'utf8');
+          const parsedMatch = parseYamlFrontmatter(rawMatch);
+          const matchSlugRaw = parsedMatch.frontmatter.name || parsedMatch.frontmatter.slug || stripMdExt(match.path);
+          const matchSlugKey = String(matchSlugRaw).trim().replace(/\.md$/i, '').toLowerCase();
+          if (activeIndex && matchSlugKey) {
+            redirected = activeIndex.get(matchSlugKey) || null;
+          }
+        } catch {}
+        if (redirected && fs.existsSync(redirected.file)) {
+          active = redirected;
+          filePath = redirected.file;
+          resolvedLayer = redirected.layerKey;
+          resolvedTeamSlug = redirected.teamSlug || '';
+        } else {
+          filePath = match.path;
+          resolvedLayer = match.layer;
+          resolvedTeamSlug = match.teamSlug || '';
+        }
       }
     }
     if (!filePath) {
@@ -576,32 +622,35 @@ export function getMemoryContent(workspaceRoot, layer, slug, slugs, options = {}
 }
 
 
-export function rewireMemoryReferences(workspaceRoot, oldSlug, newSlug) {
+export function rewireMemoryReferences(workspaceRoot, oldSlug, newSlug, options = {}) {
   if (!oldSlug || !newSlug) return 0;
-  const oldKey = String(oldSlug).trim().replace(/\.md$/i, '').toLowerCase();
-  const cleanNew = String(newSlug).trim().replace(/\.md$/i, '');
+  const oldKey = stripMdExt(oldSlug).toLowerCase();
+  const cleanNew = stripMdExt(newSlug);
   const newKey = cleanNew.toLowerCase();
   if (!oldKey || !cleanNew || oldKey === newKey) return 0;
+  const { scopeLayer } = options;
   const paths = resolveStoragePaths(workspaceRoot);
-  const dirs = [paths.workspaceDir, paths.privateDir];
+  const dirs = scopeLayer === 'workspace' ? [paths.workspaceDir] : [paths.workspaceDir, paths.privateDir];
   let rewiredCount = 0;
 
   for (const dir of dirs) {
     const files = findMarkdownFiles(dir);
     for (const file of files) {
+      if (stripMdExt(file).toUpperCase() === 'README') continue;
       try {
         const raw = fs.readFileSync(file, 'utf8');
-        const parsed = parseYamlFrontmatter(raw);
-        const ownSlugKey = (parsed.frontmatter.name || parsed.frontmatter.slug || path.basename(file, '.md')).replace(/\.md$/i, '').toLowerCase();
+        const parsed = parseYamlFrontmatter(raw, { applyDefaults: false });
+        const ownSlugKey = stripMdExt(parsed.frontmatter.name || parsed.frontmatter.slug || stripMdExt(file)).toLowerCase();
         let modified = false;
 
-        if (Array.isArray(parsed.frontmatter.related)) {
-          const hasOld = parsed.frontmatter.related.some(s => String(s).trim().replace(/\.md$/i, '').toLowerCase() === oldKey);
+        if (parsed.frontmatter.related) {
+          const relList = parseInlineArrayOrList(parsed.frontmatter.related);
+          const hasOld = relList.some(s => stripMdExt(s).toLowerCase() === oldKey);
           if (hasOld) {
             const seen = new Set();
             const deduped = [];
-            for (const s of parsed.frontmatter.related) {
-              const isOld = String(s).trim().replace(/\.md$/i, '').toLowerCase() === oldKey;
+            for (const s of relList) {
+              const isOld = stripMdExt(s).toLowerCase() === oldKey;
               if (isOld && ownSlugKey === newKey) continue;
               const mapped = isOld ? cleanNew : String(s);
               const k = mapped.toLowerCase();
@@ -617,11 +666,11 @@ export function rewireMemoryReferences(workspaceRoot, oldSlug, newSlug) {
 
         if (parsed.frontmatter.overrides) {
           const overridesList = parseInlineArrayOrList(parsed.frontmatter.overrides);
-          if (overridesList.some(s => String(s).trim().replace(/\.md$/i, '').toLowerCase() === oldKey)) {
+          if (overridesList.some(s => stripMdExt(s).toLowerCase() === oldKey)) {
             const seen = new Set();
             const updated = [];
             for (const s of overridesList) {
-              const isOld = String(s).trim().replace(/\.md$/i, '').toLowerCase() === oldKey;
+              const isOld = stripMdExt(s).toLowerCase() === oldKey;
               if (isOld && ownSlugKey === newKey) continue;
               const mapped = isOld ? cleanNew : String(s);
               const k = mapped.toLowerCase();
@@ -652,35 +701,39 @@ export function rewireMemoryReferences(workspaceRoot, oldSlug, newSlug) {
   return rewiredCount;
 }
 
-export function cleanDanglingReferences(workspaceRoot, deletedSlug) {
+export function cleanDanglingReferences(workspaceRoot, deletedSlug, options = {}) {
   if (!deletedSlug) return 0;
-  const deletedKey = String(deletedSlug).trim().replace(/\.md$/i, '').toLowerCase();
+  const deletedKey = stripMdExt(deletedSlug).toLowerCase();
   if (!deletedKey) return 0;
+  const { scopeLayer } = options;
   const paths = resolveStoragePaths(workspaceRoot);
-  const dirs = [paths.workspaceDir, paths.privateDir];
+  const dirs = scopeLayer === 'workspace' ? [paths.workspaceDir] : [paths.workspaceDir, paths.privateDir];
   let cleanedCount = 0;
 
   for (const dir of dirs) {
     const files = findMarkdownFiles(dir);
     for (const file of files) {
+      if (stripMdExt(file).toUpperCase() === 'README') continue;
       try {
         const raw = fs.readFileSync(file, 'utf8');
-        const parsed = parseYamlFrontmatter(raw);
+        const parsed = parseYamlFrontmatter(raw, { applyDefaults: false });
         let modified = false;
 
-        if (Array.isArray(parsed.frontmatter.related) &&
-            parsed.frontmatter.related.some(s => String(s).trim().replace(/\.md$/i, '').toLowerCase() === deletedKey)) {
-          parsed.frontmatter.related = parsed.frontmatter.related.filter(
-            s => String(s).trim().replace(/\.md$/i, '').toLowerCase() !== deletedKey
-          );
-          modified = true;
+        if (parsed.frontmatter.related) {
+          const relList = parseInlineArrayOrList(parsed.frontmatter.related);
+          if (relList.some(s => stripMdExt(s).toLowerCase() === deletedKey)) {
+            parsed.frontmatter.related = relList.filter(
+              s => stripMdExt(s).toLowerCase() !== deletedKey
+            );
+            modified = true;
+          }
         }
 
         if (parsed.frontmatter.overrides) {
           const overridesList = parseInlineArrayOrList(parsed.frontmatter.overrides);
-          if (overridesList.some(s => String(s).trim().replace(/\.md$/i, '').toLowerCase() === deletedKey)) {
+          if (overridesList.some(s => stripMdExt(s).toLowerCase() === deletedKey)) {
             const updated = overridesList.filter(
-              s => String(s).trim().replace(/\.md$/i, '').toLowerCase() !== deletedKey
+              s => stripMdExt(s).toLowerCase() !== deletedKey
             );
             if (updated.length === 0) {
               delete parsed.frontmatter.overrides;
@@ -735,6 +788,8 @@ export function saveMemoryEntry(workspaceRoot, params = {}) {
   }
 
   const cleanSlug = validateSafeSlug(slug, 'memory slug');
+  const hasOldSlug = oldSlug !== undefined && oldSlug !== null && (typeof oldSlug !== 'string' || oldSlug.trim() !== '');
+  const cleanOldSlug = hasOldSlug ? validateSafeSlug(oldSlug, 'old slug') : null;
 
   const normLayer = String(layer).toLowerCase();
   const paths = resolveStoragePaths(workspaceRoot);
@@ -770,12 +825,12 @@ export function saveMemoryEntry(workspaceRoot, params = {}) {
     related: parseInlineArrayOrList(related)
   };
 
-  if (overrides) {
+  if (overrides && (!Array.isArray(overrides) || overrides.length > 0)) {
     frontmatter.overrides = overrides;
   }
 
   const lp = createLayerProvider(workspaceRoot);
-  const isSameSlugUpdate = !oldSlug || oldSlug.trim().replace(/\.md$/i, '').toLowerCase() === cleanSlug.toLowerCase();
+  const isSameSlugUpdate = !cleanOldSlug || cleanOldSlug.toLowerCase() === cleanSlug.toLowerCase();
   let existingMatch = null;
   let targetFile = path.join(targetDir, `${cleanSlug}.md`);
 
@@ -784,9 +839,13 @@ export function saveMemoryEntry(workspaceRoot, params = {}) {
     if (
       existingMatch &&
       path.dirname(path.resolve(existingMatch.path)) !== path.resolve(targetDir) &&
-      path.basename(existingMatch.path, '.md').toLowerCase() === cleanSlug.toLowerCase()
+      stripMdExt(existingMatch.path).toLowerCase() === cleanSlug.toLowerCase()
     ) {
-      targetFile = existingMatch.path;
+      if (stripMdExt(existingMatch.path) === cleanSlug) {
+        targetFile = existingMatch.path;
+      } else {
+        targetFile = path.join(path.dirname(existingMatch.path), `${cleanSlug}.md`);
+      }
     }
   }
 
@@ -796,22 +855,29 @@ export function saveMemoryEntry(workspaceRoot, params = {}) {
   if (isSameSlugUpdate && existingMatch && existingMatch.path !== targetFile && fs.existsSync(existingMatch.path)) {
     if (!isSameInode(existingMatch.path, targetFile)) {
       fs.unlinkSync(existingMatch.path);
+    } else if (path.basename(existingMatch.path) !== path.basename(targetFile)) {
+      try {
+        fs.renameSync(existingMatch.path, targetFile);
+      } catch {}
     }
   }
 
   let rewiredCount = 0;
-  if (oldSlug && oldSlug !== cleanSlug) {
-    const rawOld = oldSlug.trim().replace(/\.md$/i, '');
-    const cleanOld = path.basename(rawOld);
-    if (cleanOld && cleanOld === rawOld && !cleanOld.includes('..')) {
-      const oldMatch = lp.findMemoryFile(cleanOld, normLayer);
-      if (oldMatch && oldMatch.path !== targetFile && fs.existsSync(oldMatch.path)) {
-        if (!isSameInode(oldMatch.path, targetFile)) {
-          fs.unlinkSync(oldMatch.path);
-        }
+  if (cleanOldSlug && cleanOldSlug.toLowerCase() !== cleanSlug.toLowerCase()) {
+    const oldMatch = lp.findMemoryFile(cleanOldSlug, normLayer);
+    if (oldMatch && oldMatch.path !== targetFile && fs.existsSync(oldMatch.path)) {
+      if (!isSameInode(oldMatch.path, targetFile)) {
+        fs.unlinkSync(oldMatch.path);
       }
     }
-    rewiredCount = rewireMemoryReferences(workspaceRoot, oldSlug, cleanSlug);
+    rewiredCount = rewireMemoryReferences(workspaceRoot, cleanOldSlug, cleanSlug, { scopeLayer: normLayer });
+    if (
+      oldMatch?.slug &&
+      stripMdExt(oldMatch.slug).toLowerCase() !== cleanOldSlug.toLowerCase() &&
+      stripMdExt(oldMatch.slug).toLowerCase() !== cleanSlug.toLowerCase()
+    ) {
+      rewiredCount += rewireMemoryReferences(workspaceRoot, oldMatch.slug, cleanSlug, { scopeLayer: normLayer });
+    }
   }
 
   return {
@@ -857,6 +923,12 @@ export function mergeMemoryEntries(workspaceRoot, params = {}) {
     validatedSourceSlugs.push(validateSafeSlug(src, 'source slug'));
   }
 
+  const lp = createLayerProvider(workspaceRoot);
+  const resolvedSources = validatedSourceSlugs.map(cleanSrc => ({
+    cleanSrc,
+    match: lp.findMemoryFile(cleanSrc, normLayer)
+  }));
+
   const saveRes = saveMemoryEntry(workspaceRoot, {
     layer: normLayer,
     slug: targetSlug,
@@ -872,20 +944,23 @@ export function mergeMemoryEntries(workspaceRoot, params = {}) {
     overrides
   });
 
-  const lp = createLayerProvider(workspaceRoot);
   let totalRewired = 0;
-  for (const cleanSrc of validatedSourceSlugs) {
+  for (const { cleanSrc, match: srcMatch } of resolvedSources) {
     if (cleanSrc.toLowerCase() === saveRes.slug.toLowerCase()) continue;
+    if (!srcMatch) continue;
 
-    const srcMatch = lp.findMemoryFile(cleanSrc, normLayer);
-    if (srcMatch && srcMatch.path !== saveRes.path && fs.existsSync(srcMatch.path)) {
+    if (srcMatch.path !== saveRes.path && fs.existsSync(srcMatch.path)) {
       if (!isSameInode(srcMatch.path, saveRes.path)) {
         fs.unlinkSync(srcMatch.path);
       }
     }
-    totalRewired += rewireMemoryReferences(workspaceRoot, cleanSrc, saveRes.slug);
-    if (srcMatch?.slug && srcMatch.slug.toLowerCase() !== cleanSrc.toLowerCase()) {
-      totalRewired += rewireMemoryReferences(workspaceRoot, srcMatch.slug, saveRes.slug);
+    totalRewired += rewireMemoryReferences(workspaceRoot, cleanSrc, saveRes.slug, { scopeLayer: normLayer });
+    if (
+      srcMatch.slug &&
+      stripMdExt(srcMatch.slug).toLowerCase() !== cleanSrc.toLowerCase() &&
+      stripMdExt(srcMatch.slug).toLowerCase() !== saveRes.slug.toLowerCase()
+    ) {
+      totalRewired += rewireMemoryReferences(workspaceRoot, srcMatch.slug, saveRes.slug, { scopeLayer: normLayer });
     }
   }
 
@@ -917,9 +992,14 @@ export function deleteMemoryEntry(workspaceRoot, params = {}) {
   }
 
   fs.unlinkSync(match.path);
-  let cleanedReferences = cleanDanglingReferences(workspaceRoot, cleanSlug);
-  if (match.slug && match.slug !== cleanSlug) {
-    cleanedReferences += cleanDanglingReferences(workspaceRoot, match.slug);
+  let cleanedReferences = 0;
+  if (!lp.findMemoryFile(cleanSlug, 'all')) {
+    cleanedReferences += cleanDanglingReferences(workspaceRoot, cleanSlug, { scopeLayer: normLayer });
+  }
+  if (match.slug && stripMdExt(match.slug).toLowerCase() !== cleanSlug.toLowerCase()) {
+    if (!lp.findMemoryFile(match.slug, 'all')) {
+      cleanedReferences += cleanDanglingReferences(workspaceRoot, match.slug, { scopeLayer: normLayer });
+    }
   }
 
   return {
@@ -938,7 +1018,7 @@ export function syncMemoryLayer(workspaceRoot, params = {}) {
     team: { attempted: false }
   };
 
-  const syncRepo = (dir) => {
+  const syncRepo = (dir, excludeDirs = []) => {
     if (!fs.existsSync(path.join(dir, '.git'))) {
       return { success: false, status: 'not-a-git-repo' };
     }
@@ -948,12 +1028,14 @@ export function syncMemoryLayer(workspaceRoot, params = {}) {
         cwd: dir,
         encoding: 'utf8',
         timeout: 3000,
-        env: gitEnv
+        env: gitEnv,
+        stdio: ['ignore', 'pipe', 'pipe']
       });
-      const dirtyEntries = parsePorcelainZ(dirty);
+      const dirtyEntries = filterDirtyEntriesForSubdirs(dir, parsePorcelainZ(dirty), excludeDirs);
       if (dirtyEntries.length > 0) {
         return { success: false, status: 'dirty-working-copy', dirtyDetails: dirtyEntries.map(e => e.raw) };
       }
+
       let branch = '';
       try {
         branch = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
@@ -978,18 +1060,31 @@ export function syncMemoryLayer(workspaceRoot, params = {}) {
       if (branch.startsWith('promote/') || branch.startsWith('adr/')) {
         return { success: false, status: 'on-promote-branch', branch };
       }
+      let hasUpstream = false;
       try {
-        execFileSync('git', ['branch', `--set-upstream-to=origin/${branch}`, branch], {
+        execFileSync('git', ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'], {
           cwd: dir,
           env: gitEnv,
-          stdio: 'ignore'
+          timeout: 3000,
+          stdio: ['ignore', 'pipe', 'ignore']
         });
+        hasUpstream = true;
       } catch {}
+      if (!hasUpstream) {
+        try {
+          execFileSync('git', ['branch', `--set-upstream-to=origin/${branch}`, branch], {
+            cwd: dir,
+            env: gitEnv,
+            stdio: 'ignore'
+          });
+        } catch {}
+      }
       const pullOut = execFileSync('git', ['pull', '--ff-only'], {
         cwd: dir,
         encoding: 'utf8',
         timeout: 5000,
-        env: gitEnv
+        env: gitEnv,
+        stdio: ['ignore', 'pipe', 'pipe']
       }).trim();
       return { success: true, status: 'synchronized', branch, output: pullOut };
     } catch (err) {
@@ -999,15 +1094,18 @@ export function syncMemoryLayer(workspaceRoot, params = {}) {
 
   const normLayer = String(layer || 'all').trim().toLowerCase() || 'all';
   const teamTargetSlug = normLayer.startsWith('team/') ? normLayer.slice(5) : normLayer;
+  const wantsSpecificTeam = normLayer.startsWith('team/') || (normLayer !== 'all' && normLayer !== 'team' && normLayer !== 'private');
 
   if (normLayer === 'all' || normLayer === 'private') {
     results.private = { attempted: true, ...syncRepo(paths.privateDir) };
   }
   const hasConfiguredTeamRepos = Array.isArray(paths.settings?.teamRepos) && paths.settings.teamRepos.length > 0;
-  const specificTeam = paths.activeTeamDirs ? paths.activeTeamDirs.find(t => t.slug.toLowerCase() === teamTargetSlug) : null;
+  const specificTeam = (wantsSpecificTeam && paths.activeTeamDirs)
+    ? paths.activeTeamDirs.find(t => t.slug.toLowerCase() === teamTargetSlug)
+    : null;
   if (normLayer === 'all' || normLayer === 'team' || specificTeam) {
     if (specificTeam) {
-      const res = syncRepo(specificTeam.dir);
+      const res = syncRepo(specificTeam.dir, specificTeam.excludeDirs || []);
       results.team = {
         attempted: true,
         success: res.success,
@@ -1016,7 +1114,7 @@ export function syncMemoryLayer(workspaceRoot, params = {}) {
     } else if (paths.activeTeamDirs && paths.activeTeamDirs.length > 0) {
       const repoResults = [];
       for (const tRepo of paths.activeTeamDirs) {
-        repoResults.push({ slug: tRepo.slug, name: tRepo.name, ...syncRepo(tRepo.dir) });
+        repoResults.push({ slug: tRepo.slug, name: tRepo.name, ...syncRepo(tRepo.dir, tRepo.excludeDirs || []) });
       }
       results.team = {
         attempted: true,
@@ -1091,8 +1189,9 @@ export function prepareTeamPromotion(workspaceRoot, params = {}) {
   // Resolve target team directory with multi-team repository support
   let targetTeamDir = paths.teamDir;
   let targetTeamSlug = teamSlug || 'default';
+  const hasConfiguredTeamRepos = Array.isArray(paths.settings?.teamRepos) && paths.settings.teamRepos.length > 0;
+  let matchedRepo = null;
   if (paths.activeTeamDirs && paths.activeTeamDirs.length > 0) {
-    let matchedRepo = null;
     if (teamSlug) {
       matchedRepo = paths.activeTeamDirs.find(r => r.slug.toLowerCase() === teamSlug.toLowerCase());
       if (!matchedRepo) {
@@ -1103,6 +1202,12 @@ export function prepareTeamPromotion(workspaceRoot, params = {}) {
     }
     targetTeamDir = matchedRepo.dir;
     targetTeamSlug = matchedRepo.slug;
+  } else if (hasConfiguredTeamRepos) {
+    throw new Error(
+      teamSlug
+        ? `Team repository '${teamSlug}' was not found in settings or is not active.`
+        : 'All configured team repositories are inactive or ignored for this workspace.'
+    );
   } else if (teamSlug && teamSlug !== 'default') {
     throw new Error(`Team repository '${teamSlug}' was not found in settings or is not active.`);
   }
@@ -1119,7 +1224,11 @@ export function prepareTeamPromotion(workspaceRoot, params = {}) {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe']
   });
-  const dirtyEntries = parsePorcelainZ(dirtyRaw);
+  const dirtyEntries = filterDirtyEntriesForSubdirs(
+    targetTeamDir,
+    parsePorcelainZ(dirtyRaw),
+    matchedRepo?.excludeDirs || []
+  );
   if (dirtyEntries.length > 0) {
     throw new Error(
       `Team repository '${targetTeamSlug}' has ${dirtyEntries.length} uncommitted change(s). Commit or stash them before promoting.`
@@ -1177,16 +1286,29 @@ export function prepareTeamPromotion(workspaceRoot, params = {}) {
         } catch {}
       }
       if (hasRemoteRef) {
+        let hasUpstream = false;
         try {
-          execFileSync('git', ['branch', `--set-upstream-to=origin/${defaultBranch}`, defaultBranch], {
+          execFileSync('git', ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'], {
             cwd: targetTeamDir,
             env: gitEnv,
-            stdio: 'ignore'
+            timeout: 3000,
+            stdio: ['ignore', 'pipe', 'ignore']
           });
+          hasUpstream = true;
         } catch {}
+        if (!hasUpstream) {
+          try {
+            execFileSync('git', ['branch', `--set-upstream-to=origin/${defaultBranch}`, defaultBranch], {
+              cwd: targetTeamDir,
+              env: gitEnv,
+              stdio: 'ignore'
+            });
+          } catch {}
+        }
         execFileSync('git', ['pull', '--ff-only'], {
           cwd: targetTeamDir,
           env: gitEnv,
+          timeout: 10000,
           stdio: ['ignore', 'pipe', 'pipe']
         });
       }
@@ -1196,10 +1318,14 @@ export function prepareTeamPromotion(workspaceRoot, params = {}) {
   const dateStr = new Date().toISOString().slice(0, 10);
   const safeBranchSlug = cleanSlug.replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/\.lock$/i, '-lock').replace(/^\.+|\.+$/g, '') || 'entry';
   const branchName = `promote/${dateStr}-${safeBranchSlug}`;
-  try {
-    execFileSync('git', ['checkout', '-b', branchName], { cwd: targetTeamDir, env: gitEnv, stdio: 'ignore' });
-  } catch {
-    execFileSync('git', ['checkout', branchName], { cwd: targetTeamDir, env: gitEnv, stdio: 'ignore' });
+  if (hasCommits) {
+    execFileSync('git', ['checkout', '-B', branchName], { cwd: targetTeamDir, env: gitEnv, stdio: 'ignore' });
+  } else {
+    try {
+      execFileSync('git', ['checkout', '-b', branchName], { cwd: targetTeamDir, env: gitEnv, stdio: 'ignore' });
+    } catch {
+      execFileSync('git', ['symbolic-ref', 'HEAD', `refs/heads/${branchName}`], { cwd: targetTeamDir, env: gitEnv, stdio: 'ignore' });
+    }
   }
 
   let teamContent = '';
@@ -1216,10 +1342,10 @@ export function prepareTeamPromotion(workspaceRoot, params = {}) {
     const teamFm = {
       name: cleanSlug,
       type: fmData.type || 'convention',
-      domain: (fmData.domain || 'general').toLowerCase(),
+      domain: String(fmData.domain || 'general').trim().toLowerCase() || 'general',
       description: fmData.description || 'Team engineering standard',
       verified: fmData.verified || dateStr,
-      related: Array.isArray(fmData.related) ? fmData.related : []
+      related: parseInlineArrayOrList(fmData.related)
     };
 
     teamContent = serializeYamlFrontmatter(teamFm, bodyText);
@@ -1228,6 +1354,12 @@ export function prepareTeamPromotion(workspaceRoot, params = {}) {
     const parsed = parseYamlFrontmatter(rawContent);
 
     const homes = Array.from(new Set([os.homedir(), getHomeDir()].filter(Boolean)));
+    const COMMON_USERNAMES = new Set([
+      'root', 'admin', 'administrator', 'user', 'users', 'test', 'dev', 'node',
+      'app', 'web', 'www', 'www-data', 'nobody', 'daemon', 'system', 'guest',
+      'default', 'builder', 'build', 'runner', 'ci', 'git', 'ubuntu', 'debian',
+      'alpine', 'vscode', 'codespace', 'ec2-user', 'docker'
+    ]);
     let username = '';
     try {
       username = os.userInfo().username;
@@ -1239,7 +1371,7 @@ export function prepareTeamPromotion(workspaceRoot, params = {}) {
       for (const h of homes) {
         out = out.replaceAll(h, '~');
       }
-      if (username && username.length > 1) {
+      if (username && username.length >= 3 && !COMMON_USERNAMES.has(username.toLowerCase())) {
         const escapedUser = username.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         out = out.replace(new RegExp(`\\b${escapedUser}\\b`, 'gi'), '<developer>');
       }
@@ -1253,16 +1385,26 @@ export function prepareTeamPromotion(workspaceRoot, params = {}) {
     const teamFm = {
       name: cleanSlug,
       type: parsed.frontmatter.type || 'convention',
-      domain: (parsed.frontmatter.domain || 'general').toLowerCase(),
+      domain: String(parsed.frontmatter.domain || 'general').trim().toLowerCase() || 'general',
       description: scrubbedDesc,
       verified: dateStr,
-      related: parsed.frontmatter.related || []
+      related: parseInlineArrayOrList(parsed.frontmatter.related)
     };
 
     teamContent = serializeYamlFrontmatter(teamFm, scrubbedBody);
   }
 
-  const targetFile = path.join(targetTeamDir, `${cleanSlug}.md`);
+  const existingTeamFiles = findMarkdownFiles(targetTeamDir, {
+    excludeDirs: matchedRepo?.excludeDirs || null,
+    excludeNestedGitRepos: Boolean(matchedRepo?.excludeNestedGitRepos)
+  }).filter(f => stripMdExt(f).toUpperCase() !== 'README');
+  let targetFile = path.join(targetTeamDir, `${cleanSlug}.md`);
+  for (const f of existingTeamFiles) {
+    if (stripMdExt(f).toLowerCase() === cleanSlug.toLowerCase()) {
+      targetFile = path.join(path.dirname(f), `${cleanSlug}.md`);
+      break;
+    }
+  }
   atomicWriteFileSync(targetFile, teamContent, 'utf8');
 
   return {
@@ -1271,7 +1413,7 @@ export function prepareTeamPromotion(workspaceRoot, params = {}) {
     teamSlug: targetTeamSlug,
     branch: branchName,
     stagedFile: targetFile,
-    prCommand: `gh pr create --base ${defaultBranch} --head "${branchName}" --title "memory: promote ${cleanSlug}" --fill`
+    prCommand: `gh pr create --base ${shQuote(defaultBranch)} --head ${shQuote(branchName)} --title ${shQuote(`memory: promote ${cleanSlug}`)} --fill`
   };
 }
 
@@ -1411,20 +1553,23 @@ export function applyMemoryPatch(workspaceRoot = process.cwd(), patchData = {}) 
       const raw = fs.readFileSync(sourceFilePath, 'utf8');
       const parsed = parseYamlFrontmatter(raw);
       let changed = false;
-      if (relType === 'overrides' && parsed.frontmatter.overrides) {
-        const overridesList = parseInlineArrayOrList(parsed.frontmatter.overrides);
-        const remaining = overridesList.filter(o => String(o).trim().toLowerCase() !== targetClean);
-        if (remaining.length !== overridesList.length) {
-          if (remaining.length === 0) {
-            delete parsed.frontmatter.overrides;
-          } else {
-            parsed.frontmatter.overrides = Array.isArray(parsed.frontmatter.overrides) ? remaining : remaining.join(', ');
+      if (relType === 'overrides') {
+        if (parsed.frontmatter.overrides) {
+          const overridesList = parseInlineArrayOrList(parsed.frontmatter.overrides);
+          const remaining = overridesList.filter(o => stripMdExt(o).toLowerCase() !== targetClean);
+          if (remaining.length !== overridesList.length) {
+            if (remaining.length === 0) {
+              delete parsed.frontmatter.overrides;
+            } else {
+              parsed.frontmatter.overrides = Array.isArray(parsed.frontmatter.overrides) ? remaining : remaining.join(', ');
+            }
+            changed = true;
           }
-          changed = true;
         }
-      } else if (Array.isArray(parsed.frontmatter.related)) {
-        const remaining = parsed.frontmatter.related.filter(s => String(s).trim().toLowerCase() !== targetClean);
-        if (remaining.length !== parsed.frontmatter.related.length) {
+      } else if (parsed.frontmatter.related) {
+        const relatedList = parseInlineArrayOrList(parsed.frontmatter.related);
+        const remaining = relatedList.filter(s => stripMdExt(s).toLowerCase() !== targetClean);
+        if (remaining.length !== relatedList.length) {
           parsed.frontmatter.related = remaining;
           changed = true;
         }

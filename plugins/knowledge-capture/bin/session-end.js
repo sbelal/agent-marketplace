@@ -5,7 +5,8 @@ import {
   getStdinPayload,
   resolveHookWorkspace,
   detectHookPlatform,
-  emitHookMessage
+  emitHookMessage,
+  flushAndExit
 } from './hook-runtime.js';
 
 /**
@@ -64,6 +65,6 @@ async function main() {
 }
 
 main()
-  .then(() => process.exit(0))
-  .catch(() => process.exit(0)); // Fail-safe: never block session exit
+  .then(() => flushAndExit(0))
+  .catch(() => flushAndExit(0)); // Fail-safe: never block session exit
 

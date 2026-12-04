@@ -24,6 +24,7 @@ let activeStudioWorkspace = null;
 export async function renderVisualMemoryStudio(workspaceRoot = process.cwd(), options = {}) {
   const isClaudeCode = Boolean(
     process.env.CLAUDE_PLUGIN_ROOT ||
+    process.env.CLAUDECODE ||
     process.env.CLAUDE_CODE ||
     options.mode === 'browser' ||
     options.platform === 'claude'
@@ -89,7 +90,8 @@ export async function renderVisualMemoryStudio(workspaceRoot = process.cwd(), op
   const htmlContent = generateKnowledgeGraphHtml(resolvedWorkspace, {
     compact: isCompact,
     serverUrl: resolvedServerUrl,
-    studioToken: serverInfo?.server ? (serverInfo?.studioToken || '') : ''
+    studioToken: serverInfo?.server ? (serverInfo?.studioToken || '') : '',
+    graphData
   });
 
   let resolvedHtmlPath = htmlPath;

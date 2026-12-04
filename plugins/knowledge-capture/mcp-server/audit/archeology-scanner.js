@@ -24,7 +24,14 @@ export function mineGitHistoryMemories(workspaceRoot = process.cwd(), options = 
     logOutput = execFileSync(
       'git',
       ['log', '-n', String(maxCommits), '--no-merges', '--format=%x1eCOMMIT:%H%x1f%an%x1f%ad%x1f%s%n%b%nEND_COMMIT', '--date=short'],
-      { cwd: workspaceRoot, encoding: 'utf8', timeout: 5000, maxBuffer: 10 * 1024 * 1024, env: getGitExecEnv() }
+      {
+        cwd: workspaceRoot,
+        encoding: 'utf8',
+        timeout: 5000,
+        maxBuffer: 10 * 1024 * 1024,
+        env: getGitExecEnv(),
+        stdio: ['ignore', 'pipe', 'pipe']
+      }
     );
   } catch (err) {
     return {
@@ -92,7 +99,7 @@ export function mineGitHistoryMemories(workspaceRoot = process.cwd(), options = 
 
     const cleanSubject = subject
       .toLowerCase()
-      .replace(/^(fix|feat|chore|refactor|docs|test|style|perf)\s*(\([^)]+\))?:\s*/i, '')
+      .replace(/^(fix|feat|chore|refactor|docs|test|style|perf)\s*(\([^)]+\))?!?\s*:\s*/i, '')
       .replace(/[^a-z0-9]+/g, '-')
       .replace(/^-+|-+$/g, '')
       .slice(0, 45)
@@ -103,7 +110,7 @@ export function mineGitHistoryMemories(workspaceRoot = process.cwd(), options = 
     if (!slug || seenSlugs.has(slugLower) || existingSlugs.has(slugLower)) continue;
     seenSlugs.add(slugLower);
 
-    const strippedTitle = subject.replace(/^(fix|feat|chore|refactor|docs|test|style|perf)\s*(\([^)]+\))?:\s*/i, '').trim();
+    const strippedTitle = subject.replace(/^(fix|feat|chore|refactor|docs|test|style|perf)\s*(\([^)]+\))?!?\s*:\s*/i, '').trim();
     const title = strippedTitle || subject;
     const titleFormatted = title.charAt(0).toUpperCase() + title.slice(1);
 

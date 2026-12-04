@@ -23,6 +23,7 @@ export {
   getMemoryContent,
   rewireMemoryReferences,
   cleanDanglingReferences,
+  filterDirtyEntriesForSubdirs,
   saveMemoryEntry,
   mergeMemoryEntries,
   deleteMemoryEntry,

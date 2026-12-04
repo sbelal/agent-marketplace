@@ -27,7 +27,7 @@ function safeJsonForHtmlScript(value) {
  * featuring D3 force simulation, domain clusters, staleness alerts, and bidirectional inspector drawer.
  */
 export function generateKnowledgeGraphHtml(workspaceRoot = process.cwd(), options = {}) {
-  const graphData = getKnowledgeGraphData(workspaceRoot);
+  const graphData = options.graphData || getKnowledgeGraphData(workspaceRoot);
   const dataJson = safeJsonForHtmlScript(graphData);
   const isCompact = Boolean(options.compact);
   const serverUrlJson = safeJsonForHtmlScript(options.serverUrl || '');
@@ -789,7 +789,7 @@ export function generateKnowledgeGraphHtml(workspaceRoot = process.cwd(), option
     }
 
     refreshMetrics();
-    document.getElementById('m-efficacy').textContent = (graphData.summary.avgEfficacyScore || 1.0).toFixed(2);
+    document.getElementById('m-efficacy').textContent = (graphData.summary.avgEfficacyScore ?? 1.0).toFixed(2);
 
     // Setup domain filter chips
     const domainsContainer = document.getElementById('domains');
@@ -1201,7 +1201,7 @@ export function generateKnowledgeGraphHtml(workspaceRoot = process.cwd(), option
             headers,
             body: JSON.stringify(staged)
           });
-          const data = await res.json();
+          const data = await res.json().catch(() => ({ error: \`HTTP \${res.status}\` }));
           if (res.ok && data.ok) {
             stagedChanges.modifiedNodes.clear();
             stagedChanges.addedLinks = [];

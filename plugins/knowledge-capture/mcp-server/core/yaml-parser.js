@@ -1,3 +1,39 @@
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function stripInlineYamlComment(raw) {
+  if (!raw || typeof raw !== 'string') return '';
+  let inQuote = null;
+  let bracketDepth = 0;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (inQuote) {
+      if (ch === '\\' && inQuote === '"' && i + 1 < raw.length) {
+        i++;
+      } else if (ch === inQuote) {
+        if (inQuote === "'" && raw[i + 1] === "'") {
+          i++;
+        } else {
+          inQuote = null;
+        }
+      }
+    } else {
+      if (ch === '"' || ch === "'") {
+        const prev = i === 0 ? ' ' : raw[i - 1];
+        if (/[\s[:{,]/.test(prev)) {
+          inQuote = ch;
+        }
+      } else if (ch === '[') {
+        bracketDepth++;
+      } else if (ch === ']' && bracketDepth > 0) {
+        bracketDepth--;
+      } else if (ch === '#' && bracketDepth === 0 && (i === 0 || /\s/.test(raw[i - 1]))) {
+        return raw.slice(0, i).trim();
+      }
+    }
+  }
+  return raw.trim();
+}
+
 export function stripQuotes(str) {
   const s = String(str || '').trim();
   if (s.startsWith('"') && s.endsWith('"') && s.length >= 2) {
@@ -56,7 +92,7 @@ export function parseInlineArrayOrList(rawVal, options = {}) {
       } else {
         current += ch;
       }
-    } else if (ch === '"' || ch === "'") {
+    } else if ((ch === '"' || ch === "'") && current.trim() === '') {
       inQuote = ch;
       current += ch;
     } else if (ch === ',') {
@@ -166,6 +202,23 @@ export function parseYamlFrontmatter(fileContent, options = {}) {
     }
 
     if (indent === 0) {
+      // Handle zero-indent YAML sequence items under an active mapping key (e.g., related:\n- rule-a)
+      if (
+        currentKey &&
+        blockStyle === null &&
+        !isSubMap &&
+        /^-(?:\s|$)/.test(trimmedLine) &&
+        (frontmatter[currentKey] === null || Array.isArray(frontmatter[currentKey]))
+      ) {
+        const item = stripQuotes(stripInlineYamlComment(trimmedLine.replace(/^-\s*/, '').trim()));
+        if (!Array.isArray(frontmatter[currentKey])) {
+          frontmatter[currentKey] = [];
+        }
+        if (item) frontmatter[currentKey].push(item);
+        continue;
+      }
+
+      currentKey = null;
       currentSubKey = null;
       isSubMap = false;
       blockStyle = null;
@@ -175,7 +228,10 @@ export function parseYamlFrontmatter(fileContent, options = {}) {
       const colonIndex = findMappingColonIndex(rawLine);
       if (colonIndex > 0) {
         const key = rawLine.slice(0, colonIndex).trim();
-        const value = rawLine.slice(colonIndex + 1).trim();
+        if (FORBIDDEN_KEYS.has(key)) {
+          continue;
+        }
+        const value = stripInlineYamlComment(rawLine.slice(colonIndex + 1));
 
         if (value === '' || isBlockHeader(value)) {
           const isBlock = isBlockHeader(value);
@@ -192,13 +248,20 @@ export function parseYamlFrontmatter(fileContent, options = {}) {
       }
     } else if (currentKey) {
       const colonIndex = findMappingColonIndex(trimmedLine);
-      if (isSubMap && subBlockStyle !== null && subKeyIndent !== null && indent <= subKeyIndent && colonIndex > 0 && !trimmedLine.startsWith('-')) {
+      if (isSubMap && subBlockStyle !== null && subKeyIndent !== null && indent <= subKeyIndent && colonIndex > 0 && !/^-(?:\s|$)/.test(trimmedLine)) {
         subBlockStyle = null;
         pendingBlankLines = 0;
       }
-      if (blockStyle === null && subBlockStyle === null && colonIndex > 0 && !trimmedLine.startsWith('-')) {
+      const canBeSubMap = frontmatter[currentKey] === null || (typeof frontmatter[currentKey] === 'object' && !Array.isArray(frontmatter[currentKey]));
+      const isListLine = /^-(?:\s|$)/.test(trimmedLine);
+      if (blockStyle === null && subBlockStyle === null && colonIndex > 0 && !isListLine && canBeSubMap) {
         const subKey = trimmedLine.slice(0, colonIndex).trim();
-        const subVal = trimmedLine.slice(colonIndex + 1).trim();
+        if (FORBIDDEN_KEYS.has(subKey)) {
+          isSubMap = true;
+          currentSubKey = null;
+          continue;
+        }
+        const subVal = stripInlineYamlComment(trimmedLine.slice(colonIndex + 1));
 
         if (frontmatter[currentKey] === null || typeof frontmatter[currentKey] !== 'object' || Array.isArray(frontmatter[currentKey])) {
           frontmatter[currentKey] = {};
@@ -218,8 +281,15 @@ export function parseYamlFrontmatter(fileContent, options = {}) {
         } else {
           frontmatter[currentKey][subKey] = stripQuotes(subVal);
         }
-      } else if (blockStyle === null && subBlockStyle === null && trimmedLine.startsWith('-')) {
-        const item = stripQuotes(trimmedLine.replace(/^-\s*/, '').trim());
+      } else if (
+        blockStyle === null &&
+        subBlockStyle === null &&
+        isListLine &&
+        (isSubMap && currentSubKey
+          ? (frontmatter[currentKey][currentSubKey] === null || Array.isArray(frontmatter[currentKey][currentSubKey]))
+          : (frontmatter[currentKey] === null || Array.isArray(frontmatter[currentKey])))
+      ) {
+        const item = stripQuotes(stripInlineYamlComment(trimmedLine.replace(/^-\s*/, '').trim()));
         if (isSubMap && currentSubKey) {
           if (!Array.isArray(frontmatter[currentKey][currentSubKey])) {
             frontmatter[currentKey][currentSubKey] = [];
@@ -240,7 +310,7 @@ export function parseYamlFrontmatter(fileContent, options = {}) {
               subBlockStyle || 'folded'
             );
           }
-        } else {
+        } else if (!isSubMap) {
           if (typeof frontmatter[currentKey] === 'string') {
             frontmatter[currentKey] = appendBlockSegment(
               frontmatter[currentKey],
@@ -315,7 +385,7 @@ function formatYamlScalar(val) {
   const needsQuoting =
     /[\r\n]/.test(str) ||
     str !== str.trim() ||
-    /[:#]/.test(str) && (str.includes(': ') || str.endsWith(':') || str.includes(' #') || str.startsWith('#')) ||
+    ((/[:#]/.test(str)) && (/:\s/.test(str) || str.endsWith(':') || /\s#/.test(str) || str.startsWith('#'))) ||
     /^[\[{}\-*&!>|'"@`%,?]/.test(str) ||
     /["']/.test(str);
   return needsQuoting ? JSON.stringify(str) : str;
@@ -385,6 +455,9 @@ export function serializeYamlFrontmatter(frontmatter, body) {
 
   lines.push('---');
   lines.push('');
-  lines.push(body ? body.trimStart() : '');
+  const cleanBody = body ? String(body).trimStart().replace(/\r?\n+$/, '') : '';
+  if (cleanBody) {
+    lines.push(cleanBody);
+  }
   return lines.join('\n') + '\n';
 }

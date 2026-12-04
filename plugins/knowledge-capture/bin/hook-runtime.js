@@ -7,9 +7,11 @@ import path from 'node:path';
  * across SessionStart, SessionEnd, and claude-rules hooks.
  */
 
+const MAX_STDIN_BYTES = 1024 * 1024;
+
 export async function getStdinPayload(timeoutMs = 150) {
   return new Promise((resolve) => {
-    if (process.stdin.isTTY) {
+    if (process.stdin.isTTY || process.stdin.readableEnded) {
       return resolve({});
     }
     let settled = false;
@@ -35,7 +37,9 @@ export async function getStdinPayload(timeoutMs = 150) {
     };
 
     const onData = (chunk) => {
-      data += chunk;
+      if (data.length < MAX_STDIN_BYTES) {
+        data += chunk.slice(0, MAX_STDIN_BYTES - data.length);
+      }
     };
 
     const onEnd = () => {
@@ -73,8 +77,11 @@ export function resolveHookWorkspace(payload = {}) {
 }
 
 export function detectHookPlatform(payload = {}) {
-  const isClaudeCode = Boolean(process.env.CLAUDE_PLUGIN_ROOT || process.env.CLAUDE_CODE);
-  const isAntigravity = !isClaudeCode || Boolean(payload && payload.conversationId);
+  const isAntigravityPayload = Boolean(payload && (payload.conversationId || Array.isArray(payload.workspacePaths)));
+  const isClaudeEnv = Boolean(process.env.CLAUDE_PLUGIN_ROOT || process.env.CLAUDECODE || process.env.CLAUDE_CODE);
+  const isClaudePayload = Boolean(payload && (payload.session_id || payload.hook_event_name));
+  const isClaudeCode = (isClaudeEnv || isClaudePayload) && !isAntigravityPayload;
+  const isAntigravity = !isClaudeCode;
   return { isClaudeCode, isAntigravity };
 }
 
@@ -86,5 +93,25 @@ export function emitHookMessage(message, { isAntigravity, stdout = process.stdou
     stdout.write(JSON.stringify({ injectSteps }) + '\n');
   } else if (message) {
     stdout.write(message.endsWith('\n') ? message : `${message}\n`);
+  }
+}
+
+export function flushAndExit(code = 0) {
+  let done = false;
+  const finish = () => {
+    if (done) return;
+    done = true;
+    process.exit(code);
+  };
+  const timer = setTimeout(finish, 250);
+  if (typeof timer.unref === 'function') timer.unref();
+  try {
+    process.stdout.write('', () => {
+      clearTimeout(timer);
+      finish();
+    });
+  } catch {
+    clearTimeout(timer);
+    finish();
   }
 }

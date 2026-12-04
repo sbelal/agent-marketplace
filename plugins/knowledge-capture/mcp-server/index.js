@@ -52,7 +52,8 @@ import {
   dreamMemoryConsolidationAsync,
   correlateTestExecutionEfficacy,
   stopStudioService,
-  resetDatabaseInstance
+  resetDatabaseInstance,
+  flushPendingTelemetry
 } from './sqlite-index.js';
 
 /**
@@ -1013,7 +1014,7 @@ async function handleRequest(message) {
 
           case 'search_memories':
             resultData = await searchMemoriesHybrid(workspaceRoot, args.query, {
-              limit: args.limit || 5,
+              limit: args.limit ?? 5,
               mode: args.mode || 'hybrid',
               format: args.format || 'compact'
             });
@@ -1271,8 +1272,26 @@ async function shutdownServer(code = 0) {
   } catch {}
 
   try {
+    flushPendingTelemetry();
+  } catch {}
+
+  try {
     resetDatabaseInstance();
   } catch {}
+
+  await new Promise((resolve) => {
+    const timer = setTimeout(resolve, 250);
+    if (typeof timer.unref === 'function') timer.unref();
+    try {
+      process.stdout.write('', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    } catch {
+      clearTimeout(timer);
+      resolve();
+    }
+  });
 
   process.exit(code);
 }

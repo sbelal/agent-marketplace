@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { resolveStoragePaths, getGitExecEnv } from './storage-paths.js';
+import { resolveStoragePaths, getGitExecEnv, stripMdExt } from './storage-paths.js';
 import { parsePorcelainZ } from './memory-store.js';
 import { findMarkdownFiles } from '../retrieval/shadow-resolver.js';
 import { searchMemoriesHybrid } from '../retrieval/hybrid-search.js';
@@ -9,7 +9,7 @@ import { searchMemoriesHybrid } from '../retrieval/hybrid-search.js';
 const MAX_TAIL_BYTES = 512 * 1024;
 const MAX_JSON_ARRAY_BYTES = 5 * 1024 * 1024;
 
-function extractContentText(content) {
+function extractContentText(content, { excludeToolUse = false } = {}) {
   if (!content) return '';
   if (typeof content === 'string') return content;
   if (Array.isArray(content)) {
@@ -18,8 +18,11 @@ function extractContentText(content) {
         if (!block) return '';
         if (typeof block === 'string') return block;
         if (typeof block === 'object') {
+          if (excludeToolUse && (block.type === 'tool_result' || block.type === 'tool_use')) {
+            return '';
+          }
           if (typeof block.text === 'string') return block.text;
-          if (block.content !== undefined) return extractContentText(block.content);
+          if (block.content !== undefined) return extractContentText(block.content, { excludeToolUse });
           if (typeof block.message === 'string') return block.message;
           if (block.systemMessage?.systemMessage) return String(block.systemMessage.systemMessage);
         }
@@ -29,8 +32,11 @@ function extractContentText(content) {
       .join('\n');
   }
   if (typeof content === 'object') {
+    if (excludeToolUse && (content.type === 'tool_result' || content.type === 'tool_use')) {
+      return '';
+    }
     if (typeof content.text === 'string') return content.text;
-    if (content.content !== undefined) return extractContentText(content.content);
+    if (content.content !== undefined) return extractContentText(content.content, { excludeToolUse });
     if (typeof content.message === 'string') return content.message;
     if (content.systemMessage?.systemMessage) return String(content.systemMessage.systemMessage);
     return '';
@@ -38,13 +44,35 @@ function extractContentText(content) {
   return String(content);
 }
 
+function normalizeTranscriptItem(obj) {
+  if (!obj || typeof obj !== 'object') return obj;
+  if (obj.message && typeof obj.message === 'object') {
+    return {
+      role: obj.message.role || obj.type,
+      content: obj.message.content ?? obj.content
+    };
+  }
+  return obj;
+}
+
+function readBoundedFromFd(fd, offset, maxBytes) {
+  const buf = Buffer.alloc(maxBytes);
+  let totalRead = 0;
+  while (totalRead < maxBytes) {
+    const bytesRead = fs.readSync(fd, buf, totalRead, maxBytes - totalRead, offset + totalRead);
+    if (bytesRead <= 0) break;
+    totalRead += bytesRead;
+  }
+  return buf.subarray(0, totalRead).toString('utf8');
+}
+
 function readTranscriptFromPath(transcriptPath) {
   if (!transcriptPath || typeof transcriptPath !== 'string' || !fs.existsSync(transcriptPath)) {
-    return [];
+    return null;
   }
   try {
     const stat = fs.statSync(transcriptPath);
-    if (!stat.isFile() || stat.size === 0) return [];
+    if (!stat.isFile() || stat.size === 0) return null;
 
     let firstNonWs = '';
     const fd = fs.openSync(transcriptPath, 'r');
@@ -56,30 +84,30 @@ function readTranscriptFromPath(transcriptPath) {
       firstNonWs = headBuf.subarray(0, headRead).toString('utf8').trimStart().charAt(0);
 
       if (firstNonWs === '[') {
-        if (stat.size > MAX_JSON_ARRAY_BYTES) return [];
-        raw = fs.readFileSync(transcriptPath, 'utf8');
+        if (stat.size > MAX_JSON_ARRAY_BYTES) return null;
+        raw = readBoundedFromFd(fd, 0, stat.size);
       } else if (stat.size > MAX_TAIL_BYTES) {
         isTailRead = true;
         const startOffset = stat.size - MAX_TAIL_BYTES;
-        const tailBuf = Buffer.alloc(MAX_TAIL_BYTES);
-        const bytesRead = fs.readSync(fd, tailBuf, 0, MAX_TAIL_BYTES, startOffset);
-        raw = tailBuf.subarray(0, bytesRead).toString('utf8');
+        raw = readBoundedFromFd(fd, startOffset, MAX_TAIL_BYTES);
       } else {
-        raw = fs.readFileSync(transcriptPath, 'utf8');
+        raw = readBoundedFromFd(fd, 0, stat.size);
       }
     } finally {
       fs.closeSync(fd);
     }
 
+    const startsAtLineBoundary = raw.startsWith('\n') || raw.startsWith('\r\n');
     const trimmed = raw.trim();
-    if (!trimmed) return [];
+    if (!trimmed) return null;
     if (firstNonWs === '[' && trimmed.startsWith('[')) {
       const parsed = JSON.parse(trimmed);
-      return Array.isArray(parsed) ? parsed : [];
+      if (!Array.isArray(parsed) || parsed.length === 0) return null;
+      return parsed.slice(-200).map(item => normalizeTranscriptItem(item));
     }
 
     let rawLines = trimmed.split(/\r?\n/);
-    if (isTailRead && rawLines.length > 1) {
+    if (isTailRead && !startsAtLineBoundary && rawLines.length > 1) {
       rawLines = rawLines.slice(1);
     }
     const lines = rawLines.slice(-200);
@@ -87,18 +115,12 @@ function readTranscriptFromPath(transcriptPath) {
     for (const line of lines) {
       if (!line.trim()) continue;
       try {
-        const obj = JSON.parse(line);
-        // Handle both flat {role, content} and nested Claude Code {type, message: {role, content}} JSONL shapes
-        if (obj.message && typeof obj.message === 'object') {
-          messages.push({ role: obj.message.role || obj.type, content: obj.message.content || obj.content });
-        } else {
-          messages.push(obj);
-        }
+        messages.push(normalizeTranscriptItem(JSON.parse(line)));
       } catch {}
     }
-    return messages;
+    return messages.length > 0 ? messages : null;
   } catch {
-    return [];
+    return null;
   }
 }
 
@@ -111,8 +133,14 @@ export async function proactiveMemoryProbe(workspaceRoot = process.cwd(), queryO
     return { triggered: false, count: 0, matches: [], advisoryMessage: '' };
   }
 
-  const threshold = typeof options.threshold === 'number' ? options.threshold : 0.55;
-  const limit = options.limit || 3;
+  const safeOptions = (options && typeof options === 'object') ? options : {};
+  const threshold = (typeof safeOptions.threshold === 'number' && Number.isFinite(safeOptions.threshold))
+    ? Math.max(0, Math.min(1, safeOptions.threshold))
+    : 0.55;
+  const rawLimit = safeOptions.limit;
+  const limit = (typeof rawLimit === 'number' && Number.isFinite(rawLimit))
+    ? Math.max(1, Math.min(100, Math.floor(rawLimit)))
+    : 3;
   const matches = await searchMemoriesHybrid(workspaceRoot, queryOrContext, {
     limit,
     mode: 'hybrid'
@@ -140,12 +168,12 @@ export async function proactiveMemoryProbe(workspaceRoot = process.cwd(), queryO
   };
 }
 
-function toTextArray(input) {
+function toTextArray(input, opts = {}) {
   if (!input) return [];
   if (Array.isArray(input)) {
-    return input.map(item => extractContentText(item)).filter(Boolean);
+    return input.map(item => extractContentText(item, opts)).filter(Boolean);
   }
-  const text = extractContentText(input);
+  const text = extractContentText(input, opts);
   return text ? [text] : [];
 }
 
@@ -155,6 +183,7 @@ function toTextArray(input) {
  * session-end memory candidates before closing a session or compacting context.
  */
 export function autoElicitSessionKnowledge(workspaceRoot = process.cwd(), options = {}) {
+  const safeOptions = (options && typeof options === 'object') ? options : {};
   const result = {
     workspace: workspaceRoot,
     has_uncommitted_changes: false,
@@ -196,10 +225,17 @@ export function autoElicitSessionKnowledge(workspaceRoot = process.cwd(), option
   }
 
   // Hydrate transcript from transcript_path (Claude Code SessionEnd hook) if inline transcript omitted
-  const effectiveTranscript = options.transcript !== undefined
-    ? options.transcript
-    : readTranscriptFromPath(options.transcript_path || options.transcriptPath);
-  const resolvedOptions = effectiveTranscript ? { ...options, transcript: effectiveTranscript } : options;
+  const effectiveTranscript = safeOptions.transcript !== undefined
+    ? safeOptions.transcript
+    : readTranscriptFromPath(safeOptions.transcript_path || safeOptions.transcriptPath);
+  const hasNonEmptyTranscript = Boolean(
+    effectiveTranscript &&
+    ((typeof effectiveTranscript === 'string' && effectiveTranscript.trim().length > 0) ||
+      (Array.isArray(effectiveTranscript) && effectiveTranscript.length > 0))
+  );
+  const resolvedOptions = hasNonEmptyTranscript
+    ? { ...safeOptions, transcript: effectiveTranscript }
+    : safeOptions;
 
   const paths = resolveStoragePaths(workspaceRoot);
   const now = Date.now();
@@ -210,7 +246,7 @@ export function autoElicitSessionKnowledge(workspaceRoot = process.cwd(), option
     try {
       const files = findMarkdownFiles(dir);
       for (const filePath of files) {
-        if (path.basename(filePath, '.md').toUpperCase() === 'README') continue;
+        if (stripMdExt(filePath).toUpperCase() === 'README') continue;
         const stat = fs.statSync(filePath);
         if (stat.mtimeMs >= threeHoursAgo) {
           count++;
@@ -280,7 +316,7 @@ export function autoElicitSessionKnowledge(workspaceRoot = process.cwd(), option
       if (item && typeof item === 'object') {
         const isUser = item.role === 'user' || item.type === 'USER_INPUT' || item.source === 'USER_EXPLICIT';
         if (isUser && item.content) {
-          const text = extractContentText(item.content);
+          const text = extractContentText(item.content, { excludeToolUse: true });
           if (text) feedbackTexts.push(text);
         }
       }
@@ -312,8 +348,8 @@ export function autoElicitSessionKnowledge(workspaceRoot = process.cwd(), option
       }
     }
 
-    // Detect explicit "prefer X over Y" or "always/never do X" rules
-    const preferMatch = text.match(/prefer\s+([^,.;\n]+?)\s+(?:over|instead of)\s+([^,.;\n]+)/i);
+    // Detect explicit "prefer X over Y" (bounded non-overlapping classes prevent ReDoS) and "always/never do X" independently
+    const preferMatch = text.match(/\bprefer[ \t]+([^\s,.;\n](?:[^,.;\n]{0,78}?[^\s,.;\n])?)[ \t]+(?:over|instead of)[ \t]+([^\s,.;\n][^,.;\n]{0,79})/i);
     if (preferMatch) {
       userPrefSignals++;
       result.signal_evidence.user_preference_excerpts.push(text.slice(0, 200));
@@ -333,28 +369,28 @@ export function autoElicitSessionKnowledge(workspaceRoot = process.cwd(), option
           elicited_from: 'user_feedback'
         });
       }
-    } else {
-      const directiveMatch = text.match(/\b(always\s+use|never\s+use|avoid\s+using|do\s+not\s+use|don't\s+use)\s+([^,.;\n!?]{2,60})/i);
-      if (directiveMatch) {
-        userPrefSignals++;
-        result.signal_evidence.user_preference_excerpts.push(text.slice(0, 200));
-        const verb = directiveMatch[1].trim().toLowerCase();
-        const subject = directiveMatch[2].trim();
-        const isPositive = verb.startsWith('always');
-        const subPart = subject.replace(/[^a-zA-Z0-9_-]/g, '-').toLowerCase().replace(/--+/g, '-').slice(0, 24).replace(/^-+|-+$/g, '') || 'directive';
-        const slug = `user-preference-${subPart}`.slice(0, 40).replace(/-+$/g, '');
-        if (!result.suggested_candidates.some(c => c.slug === slug)) {
-          result.suggested_candidates.push({
-            slug,
-            title: `User Preference: ${isPositive ? 'Always use' : 'Avoid'} ${subject}`,
-            domain: 'workflow',
-            type: 'preference',
-            layer: 'private',
-            description: `When selecting tools or approaches involving ${subject}`,
-            suggested_body: `# User Preference: ${isPositive ? 'Always use' : 'Avoid'} ${subject}\n\n## Preferred Way of Working\n- ${isPositive ? `Always use \`${subject}\`.` : `Never/avoid using \`${subject}\`.`}\n\n## How to Apply\n- Follow this workflow preference across future sessions unless overridden.`,
-            elicited_from: 'user_feedback'
-          });
-        }
+    }
+
+    const directiveMatch = text.match(/\b(always\s+use|never\s+use|avoid\s+using|do\s+not\s+use|don't\s+use)\s+([^,.;\n!?]{2,60})/i);
+    if (directiveMatch) {
+      userPrefSignals++;
+      result.signal_evidence.user_preference_excerpts.push(text.slice(0, 200));
+      const verb = directiveMatch[1].trim().toLowerCase();
+      const subject = directiveMatch[2].trim();
+      const isPositive = verb.startsWith('always');
+      const subPart = subject.replace(/[^a-zA-Z0-9_-]/g, '-').toLowerCase().replace(/--+/g, '-').slice(0, 24).replace(/^-+|-+$/g, '') || 'directive';
+      const slug = `user-preference-${subPart}`.slice(0, 40).replace(/-+$/g, '');
+      if (!result.suggested_candidates.some(c => c.slug === slug)) {
+        result.suggested_candidates.push({
+          slug,
+          title: `User Preference: ${isPositive ? 'Always use' : 'Avoid'} ${subject}`,
+          domain: 'workflow',
+          type: 'preference',
+          layer: 'private',
+          description: `When selecting tools or approaches involving ${subject}`,
+          suggested_body: `# User Preference: ${isPositive ? 'Always use' : 'Avoid'} ${subject}\n\n## Preferred Way of Working\n- ${isPositive ? `Always use \`${subject}\`.` : `Never/avoid using \`${subject}\`.`}\n\n## How to Apply\n- Follow this workflow preference across future sessions unless overridden.`,
+          elicited_from: 'user_feedback'
+        });
       }
     }
   }
@@ -368,12 +404,12 @@ export function autoElicitSessionKnowledge(workspaceRoot = process.cwd(), option
   for (const cmd of rawCommands) {
     if (!cmd) continue;
     if (typeof cmd === 'object') {
-      if (cmd.exitCode && cmd.exitCode !== 0) {
+      if (cmd.exitCode !== undefined && cmd.exitCode !== null && cmd.exitCode !== '' && Number(cmd.exitCode) !== 0) {
         errorTexts.push(`${cmd.command || 'command'} failed with exit code ${cmd.exitCode}: ${cmd.stderr || cmd.error || ''}`);
       } else if (cmd.error) {
         errorTexts.push(`${cmd.command || 'command'}: ${cmd.error}`);
       }
-    } else if (typeof cmd === 'string' && /(?:failed with exit code [1-9]\d*|command failed|fatal:|error:|exception:)/i.test(cmd)) {
+    } else if (typeof cmd === 'string' && /(?:failed with exit code [1-9]\d*|command failed\b|fatal:|error:|exception:)/i.test(cmd)) {
       errorTexts.push(cmd);
     }
   }
@@ -382,14 +418,14 @@ export function autoElicitSessionKnowledge(workspaceRoot = process.cwd(), option
     for (const item of resolvedOptions.transcript) {
       if (item && typeof item === 'object' && item.content) {
         const textContent = extractContentText(item.content);
-        const errorMatches = textContent.match(/(?:Error:|Exception:|failed with exit code [1-9]\d*|ENOENT|ECONNREFUSED|TypeError:|AssertionError:)[^\n]+/gi);
+        const errorMatches = textContent.match(/(?:Error:|Exception:|failed with exit code [1-9]\d*|command failed\b|ENOENT|ECONNREFUSED|TypeError:|AssertionError:)[^\n]+/gi);
         if (errorMatches) {
           errorTexts.push(...errorMatches.slice(0, 2));
         }
       }
     }
   } else if (typeof resolvedOptions.transcript === 'string') {
-    const errorMatches = resolvedOptions.transcript.match(/(?:Error:|Exception:|failed with exit code [1-9]\d*|ENOENT|ECONNREFUSED|TypeError:|AssertionError:)[^\n]+/gi);
+    const errorMatches = resolvedOptions.transcript.match(/(?:Error:|Exception:|failed with exit code [1-9]\d*|command failed\b|ENOENT|ECONNREFUSED|TypeError:|AssertionError:)[^\n]+/gi);
     if (errorMatches) {
       errorTexts.push(...errorMatches.slice(0, 3));
     }
@@ -399,18 +435,18 @@ export function autoElicitSessionKnowledge(workspaceRoot = process.cwd(), option
   for (const errText of errorTexts) {
     if (!errText || typeof errText !== 'string') continue;
     const isFromExplicitErrorLog = rawErrorLogs.includes(errText);
-    const errorMatch = errText.match(/(?:(?:Error|Exception|TypeError|AssertionError|Fatal|Crash):\s*|failed with exit code [1-9]\d*|ENOENT|ECONNREFUSED\b)[^\n,]+/i)
+    const errorMatch = errText.match(/(?:(?:Error|Exception|TypeError|AssertionError|Fatal|Crash):\s*|failed with exit code [1-9]\d*|command failed\b|ENOENT|ECONNREFUSED\b)[^\n,]+/i)
       || (isFromExplicitErrorLog && errText.match(/^[a-zA-Z0-9_\-\.\/]+(?:[:\s][^\n,]+)?/i));
 
     if (errorMatch) {
-      debugSignals++;
-      result.signal_evidence.error_log_excerpts.push(errText.slice(0, 200));
       const rawSnippet = errorMatch[0].trim();
       const errSnippet = rawSnippet.slice(0, 60);
       const cleanPart = errSnippet.replace(/^(?:Error|Exception|TypeError|AssertionError|Fatal|Crash):\s*/i, '');
       const errSlugPart = cleanPart.replace(/[^a-zA-Z0-9_-]/g, '-').toLowerCase().replace(/--+/g, '-').slice(0, 30).replace(/^-+|-+$/g, '');
       const slug = `debug-gotcha-${errSlugPart || 'runtime-issue'}`;
       if (!result.suggested_candidates.some(c => c.slug === slug)) {
+        debugSignals++;
+        result.signal_evidence.error_log_excerpts.push(errText.slice(0, 200));
         result.suggested_candidates.push({
           slug,
           title: `Zero-Code Debugging: ${errSnippet}`,
@@ -426,8 +462,9 @@ export function autoElicitSessionKnowledge(workspaceRoot = process.cwd(), option
     }
   }
 
-  const hasExplicitContext = Boolean(resolvedOptions.transcript || resolvedOptions.userFeedback || resolvedOptions.feedback || resolvedOptions.errorLogs || resolvedOptions.force);
-  result.elicitation_needed = (result.has_uncommitted_changes || result.suggested_candidates.length > 0) && (hasExplicitContext || result.recent_memory_captures === 0);
+  const hasTacitSignals = userPrefSignals > 0 || debugSignals > 0;
+  const hasExplicitTrigger = Boolean(resolvedOptions.force) || hasTacitSignals;
+  result.elicitation_needed = (result.has_uncommitted_changes || result.suggested_candidates.length > 0) && (hasExplicitTrigger || result.recent_memory_captures === 0);
 
   if (result.suggested_candidates.length > 0) {
     result.session_summary = `Audited session context. Identified ${result.modified_files.length} modified file(s), ${userPrefSignals} user preference signal(s), and ${debugSignals} debugging insight(s). Proposed ${result.suggested_candidates.length} memory candidate(s).`;

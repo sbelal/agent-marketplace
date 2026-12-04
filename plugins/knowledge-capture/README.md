@@ -121,12 +121,12 @@ The plugin includes a lightweight, zero-dependency Node.js stdio **Model Context
 
 ## 🔄 Lifecycle Hooks (`SessionStart` & `SessionEnd`)
 
-1. **`SessionStart` (`bin/session-start.js`):**
+1. **`SessionStart` (`bin/session-start.js` & `bin/claude-rules.js`):**
    - Reads `settings.json`.
    - Executes non-blocking `git pull --ff-only` on configured private and active team remotes with strict network/SSH guards (`timeout: 3000` ms, `GIT_TERMINAL_PROMPT=0`, `GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=3"`).
    - Alerts if a Team clone is on a promotion branch or behind upstream, or if entries are stale (`verified` > 180 days).
    - Audits the Private layer for uncommitted Git modifications.
-   - Injects memory counts per layer, active domain breakdown, and operational recall/capture directives into session context.
+   - Injects memory counts per layer, active domain breakdown, and operational recall/capture directives into session context (with `bin/claude-rules.js` injecting `rules/AGENTS.md` on Claude Code within its separate 10,000-char stdout budget).
 
 2. **`SessionEnd` Sentinel (`bin/session-end.js`):**
    - Fires exclusively upon session wrap-up / termination (mapped to `SessionEnd` to eliminate alert fatigue during normal user interrupts).
@@ -148,6 +148,7 @@ These skills appear directly in the user's slash command palette:
 | **`/kc-bootstrap`** | None | Scans project ADRs, CI workflows, linters, Dockerfiles, and contribution guides to auto-discover and bootstrap Workspace memory rules. |
 | **`/kc-elicit`** | None | Audits uncommitted workspace diffs to auto-synthesize and propose session-end memories before closing. |
 | **`/kc-drift`** | `[domain]` | Runs the Semantic Contradiction & Codebase Drift Detection Engine across memories to discover conflicting directives and outdated rules. |
+| **`/kc-dream`** | `[domain] [threshold]` | Clusters semantically overlapping memories using multi-vector embeddings and proposes consolidated master architectural guidelines. |
 | **`/kc-studio`** | `[port]` | Launches the interactive standalone Knowledge Capture Studio in your local browser with direct 1-click browser-to-disk auto-save persistence (`POST /api/patch`). |
 | **`/kc-graph`** | None | Generates the interactive Bidirectional Memory Studio HTML canvas with D3 force physics, Connect Mode (edge drawing), and Quick Edit Drawer. |
 | **`/kc-status`** | None | Prints detailed health, active domain breakdown, stale entry counts (`verified` > 180 days), multi-team repository status, and uncommitted modifications across layers. |
@@ -179,8 +180,8 @@ For automation, headless CI runs, or terminal workflows:
   - `--remove-team <slug>`: Remove a team repository configuration.
   - `--embedding-engine <onnx|heuristic>`: Configure semantic vector embedding engine (`onnx` 384-d or `heuristic` 128-d).
   - `--no-install`: Skip automatic dependency installation.
-- **`node ./bin/status.js`**: Prints formatted memory statistics, domain breakdowns, and Git health directly to stdout.
-- **`node ./bin/pull.js [team|private|all|<slug>]`**: Fast-forwards local Git clones from remote upstreams.
+- **`node ./bin/status.js [--workspace <path>] [--json]`**: Prints formatted memory statistics, domain breakdowns, and Git health (or machine-readable JSON with `--json`).
+- **`node ./bin/pull.js [--workspace <path>] [team|private|all|<slug>]`**: Fast-forwards local Git clones from remote upstreams.
 - **`node ./bin/sync-manifests.js [--check]`**: Synchronizes plugin manifests and validates zero configuration drift across Antigravity and Claude Code.
 
 ---

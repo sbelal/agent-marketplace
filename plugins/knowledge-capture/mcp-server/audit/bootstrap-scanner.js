@@ -1,10 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { resolveStoragePaths, getGitExecEnv } from '../core/storage-paths.js';
+import { resolveStoragePaths, getGitExecEnv, stripMdExt } from '../core/storage-paths.js';
 import { parseYamlFrontmatter, serializeYamlFrontmatter } from '../core/yaml-parser.js';
 import { findMarkdownFiles } from '../retrieval/shadow-resolver.js';
-import { atomicWriteFileSync, parsePorcelainZ } from '../core/memory-store.js';
+import { atomicWriteFileSync, parsePorcelainZ, filterDirtyEntriesForSubdirs } from '../core/memory-store.js';
 
 /**
  * Ingests an Architectural Decision Record (ADR) file cleanly into memory.
@@ -39,18 +39,19 @@ export function ingestTeamAdr(workspaceRoot, adrFilePath, options = {}) {
 
   const paths = resolveStoragePaths(workspaceRoot);
   let targetDir = paths.workspaceDir;
+  let matchedRepo = null;
   if (targetLayer === 'private') {
     targetDir = paths.privateDir;
   } else if (isTeamLayer) {
     const specifiedSlug = options.teamSlug || (targetLayer.startsWith('team/') ? targetLayer.slice(5) : null);
     if (paths.activeTeamDirs && paths.activeTeamDirs.length > 0) {
-      const match = specifiedSlug
+      matchedRepo = specifiedSlug
         ? paths.activeTeamDirs.find(r => r.slug.toLowerCase() === specifiedSlug.toLowerCase())
         : paths.activeTeamDirs[0];
-      if (!match) {
+      if (!matchedRepo) {
         throw new Error(`Team repository '${specifiedSlug}' was not found in settings or is not active.`);
       }
-      targetDir = match.dir;
+      targetDir = matchedRepo.dir;
     } else if (paths.settings?.teamRepos && paths.settings.teamRepos.length > 0) {
       throw new Error('No active team repositories are configured in settings.');
     } else if (specifiedSlug && specifiedSlug.toLowerCase() !== 'default') {
@@ -88,10 +89,20 @@ export function ingestTeamAdr(workspaceRoot, adrFilePath, options = {}) {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe']
     });
-    const dirtyEntries = parsePorcelainZ(dirtyRaw);
+    const dirtyEntries = filterDirtyEntriesForSubdirs(targetDir, parsePorcelainZ(dirtyRaw), matchedRepo?.excludeDirs || []);
     if (dirtyEntries.length > 0) {
       throw new Error(`Team repository at '${targetDir}' has uncommitted changes. Commit or stash before ingesting ADR.`);
     }
+
+    let hasCommits = false;
+    try {
+      execFileSync('git', ['rev-parse', '--verify', '--quiet', 'HEAD'], {
+        cwd: targetDir,
+        env: gitEnv,
+        stdio: 'ignore'
+      });
+      hasCommits = true;
+    } catch {}
 
     const desiredBranch = `adr/${slug}`;
     let baseBranch = null;
@@ -117,17 +128,34 @@ export function ingestTeamAdr(workspaceRoot, adrFilePath, options = {}) {
         } catch {}
       }
     }
-    if (baseBranch) {
+    if (!baseBranch && hasCommits) {
+      try {
+        const cur = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
+          cwd: targetDir,
+          env: gitEnv,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore']
+        }).trim();
+        if (cur && cur !== 'HEAD' && !cur.startsWith('promote/') && !cur.startsWith('adr/')) {
+          baseBranch = cur;
+        }
+      } catch {}
+    }
+
+    if (hasCommits && baseBranch) {
       execFileSync('git', ['checkout', baseBranch], { cwd: targetDir, env: gitEnv, stdio: 'ignore' });
     }
 
-    try {
-      execFileSync('git', ['checkout', '-b', desiredBranch], { cwd: targetDir, env: gitEnv, stdio: 'ignore' });
-      branchName = desiredBranch;
-    } catch {
-      execFileSync('git', ['checkout', desiredBranch], { cwd: targetDir, env: gitEnv, stdio: 'ignore' });
-      branchName = desiredBranch;
+    if (hasCommits) {
+      execFileSync('git', ['checkout', '-B', desiredBranch], { cwd: targetDir, env: gitEnv, stdio: 'ignore' });
+    } else {
+      try {
+        execFileSync('git', ['checkout', '-b', desiredBranch], { cwd: targetDir, env: gitEnv, stdio: 'ignore' });
+      } catch {
+        execFileSync('git', ['symbolic-ref', 'HEAD', `refs/heads/${desiredBranch}`], { cwd: targetDir, env: gitEnv, stdio: 'ignore' });
+      }
     }
+    branchName = desiredBranch;
   }
 
   atomicWriteFileSync(targetFile, serialized, 'utf8');
@@ -163,7 +191,7 @@ export function bootstrapRepoMemories(workspaceRoot = process.cwd()) {
     if (fs.existsSync(fullDir)) {
       const files = findMarkdownFiles(fullDir);
       for (const f of files) {
-        const base = path.basename(f, '.md');
+        const base = stripMdExt(f);
         if (base.toUpperCase() === 'README' || base.startsWith('template')) continue;
         try {
           const content = fs.readFileSync(f, 'utf8');

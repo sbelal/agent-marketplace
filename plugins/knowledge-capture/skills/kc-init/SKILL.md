@@ -86,9 +86,11 @@ When the developer provides a repository URL:
 ### 5. Persist Configuration & Initial Clone
 Save the validated configuration:
 ```bash
-# Add or update team repository (slug auto-derived from URL if omitted):
-node "<plugin-root>/bin/setup.js" --private-url "<validatedPrivateUrl>" --team-repo-url "<validatedTeamUrl>" --team-repo-slug "<optionalSlug>"
+# Add or update team repository (omit --team-repo-slug to auto-derive slug from URL):
+node "<plugin-root>/bin/setup.js" --private-url "<validatedPrivateUrl>" --team-repo-url "<validatedTeamUrl>"
 
+# Or supply a custom slug explicitly:
+#   --team-repo-slug "<customSlug>"
 # Additional multi-team management flags:
 #   --activate-team <slug>    : Activate an existing team repository
 #   --deactivate-team <slug>  : Deactivate an existing team repository

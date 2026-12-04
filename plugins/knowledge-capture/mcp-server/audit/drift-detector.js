@@ -34,13 +34,22 @@ function hasAffirmativeToolMention(text, tool) {
 }
 
 function findFileInWorkspace(workspaceRoot, ref) {
-  if (fs.existsSync(path.join(workspaceRoot, ref))) return true;
+  const resolvedRoot = path.resolve(workspaceRoot || process.cwd());
+  const candidate = path.resolve(resolvedRoot, String(ref || ''));
+  const rel = path.relative(resolvedRoot, candidate);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+    return false;
+  }
+  if (fs.existsSync(candidate)) return true;
   if (ref.includes('/') || ref.includes('\\')) return false;
 
   const targetLower = ref.toLowerCase();
-  const queue = [{ dir: workspaceRoot, depth: 0 }];
-  while (queue.length > 0) {
+  const queue = [{ dir: resolvedRoot, depth: 0 }];
+  let visitedDirs = 0;
+  const maxVisitedDirs = 500;
+  while (queue.length > 0 && visitedDirs < maxVisitedDirs) {
     const { dir, depth } = queue.shift();
+    visitedDirs++;
     if (depth > 3) continue;
     try {
       const entries = fs.readdirSync(dir, { withFileTypes: true });

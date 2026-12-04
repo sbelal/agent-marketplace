@@ -23,5 +23,5 @@ Display the operational health, Git synchronization status, branch details, per-
    - **Stale Entries (>180 days or missing `verified`):** Suggest running `/kc-consolidate` to review, refresh, or prune aging rules.
    - **Uncommitted Private Changes:** Suggest running `/kc-commit` to review, audit, and push changes.
    - **Uncommitted Team Changes:** Remind the user that the team store should not be edited directly; suggest `/kc-promote` to prepare a promotion branch.
-   - **Active Promotion Branch:** If the team clone is on `promote/<date>-<slug>`, remind the user to check out `main` and pull once their PR is merged.
+   - **Active Promotion Branch:** If the team clone is on `promote/<date>-<slug>`, remind the user to check out its default branch (e.g. `main` or `master`) and pull once their PR is merged.
    - **Upstream Commits Available:** If the team clone is behind upstream, suggest running `/kc-pull`.

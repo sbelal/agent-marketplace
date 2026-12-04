@@ -5,7 +5,7 @@ export function tokenizeText(str) {
   if (!str || typeof str !== 'string') return [];
   return str
     .toLowerCase()
-    .replace(/[^\w\s-]/g, ' ')
+    .replace(/[^\p{L}\p{N}\s_-]/gu, ' ')
     .split(/\s+/)
     .filter(tok => tok.length > 1);
 }
@@ -46,7 +46,7 @@ export function generateDenseEmbedding(text, dimensions = 128) {
   const vec = new Float64Array(dimensions);
   if (!text || typeof text !== 'string') return Array.from(vec);
 
-  const clean = text.toLowerCase().replace(/[^\w\s-]/g, ' ');
+  const clean = text.toLowerCase().replace(/[^\p{L}\p{N}\s_-]/gu, ' ');
   const words = clean.split(/\s+/).filter(w => w.length > 0);
   if (words.length === 0) return Array.from(vec);
 
@@ -108,7 +108,11 @@ export function computeDenseCosineSimilarity(vecA, vecB) {
   }
   let dot = 0;
   for (let i = 0; i < vecA.length; i++) {
-    dot += vecA[i] * vecB[i];
+    const a = vecA[i];
+    const b = vecB[i];
+    if (!Number.isFinite(a) || !Number.isFinite(b)) return 0;
+    dot += a * b;
   }
+  if (!Number.isFinite(dot)) return 0;
   return Math.max(0, Math.min(1.0, dot));
 }

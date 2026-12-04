@@ -108,12 +108,16 @@ export async function getOnnxExtractor() {
  */
 export async function generateEmbedding(text, targetDimensions = null) {
   const config = getActiveEmbeddingConfig();
-  if (config.engine === 'onnx') {
+  if (config.engine === 'onnx' && (!targetDimensions || targetDimensions === 384)) {
     try {
       const extractor = await getOnnxExtractor();
       if (extractor && text && typeof text === 'string' && text.trim().length > 0) {
         const out = await extractor(text.slice(0, 2048), { pooling: 'mean', normalize: true });
-        return Array.from(out.data);
+        const arr = Array.from(out?.data || []);
+        if (arr.length === 384 && arr.every(Number.isFinite)) {
+          return arr;
+        }
+        onnxLoadFailed = true;
       }
     } catch {
       // Graceful fallback to heuristic

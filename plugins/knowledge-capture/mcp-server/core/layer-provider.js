@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { resolveStoragePaths, getStorageDir, getSettings, GIT_EXEC_ENV } from './storage-paths.js';
+import { resolveStoragePaths, getStorageDir, getSettings, GIT_EXEC_ENV, stripMdExt } from './storage-paths.js';
 import { findMarkdownFiles } from '../retrieval/shadow-resolver.js';
 import { parseYamlFrontmatter, serializeYamlFrontmatter } from './yaml-parser.js';
 import { atomicWriteFileSync } from './memory-store.js';
@@ -27,29 +27,46 @@ function findFileCaseInsensitive(dir, fileName) {
   }
 }
 
+function readCanonicalSlugFromFile(filePath, fallbackBase) {
+  try {
+    const content = fs.readFileSync(filePath, 'utf8');
+    const parsed = parseYamlFrontmatter(content);
+    const fmSlugRaw = parsed.frontmatter.name || parsed.frontmatter.slug || '';
+    if (typeof fmSlugRaw === 'string' && fmSlugRaw.trim()) {
+      return fmSlugRaw.trim().replace(/\.md$/i, '');
+    }
+  } catch {}
+  return fallbackBase;
+}
+
 function findFileInLayerDir(dir, cleanSlug, scanOpts = {}) {
+  if (!cleanSlug || cleanSlug.toUpperCase() === 'README') return null;
+
   const flatMatch = findFileCaseInsensitive(dir, `${cleanSlug}.md`);
   if (flatMatch) {
-    return { path: flatMatch, slug: path.basename(flatMatch, '.md') };
+    const base = stripMdExt(flatMatch);
+    if (base.toUpperCase() === 'README') return null;
+    return { path: flatMatch, slug: readCanonicalSlugFromFile(flatMatch, base) };
   }
 
   const lowerTarget = cleanSlug.toLowerCase();
   const allMd = findMarkdownFiles(dir, scanOpts);
   for (const filePath of allMd) {
-    const base = path.basename(filePath, '.md');
+    const base = stripMdExt(filePath);
     if (base.toUpperCase() === 'README') continue;
     if (base.toLowerCase() === lowerTarget) {
-      return { path: filePath, slug: base };
+      return { path: filePath, slug: readCanonicalSlugFromFile(filePath, base) };
     }
   }
 
   for (const filePath of allMd) {
-    const base = path.basename(filePath, '.md');
+    const base = stripMdExt(filePath);
     if (base.toUpperCase() === 'README') continue;
     try {
       const content = fs.readFileSync(filePath, 'utf8');
       const parsed = parseYamlFrontmatter(content);
-      const fmSlug = (parsed.frontmatter.name || parsed.frontmatter.slug || '').replace(/\.md$/i, '');
+      const rawSlug = parsed.frontmatter.name || parsed.frontmatter.slug || '';
+      const fmSlug = typeof rawSlug === 'string' ? rawSlug.trim().replace(/\.md$/i, '') : '';
       if (fmSlug && fmSlug.toLowerCase() === lowerTarget) {
         return { path: filePath, slug: fmSlug };
       }
@@ -110,6 +127,8 @@ export class LayerProvider {
           name: `Team (${tRepo.name || tRepo.slug})`,
           dir: tRepo.dir,
           url: tRepo.url,
+          excludeDirs: tRepo.excludeDirs || null,
+          excludeNestedGitRepos: Boolean(tRepo.excludeNestedGitRepos),
           isGit: fs.existsSync(path.join(tRepo.dir, '.git')),
           isWritable: false,
           scope: 'global'
@@ -122,6 +141,8 @@ export class LayerProvider {
         name: 'Team (Default)',
         dir: this.paths.teamDir,
         url: this.settings.teamRepoUrl || '',
+        excludeDirs: null,
+        excludeNestedGitRepos: true,
         isGit: fs.existsSync(path.join(this.paths.teamDir, '.git')),
         isWritable: false,
         scope: 'global'

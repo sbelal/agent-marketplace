@@ -1,7 +1,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { resolveStoragePaths } from '../core/storage-paths.js';
+import { resolveStoragePaths, stripMdExt } from '../core/storage-paths.js';
 import { parseYamlFrontmatter, parseInlineArrayOrList } from '../core/yaml-parser.js';
+
+function coerceScalarString(val, fallback = '') {
+  if (val === undefined || val === null) return fallback;
+  if (typeof val === 'string') return val;
+  if (typeof val === 'number' || typeof val === 'boolean') return String(val);
+  if (val instanceof Date) return Number.isNaN(val.getTime()) ? fallback : val.toISOString().slice(0, 10);
+  if (Array.isArray(val)) return val.map(v => coerceScalarString(v, '')).filter(Boolean).join(', ') || fallback;
+  return fallback;
+}
 
 export function findMarkdownFiles(dirPath, options = {}) {
   if (!fs.existsSync(dirPath)) {
@@ -94,24 +103,24 @@ export function scanLayerEntries(workspaceRoot, targetLayer = 'all') {
     const layerParsed = [];
 
     for (const file of files) {
-      const base = path.basename(file, '.md');
+      const base = stripMdExt(file);
       if (base.toUpperCase() === 'README') continue;
 
       try {
         const content = fs.readFileSync(file, 'utf8');
         const parsed = parseYamlFrontmatter(content);
-        const slug = (parsed.frontmatter.name || parsed.frontmatter.slug || base).replace(/\.md$/i, '');
-        const type = parsed.frontmatter.type || 'general';
-        const domain = parsed.frontmatter.domain || 'general';
+        const slug = stripMdExt(
+          coerceScalarString(parsed.frontmatter.name) || coerceScalarString(parsed.frontmatter.slug) || base
+        ) || base;
+        const type = coerceScalarString(parsed.frontmatter.type, 'general').trim() || 'general';
+        const domain = (coerceScalarString(parsed.frontmatter.domain, 'general').trim() || 'general').toLowerCase();
         const overridesRaw = parsed.frontmatter.overrides || '';
         const overridesList = parseInlineArrayOrList(overridesRaw);
-        const related = Array.isArray(parsed.frontmatter.related)
-          ? parsed.frontmatter.related
-          : [];
-        const verified = parsed.frontmatter.verified || '';
+        const related = parseInlineArrayOrList(parsed.frontmatter.related);
+        const verified = coerceScalarString(parsed.frontmatter.verified, '');
         const trigger =
-          parsed.frontmatter.description ||
-          parsed.frontmatter.trigger ||
+          coerceScalarString(parsed.frontmatter.description) ||
+          coerceScalarString(parsed.frontmatter.trigger) ||
           'General guideline';
 
         const entry = {
