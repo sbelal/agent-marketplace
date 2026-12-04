@@ -9,20 +9,23 @@ import { searchMemoriesHybrid } from '../retrieval/hybrid-search.js';
 const MAX_TAIL_BYTES = 512 * 1024;
 const MAX_JSON_ARRAY_BYTES = 5 * 1024 * 1024;
 
-function extractContentText(content, { excludeToolUse = false } = {}) {
-  if (!content) return '';
+function extractContentText(content, { excludeToolUse = false, depth = 0 } = {}) {
+  if (!content || depth > 16) return '';
   if (typeof content === 'string') return content;
   if (Array.isArray(content)) {
     return content
       .map(block => {
         if (!block) return '';
         if (typeof block === 'string') return block;
+        if (Array.isArray(block)) {
+          return extractContentText(block, { excludeToolUse, depth: depth + 1 });
+        }
         if (typeof block === 'object') {
           if (excludeToolUse && (block.type === 'tool_result' || block.type === 'tool_use')) {
             return '';
           }
           if (typeof block.text === 'string') return block.text;
-          if (block.content !== undefined) return extractContentText(block.content, { excludeToolUse });
+          if (block.content !== undefined) return extractContentText(block.content, { excludeToolUse, depth: depth + 1 });
           if (typeof block.message === 'string') return block.message;
           if (block.systemMessage?.systemMessage) return String(block.systemMessage.systemMessage);
         }
@@ -36,7 +39,7 @@ function extractContentText(content, { excludeToolUse = false } = {}) {
       return '';
     }
     if (typeof content.text === 'string') return content.text;
-    if (content.content !== undefined) return extractContentText(content.content, { excludeToolUse });
+    if (content.content !== undefined) return extractContentText(content.content, { excludeToolUse, depth: depth + 1 });
     if (typeof content.message === 'string') return content.message;
     if (content.systemMessage?.systemMessage) return String(content.systemMessage.systemMessage);
     return '';
@@ -225,9 +228,14 @@ export function autoElicitSessionKnowledge(workspaceRoot = process.cwd(), option
   }
 
   // Hydrate transcript from transcript_path (Claude Code SessionEnd hook) if inline transcript omitted
-  const effectiveTranscript = safeOptions.transcript !== undefined
+  const rawTranscript = safeOptions.transcript !== undefined
     ? safeOptions.transcript
     : readTranscriptFromPath(safeOptions.transcript_path || safeOptions.transcriptPath);
+  const effectiveTranscript = Array.isArray(rawTranscript)
+    ? rawTranscript.slice(-200).map(normalizeTranscriptItem)
+    : (typeof rawTranscript === 'string' && rawTranscript.length > MAX_TAIL_BYTES
+      ? rawTranscript.slice(-MAX_TAIL_BYTES)
+      : rawTranscript);
   const hasNonEmptyTranscript = Boolean(
     effectiveTranscript &&
     ((typeof effectiveTranscript === 'string' && effectiveTranscript.trim().length > 0) ||
@@ -404,8 +412,11 @@ export function autoElicitSessionKnowledge(workspaceRoot = process.cwd(), option
   for (const cmd of rawCommands) {
     if (!cmd) continue;
     if (typeof cmd === 'object') {
-      if (cmd.exitCode !== undefined && cmd.exitCode !== null && cmd.exitCode !== '' && Number(cmd.exitCode) !== 0) {
-        errorTexts.push(`${cmd.command || 'command'} failed with exit code ${cmd.exitCode}: ${cmd.stderr || cmd.error || ''}`);
+      const parsedCode = (cmd.exitCode !== undefined && cmd.exitCode !== null && cmd.exitCode !== '')
+        ? Number(cmd.exitCode)
+        : NaN;
+      if (Number.isFinite(parsedCode) && parsedCode !== 0) {
+        errorTexts.push(`${cmd.command || 'command'} failed with exit code ${parsedCode}: ${cmd.stderr || cmd.error || ''}`);
       } else if (cmd.error) {
         errorTexts.push(`${cmd.command || 'command'}: ${cmd.error}`);
       }
@@ -414,18 +425,19 @@ export function autoElicitSessionKnowledge(workspaceRoot = process.cwd(), option
     }
   }
 
+  const transcriptErrorRe = /(?:(?:Error|Exception|TypeError|AssertionError):[^\n]+|(?:failed with exit code [1-9]\d*|command failed\b|ENOENT|ECONNREFUSED\b)[^\n]*)/gi;
   if (Array.isArray(resolvedOptions.transcript)) {
     for (const item of resolvedOptions.transcript) {
       if (item && typeof item === 'object' && item.content) {
         const textContent = extractContentText(item.content);
-        const errorMatches = textContent.match(/(?:Error:|Exception:|failed with exit code [1-9]\d*|command failed\b|ENOENT|ECONNREFUSED|TypeError:|AssertionError:)[^\n]+/gi);
+        const errorMatches = textContent.match(transcriptErrorRe);
         if (errorMatches) {
           errorTexts.push(...errorMatches.slice(0, 2));
         }
       }
     }
   } else if (typeof resolvedOptions.transcript === 'string') {
-    const errorMatches = resolvedOptions.transcript.match(/(?:Error:|Exception:|failed with exit code [1-9]\d*|command failed\b|ENOENT|ECONNREFUSED|TypeError:|AssertionError:)[^\n]+/gi);
+    const errorMatches = resolvedOptions.transcript.match(transcriptErrorRe);
     if (errorMatches) {
       errorTexts.push(...errorMatches.slice(0, 3));
     }
@@ -435,7 +447,7 @@ export function autoElicitSessionKnowledge(workspaceRoot = process.cwd(), option
   for (const errText of errorTexts) {
     if (!errText || typeof errText !== 'string') continue;
     const isFromExplicitErrorLog = rawErrorLogs.includes(errText);
-    const errorMatch = errText.match(/(?:(?:Error|Exception|TypeError|AssertionError|Fatal|Crash):\s*|failed with exit code [1-9]\d*|command failed\b|ENOENT|ECONNREFUSED\b)[^\n,]+/i)
+    const errorMatch = errText.match(/(?:(?:Error|Exception|TypeError|AssertionError|Fatal|Crash):\s*[^\n,]+|(?:failed with exit code [1-9]\d*|command failed\b|ENOENT|ECONNREFUSED\b)[^\n,]*)/i)
       || (isFromExplicitErrorLog && errText.match(/^[a-zA-Z0-9_\-\.\/]+(?:[:\s][^\n,]+)?/i));
 
     if (errorMatch) {

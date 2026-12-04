@@ -443,8 +443,7 @@ const TOOLS = [
       properties: {
         layer: {
           type: 'string',
-          enum: ['all', 'private', 'team'],
-          description: "Layer to synchronize ('all', 'private', or 'team'). Defaults to 'all'."
+          description: "Layer to synchronize ('all', 'private', 'team', or a specific '<team-slug>'). Defaults to 'all'."
         },
         workspaceRoot: {
           type: 'string',
@@ -559,6 +558,18 @@ const TOOLS = [
         compact: {
           type: 'boolean',
           description: 'If true, formats a compact (<= 450px) widget optimized for inline chat embedding.'
+        },
+        port: {
+          type: 'number',
+          description: 'Optional local HTTP server port in browser mode (default: 4242).'
+        },
+        strictPort: {
+          type: 'boolean',
+          description: 'If true, fail instead of auto-incrementing when the requested port is busy.'
+        },
+        autoOpen: {
+          type: 'boolean',
+          description: 'If true, automatically open the browser when starting the Studio server.'
         }
       }
     }
@@ -893,9 +904,9 @@ async function refreshClientRoots(timeoutMs = 500) {
 }
 
 async function resolveWorkspaceRoot(args = {}) {
-  if (args.workspaceRoot) return args.workspaceRoot;
-  if (process.env.WORKSPACE_ROOT) return process.env.WORKSPACE_ROOT;
-  if (process.env.WORKSPACE_DIR) return process.env.WORKSPACE_DIR;
+  if (typeof args.workspaceRoot === 'string' && args.workspaceRoot.trim()) return args.workspaceRoot.trim();
+  if (typeof process.env.WORKSPACE_ROOT === 'string' && process.env.WORKSPACE_ROOT.trim()) return process.env.WORKSPACE_ROOT.trim();
+  if (typeof process.env.WORKSPACE_DIR === 'string' && process.env.WORKSPACE_DIR.trim()) return process.env.WORKSPACE_DIR.trim();
   if (cachedClientWorkspaceRoots.length > 0) return cachedClientWorkspaceRoots[0];
   if (clientCapabilities?.roots && !hasQueriedRoots) {
     const roots = await refreshClientRoots(400);
@@ -953,6 +964,9 @@ async function handleRequest(message) {
   switch (method) {
     case 'initialize': {
       clientCapabilities = (params && typeof params.capabilities === 'object' && params.capabilities) ? params.capabilities : {};
+      rootsGeneration++;
+      hasQueriedRoots = false;
+      cachedClientWorkspaceRoots = [];
       const requestedVersion = params?.protocolVersion;
       const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(requestedVersion)
         ? requestedVersion
@@ -1059,7 +1073,14 @@ async function handleRequest(message) {
             break;
 
           case 'render_visual_memory_studio':
-            resultData = await renderVisualMemoryStudio(workspaceRoot, args);
+            // Strictly allowlist schema-defined options; never forward arbitrary artifactDir/fileName from MCP clients
+            resultData = await renderVisualMemoryStudio(workspaceRoot, {
+              mode: args.mode,
+              compact: args.compact,
+              port: args.port,
+              strictPort: args.strictPort,
+              autoOpen: args.autoOpen
+            });
             break;
 
           case 'bootstrap_workspace_memories':
@@ -1074,39 +1095,57 @@ async function handleRequest(message) {
             break;
 
           case 'mine_git_history_memories':
-            resultData = mineGitHistoryMemories(workspaceRoot, args);
+            resultData = mineGitHistoryMemories(workspaceRoot, {
+              maxCommits: args.maxCommits,
+              limit: args.limit
+            });
             break;
 
           // --- Commands ---
           case 'save_memory_entry':
+            if (typeof args.layer !== 'string' || !args.layer.trim()) {
+              throw new Error('Required parameter "layer" ("workspace" or "private") must be specified.');
+            }
             resultData = saveMemoryEntry(workspaceRoot, args);
             await syncSqliteIndex(workspaceRoot);
             break;
 
           case 'merge_memory_entries':
+            if (typeof args.layer !== 'string' || !args.layer.trim()) {
+              throw new Error('Required parameter "layer" ("workspace" or "private") must be specified.');
+            }
             resultData = mergeMemoryEntries(workspaceRoot, args);
             await syncSqliteIndex(workspaceRoot);
             break;
 
           case 'delete_memory_entry':
+            if (typeof args.layer !== 'string' || !args.layer.trim()) {
+              throw new Error('Required parameter "layer" ("workspace" or "private") must be specified.');
+            }
             resultData = deleteMemoryEntry(workspaceRoot, args);
             await syncSqliteIndex(workspaceRoot);
             break;
 
           case 'sync_memory_layer':
-            resultData = syncMemoryLayer(workspaceRoot, args);
+            resultData = syncMemoryLayer(workspaceRoot, { layer: args.layer });
             await syncSqliteIndex(workspaceRoot);
             break;
 
           case 'prepare_team_promotion':
-            resultData = prepareTeamPromotion(workspaceRoot, args);
+            resultData = prepareTeamPromotion(workspaceRoot, {
+              slug: args.slug,
+              teamSlug: args.teamSlug,
+              content: args.content,
+              frontmatter: args.frontmatter
+            });
             await syncSqliteIndex(workspaceRoot);
             break;
 
           case 'ingest_team_adr':
             resultData = ingestTeamAdr(workspaceRoot, args.adrPath, {
               targetLayer: args.targetLayer || 'workspace',
-              teamSlug: args.teamSlug
+              teamSlug: args.teamSlug,
+              allowExternalPath: false
             });
             await syncSqliteIndex(workspaceRoot);
             break;
@@ -1123,7 +1162,13 @@ async function handleRequest(message) {
           }
 
           case 'auto_elicit_session_knowledge':
-            resultData = autoElicitSessionKnowledge(workspaceRoot, args);
+            // Strictly allowlist schema-defined fields; never expose hook-only transcript_path to MCP callers
+            resultData = autoElicitSessionKnowledge(workspaceRoot, {
+              transcript: args.transcript,
+              userFeedback: args.userFeedback,
+              recentCommands: args.recentCommands,
+              errorLogs: args.errorLogs
+            });
             break;
 
           case 'detect_contradictions_and_drift':
@@ -1173,26 +1218,48 @@ async function handleRequest(message) {
             break;
 
           case 'dream_memory_consolidation':
-            resultData = await dreamMemoryConsolidationAsync(workspaceRoot, args);
+            resultData = await dreamMemoryConsolidationAsync(workspaceRoot, {
+              domain: args.domain,
+              threshold: args.threshold
+            });
             break;
 
-          case 'correlate_test_efficacy':
-            resultData = correlateTestExecutionEfficacy(workspaceRoot, args);
+          case 'correlate_test_efficacy': {
+            if (args.exitCode === undefined || args.exitCode === null || args.exitCode === '' || !Number.isFinite(Number(args.exitCode))) {
+              throw new Error('Required numeric parameter "exitCode" must be provided.');
+            }
+            resultData = correlateTestExecutionEfficacy(workspaceRoot, {
+              command: args.command,
+              exitCode: Number(args.exitCode),
+              stdout: args.stdout,
+              stderr: args.stderr,
+              slugs: args.slugs
+            });
             break;
+          }
 
           default:
             sendJsonRpc({
               jsonrpc: '2.0',
               id,
               error: {
-                code: -32601,
-                message: `Method '${toolName}' not found.`
+                code: -32602,
+                message: `Invalid params: Unknown tool '${toolName}'.`
               }
             });
             return;
         }
 
         const formattedText = typeof resultData === 'string' ? resultData : JSON.stringify(resultData ?? null, null, 2);
+        const isSyncLayerFailure = Boolean(
+          toolName === 'sync_memory_layer' &&
+          resultData &&
+          typeof resultData === 'object' &&
+          (
+            (resultData.private?.attempted && resultData.private.success === false && (!resultData.team?.attempted || resultData.team.success === false)) ||
+            (resultData.team?.attempted && resultData.team.success === false && (!resultData.private?.attempted || resultData.private.success === false))
+          )
+        );
         const isErrorResult = Boolean(
           resultData &&
           typeof resultData === 'object' &&
@@ -1200,7 +1267,9 @@ async function handleRequest(message) {
           (
             resultData.ok === false ||
             (resultData.success === false && !('rewiredReferences' in resultData)) ||
-            resultData.status === 'error'
+            resultData.status === 'error' ||
+            resultData.status === 'GIT_ERROR' ||
+            isSyncLayerFailure
           )
         );
 
@@ -1256,9 +1325,23 @@ const rl = readline.createInterface({
 let requestQueue = Promise.resolve();
 let isShuttingDown = false;
 
-async function shutdownServer(code = 0) {
+async function shutdownServer(code = 0, { drainQueue = false } = {}) {
   if (isShuttingDown) return;
   isShuttingDown = true;
+
+  try {
+    rl.close();
+  } catch {}
+
+  if (drainQueue) {
+    await Promise.race([
+      requestQueue.catch(() => {}),
+      new Promise(resolve => {
+        const t = setTimeout(resolve, 2000);
+        if (typeof t.unref === 'function') t.unref();
+      })
+    ]);
+  }
 
   for (const [reqId, pending] of pendingClientResponses.entries()) {
     pendingClientResponses.delete(reqId);
@@ -1295,6 +1378,12 @@ async function shutdownServer(code = 0) {
 
   process.exit(code);
 }
+
+process.stdout.on('error', (err) => {
+  if (err && err.code === 'EPIPE') {
+    shutdownServer(0);
+  }
+});
 
 rl.on('line', (line) => {
   const trimmed = line.trim();
@@ -1367,8 +1456,8 @@ rl.on('close', () => {
 });
 
 process.on('SIGINT', () => {
-  shutdownServer(0);
+  shutdownServer(0, { drainQueue: true });
 });
 process.on('SIGTERM', () => {
-  shutdownServer(0);
+  shutdownServer(0, { drainQueue: true });
 });

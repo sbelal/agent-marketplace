@@ -70,7 +70,31 @@ export function resolveTelemetryPartition(slug, details = {}, db = null) {
     return { workspaceId: 'global', layer: 'private', teamSlug: '' };
   }
   if (explicitlyScopedLayer === 'team') {
-    return { workspaceId: 'global', layer: 'team', teamSlug: explicitTeamSlug };
+    if (explicitTeamSlug) {
+      return { workspaceId: 'global', layer: 'team', teamSlug: explicitTeamSlug };
+    }
+    if (db) {
+      try {
+        const teamRow = db.prepare(`
+          SELECT team_slug FROM memories
+          WHERE workspace_id = 'global' AND layer = 'team' AND LOWER(slug) = ?
+          LIMIT 1
+        `).get(canonSlug);
+        if (teamRow && teamRow.team_slug) {
+          return { workspaceId: 'global', layer: 'team', teamSlug: String(teamRow.team_slug).trim().toLowerCase() };
+        }
+      } catch {}
+    }
+    if (workspaceRoot) {
+      try {
+        const lp = createLayerProvider(workspaceRoot);
+        const foundTeam = lp.findMemoryFile(canonSlug, 'team');
+        if (foundTeam && foundTeam.teamSlug) {
+          return { workspaceId: 'global', layer: 'team', teamSlug: String(foundTeam.teamSlug).trim().toLowerCase() };
+        }
+      } catch {}
+    }
+    return { workspaceId: 'global', layer: 'team', teamSlug: '' };
   }
 
   if (workspaceRoot) {
@@ -97,13 +121,14 @@ export function resolveTelemetryPartition(slug, details = {}, db = null) {
       const lp = createLayerProvider(workspaceRoot);
       const found = lp.findMemoryFile(canonSlug, 'all');
       if (found) {
-        if (found.layerKey === 'workspace') {
+        const foundLayer = found.layer || found.layerKey;
+        if (foundLayer === 'workspace') {
           return { workspaceId: wsId, layer: 'workspace', teamSlug: '' };
         }
-        if (found.layerKey === 'private') {
+        if (foundLayer === 'private') {
           return { workspaceId: 'global', layer: 'private', teamSlug: '' };
         }
-        if (found.layerKey === 'team') {
+        if (foundLayer === 'team') {
           return {
             workspaceId: 'global',
             layer: 'team',
@@ -285,12 +310,18 @@ export function recordTelemetryEvent(slug, eventType = 'recall', details = {}) {
     data[jsonKey].last_applied = nowIso;
   } else if (eventType === 'test_pass') {
     data[jsonKey].test_pass_count = (data[jsonKey].test_pass_count || 0) + 1;
-    const prevEff = typeof data[jsonKey].efficacy_score === 'number' ? data[jsonKey].efficacy_score : 1.0;
+    const rawEff = data[jsonKey].efficacy_score;
+    const prevEff = (typeof rawEff === 'number' && Number.isFinite(rawEff))
+      ? Math.max(0.1, Math.min(1.0, rawEff))
+      : 1.0;
     data[jsonKey].efficacy_score = Number(Math.min(1.0, prevEff + 0.05).toFixed(4));
     data[jsonKey].last_feedback = safeDetails.message || 'test_passed';
   } else if (eventType === 'test_fail') {
     data[jsonKey].test_fail_count = (data[jsonKey].test_fail_count || 0) + 1;
-    const prevEff = typeof data[jsonKey].efficacy_score === 'number' ? data[jsonKey].efficacy_score : 1.0;
+    const rawEff = data[jsonKey].efficacy_score;
+    const prevEff = (typeof rawEff === 'number' && Number.isFinite(rawEff))
+      ? Math.max(0.1, Math.min(1.0, rawEff))
+      : 1.0;
     data[jsonKey].efficacy_score = Number(Math.max(0.1, prevEff - 0.20).toFixed(4));
     data[jsonKey].last_feedback = safeDetails.message || 'test_failed';
   } else {
@@ -370,13 +401,23 @@ export function recordMemoryEfficacy(slug, feedbackType, details = {}) {
  * Correlates test suite executions (command, exitCode, stdout, stderr) with memory rules.
  */
 export function correlateTestExecutionEfficacy(workspaceRoot = process.cwd(), options = {}) {
-  const { command = '', exitCode = 0, stdout = '', stderr = '', slugs = [] } = options;
+  const safeOpts = (options && typeof options === 'object') ? options : {};
+  const { command = '', exitCode = 0, stdout = '', stderr = '', slugs = [] } = safeOpts;
   const db = getDatabase();
   const currentWsId = normalizeWorkspaceId(workspaceRoot);
 
-  const sanitizedSlugs = Array.isArray(slugs)
-    ? slugs.map(s => String(s || '').trim()).filter(Boolean)
-    : [];
+  const sanitizedSlugs = [];
+  if (Array.isArray(slugs)) {
+    const seenInput = new Set();
+    for (const rawSlug of slugs) {
+      const clean = stripMdExt(String(rawSlug || '').trim()).trim();
+      const key = clean.toLowerCase();
+      if (clean && !seenInput.has(key)) {
+        seenInput.add(key);
+        sanitizedSlugs.push(clean);
+      }
+    }
+  }
   const explicitSlugsProvided = sanitizedSlugs.length > 0;
   let targetTargets = explicitSlugsProvided
     ? sanitizedSlugs.map(s => ({ slug: s, partition: null }))

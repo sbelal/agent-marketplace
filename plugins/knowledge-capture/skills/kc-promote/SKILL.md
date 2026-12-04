@@ -68,7 +68,7 @@ The MCP server deterministically:
 - Returns `{ teamSlug, branch, stagedFile, prCommand }`.
 
 ### 5. Stop and Hand Over for Final Developer Inspection
-Let `<team-repo-dir>` be `dirname(stagedFile)`. **Do not commit or push automatically.** Run:
+Resolve `<team-repo-dir>` from `manage_team_repositories({ action: 'list' })` (or `git -C "$(dirname "<stagedFile>")" rev-parse --show-toplevel`, since `<stagedFile>` may live in a nested subdirectory). **Do not commit or push automatically.** Run:
 ```bash
 git -C "<team-repo-dir>" status --short
 ```
@@ -103,5 +103,5 @@ git -C "<team-repo-dir>" push -u origin "<branch>"
 If the user approves in a subsequent turn:
 1. Stage, commit, and push the branch inside `<team-repo-dir>`.
 2. Execute the returned `prCommand` inside `<team-repo-dir>` (`gh pr create ...`).
-3. Provide the PR URL and remind the user to check out `main` (or the default branch) once the PR is merged:
-   `git -C "<team-repo-dir>" checkout main && node "<plugin-root>/bin/pull.js"`
+3. Provide the PR URL and remind the user to check out the repository's default branch (`<default-branch>`, e.g. `main` or `master`) once the PR is merged:
+   `git -C "<team-repo-dir>" checkout <default-branch> && node "<plugin-root>/bin/pull.js" team`

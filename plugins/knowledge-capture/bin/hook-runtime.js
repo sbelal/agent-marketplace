@@ -16,15 +16,20 @@ export async function getStdinPayload(timeoutMs = 150) {
     }
     let settled = false;
     let data = '';
+    const maxTotalMs = Math.max(timeoutMs, 1000);
+    const startTs = Date.now();
 
     const parseBuffered = () => {
       try {
-        return data.trim() ? JSON.parse(data.trim()) : {};
+        if (!data.trim()) return {};
+        const parsed = JSON.parse(data.trim());
+        return (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ? parsed : {};
       } catch {
         return {};
       }
     };
 
+    let timer = null;
     const finish = (result) => {
       if (settled) return;
       settled = true;
@@ -36,9 +41,20 @@ export async function getStdinPayload(timeoutMs = 150) {
       resolve(result);
     };
 
+    const scheduleTimer = (delay) => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        finish(parseBuffered());
+      }, delay);
+    };
+
     const onData = (chunk) => {
       if (data.length < MAX_STDIN_BYTES) {
         data += chunk.slice(0, MAX_STDIN_BYTES - data.length);
+      }
+      const remaining = maxTotalMs - (Date.now() - startTs);
+      if (remaining > 0) {
+        scheduleTimer(Math.min(timeoutMs, remaining));
       }
     };
 
@@ -50,9 +66,7 @@ export async function getStdinPayload(timeoutMs = 150) {
       finish({});
     };
 
-    const timer = setTimeout(() => {
-      finish(parseBuffered());
-    }, timeoutMs);
+    scheduleTimer(timeoutMs);
 
     process.stdin.setEncoding('utf8');
     process.stdin.on('data', onData);
@@ -63,15 +77,19 @@ export async function getStdinPayload(timeoutMs = 150) {
 }
 
 export function resolveHookWorkspace(payload = {}) {
-  const envWs = process.env.WORKSPACE_ROOT || process.env.WORKSPACE_DIR;
-  if (envWs) {
-    return path.resolve(envWs);
+  const safePayload = (payload && typeof payload === 'object' && !Array.isArray(payload)) ? payload : {};
+  const rawEnvWs = process.env.WORKSPACE_ROOT || process.env.WORKSPACE_DIR;
+  if (typeof rawEnvWs === 'string' && rawEnvWs.trim()) {
+    return path.resolve(rawEnvWs.trim());
   }
-  if (Array.isArray(payload?.workspacePaths) && payload.workspacePaths.length > 0) {
-    return path.resolve(payload.workspacePaths[0]);
+  if (Array.isArray(safePayload.workspacePaths)) {
+    const firstValid = safePayload.workspacePaths.find(p => typeof p === 'string' && p.trim());
+    if (firstValid) {
+      return path.resolve(firstValid.trim());
+    }
   }
-  if (typeof payload?.cwd === 'string' && payload.cwd.trim()) {
-    return path.resolve(payload.cwd);
+  if (typeof safePayload.cwd === 'string' && safePayload.cwd.trim()) {
+    return path.resolve(safePayload.cwd.trim());
   }
   return process.cwd();
 }

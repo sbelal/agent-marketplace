@@ -92,11 +92,13 @@ export function getSettings(storageDir = getStorageDir()) {
   try {
     const raw = fs.readFileSync(settingsPath, 'utf8');
     const parsed = JSON.parse(raw);
+    const plainParsed = (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ? parsed : {};
     const settings = {
-      privateRepoUrl: parsed.privateRepoUrl || '',
-      teamRepoUrl: parsed.teamRepoUrl || '',
-      embeddingEngine: parsed.embeddingEngine || '',
-      teamRepos: Array.isArray(parsed.teamRepos) ? parsed.teamRepos : []
+      ...plainParsed,
+      privateRepoUrl: plainParsed.privateRepoUrl || '',
+      teamRepoUrl: plainParsed.teamRepoUrl || '',
+      embeddingEngine: plainParsed.embeddingEngine || '',
+      teamRepos: Array.isArray(plainParsed.teamRepos) ? plainParsed.teamRepos : []
     };
     // Backward compatibility: If teamRepoUrl exists and teamRepos is empty, wrap it
     if (settings.teamRepoUrl && settings.teamRepos.length === 0) {
@@ -150,6 +152,7 @@ export function deriveTeamRepoSlug(url) {
  * Resolves storage directories for workspace, private, and all team repositories.
  */
 export function resolveStoragePaths(workspaceRoot = process.cwd()) {
+  const resolvedWorkspaceRoot = path.resolve(workspaceRoot || process.cwd());
   const baseDir = getStorageDir();
   const settings = getSettings(baseDir);
 
@@ -161,7 +164,10 @@ export function resolveStoragePaths(workspaceRoot = process.cwd()) {
     for (const repo of settings.teamRepos) {
       const slug = repo && typeof repo.slug === 'string' ? repo.slug.trim() : '';
       if (repo && slug && /^[a-z0-9_-]+$/i.test(slug)) {
-        configuredTeamSubDirs.push(path.resolve(teamBaseDir, slug));
+        const { usesLegacyRoot } = resolveLegacyRootDir(teamBaseDir, repo);
+        if (!usesLegacyRoot) {
+          configuredTeamSubDirs.push(path.resolve(teamBaseDir, slug));
+        }
       }
     }
   }
@@ -206,7 +212,7 @@ export function resolveStoragePaths(workspaceRoot = process.cwd()) {
     privateDir: path.join(baseDir, 'private'),
     teamDir: teamBaseDir,
     activeTeamDirs,
-    workspaceDir: path.join(workspaceRoot, '.agents', 'rules', 'memory'),
+    workspaceDir: path.join(resolvedWorkspaceRoot, '.agents', 'rules', 'memory'),
     settings
   };
 }

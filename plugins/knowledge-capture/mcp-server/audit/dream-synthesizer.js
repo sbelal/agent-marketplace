@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import { scanLayerEntries } from '../retrieval/shadow-resolver.js';
 import { parseYamlFrontmatter } from '../core/yaml-parser.js';
 import { generateMultiVector, generateMultiVectorAsync } from '../embeddings/multi-vector.js';
@@ -7,42 +8,54 @@ import { getActiveEmbeddingConfig, getEffectiveEmbeddingProviderId } from '../em
 import { loadCachedVectorsMap } from '../db/indexer.js';
 
 function clusterItemsForConsolidation(workspaceRoot, items, options = {}) {
-  const hasExplicitThreshold = typeof options.threshold === 'number' && Number.isFinite(options.threshold);
-  const threshold = hasExplicitThreshold ? options.threshold : 0.65;
+  const safeOpts = (options && typeof options === 'object') ? options : {};
+  const hasExplicitThreshold = typeof safeOpts.threshold === 'number' && Number.isFinite(safeOpts.threshold);
+  const threshold = hasExplicitThreshold ? Math.max(0.1, Math.min(1.0, safeOpts.threshold)) : 0.65;
   const clusters = [];
   const assigned = new Set();
+  const existingSlugsLower = new Set(items.map(it => it.slug.toLowerCase()));
+  const usedTargetSlugs = new Set();
 
-  for (let i = 0; i < items.length; i++) {
-    if (assigned.has(items[i].slug)) continue;
+  // Only cluster writable layers (workspace or private) within the same layer so merge_memory_entries can safely execute
+  const writableItems = items.filter(it => it.layer === 'workspace' || it.layer === 'private');
 
-    const clusterMembers = [items[i]];
-    assigned.add(items[i].slug);
+  for (let i = 0; i < writableItems.length; i++) {
+    const baseItem = writableItems[i];
+    const baseKey = `${baseItem.layer}:${baseItem.slug.toLowerCase()}`;
+    if (assigned.has(baseKey)) continue;
 
-    for (let j = i + 1; j < items.length; j++) {
-      if (assigned.has(items[j].slug)) continue;
+    const clusterMembers = [baseItem];
+    assigned.add(baseKey);
 
-      const triggerSim = computeDenseCosineSimilarity(
-        items[i].multiVec.trigger_vector,
-        items[j].multiVec.trigger_vector
-      );
+    for (let j = i + 1; j < writableItems.length; j++) {
+      const candItem = writableItems[j];
+      if (candItem.layer !== baseItem.layer) continue;
+      const candKey = `${candItem.layer}:${candItem.slug.toLowerCase()}`;
+      if (assigned.has(candKey)) continue;
+
+      const hasBothTriggers = Boolean(baseItem.rawTrigger && candItem.rawTrigger);
+      const triggerSim = hasBothTriggers
+        ? computeDenseCosineSimilarity(baseItem.multiVec.trigger_vector, candItem.multiVec.trigger_vector)
+        : 0;
       const contentSim = computeDenseCosineSimilarity(
-        items[i].multiVec.content_vector,
-        items[j].multiVec.content_vector
+        baseItem.multiVec.content_vector,
+        candItem.multiVec.content_vector
       );
 
-      const sameDomain = items[i].domain === items[j].domain;
+      const sameDomain = baseItem.domain === candItem.domain;
       const shouldCluster = hasExplicitThreshold
         ? (triggerSim >= threshold || (sameDomain && contentSim >= Math.max(threshold, 0.55)))
         : (triggerSim >= threshold || (sameDomain && (triggerSim >= 0.50 || contentSim >= 0.55)));
       if (shouldCluster) {
-        clusterMembers.push(items[j]);
-        assigned.add(items[j].slug);
+        clusterMembers.push(candItem);
+        assigned.add(candKey);
       }
     }
 
     if (clusterMembers.length > 1) {
       const primary = clusterMembers[0];
       const memberSlugs = clusterMembers.map(m => m.slug);
+      const memberSlugSetLower = new Set(memberSlugs.map(s => s.toLowerCase()));
       const unifiedDomain = primary.domain;
 
       const prefix = primary.slug.split('-')[0];
@@ -55,7 +68,7 @@ function clusterItemsForConsolidation(workspaceRoot, items, options = {}) {
         .join('-');
 
       const rawSlug = combinedWords ? `${prefix}-${combinedWords}` : prefix;
-      const targetSlug = (
+      let baseTargetSlug = (
         rawSlug
           .toLowerCase()
           .replace(/[^a-z0-9-]+/g, '-')
@@ -64,12 +77,35 @@ function clusterItemsForConsolidation(workspaceRoot, items, options = {}) {
           .replace(/^-+|-+$/g, '')
       ) || 'consolidated-memory';
 
+      // Avoid colliding with unrelated active memories or earlier cluster proposals
+      let targetSlug = baseTargetSlug;
+      let suffix = 2;
+      while (
+        usedTargetSlugs.has(targetSlug) ||
+        (existingSlugsLower.has(targetSlug) && !memberSlugSetLower.has(targetSlug))
+      ) {
+        targetSlug = `${baseTargetSlug.slice(0, 40)}-${suffix++}`;
+      }
+      usedTargetSlugs.add(targetSlug);
+
+      const mergedRelated = Array.from(new Set(
+        clusterMembers
+          .flatMap(m => Array.isArray(m.related) ? m.related : [])
+          .filter(r => r && !memberSlugSetLower.has(String(r).toLowerCase()) && String(r).toLowerCase() !== targetSlug)
+      ));
+      const mergedOverrides = Array.from(new Set(
+        clusterMembers
+          .flatMap(m => Array.isArray(m.overridesList) ? m.overridesList : [])
+          .filter(o => o && !memberSlugSetLower.has(String(o).toLowerCase()))
+      ));
+
       const triggers = clusterMembers.map(m => m.trigger.replace(/^When\s+/i, '').replace(/\.$/, ''));
       const unifiedTrigger = `When handling ${unifiedDomain} operations involving ${triggers.join(' or ')}`;
 
       const whySections = clusterMembers.map(m => `- **From ${m.slug}:** ${m.trigger}`).join('\n');
       const howSections = clusterMembers.map(m => {
-        const bodyClean = m.body.replace(/^#\s+[^\n]+/m, '').trim();
+        // Strip only a leading document H1 heading, never # comments inside fenced code blocks
+        const bodyClean = m.body.replace(/^\s*#\s+[^\n]+/, '').trim();
         return `### Guidelines from ${m.slug}\n${bodyClean}`;
       }).join('\n\n');
 
@@ -77,13 +113,17 @@ function clusterItemsForConsolidation(workspaceRoot, items, options = {}) {
 
       clusters.push({
         clusterId: `cluster-${clusters.length + 1}`,
+        layer: primary.layer,
+        targetLayer: primary.layer,
         domain: unifiedDomain,
         memberSlugs,
         targetSlug,
+        related: mergedRelated,
+        ...(mergedOverrides.length > 0 ? { overrides: mergedOverrides } : {}),
         unifiedTrigger,
         synthesizedBody,
         estimatedTokenSavingsPct: Math.round(((clusterMembers.length - 1) / clusterMembers.length) * 40),
-        recommendation: `Consolidate [${memberSlugs.join(', ')}] into master rule '${targetSlug}'.`
+        recommendation: `Consolidate [${memberSlugs.join(', ')}] in '${primary.layer}' layer into master rule '${targetSlug}'.`
       });
     }
   }
@@ -98,20 +138,24 @@ function clusterItemsForConsolidation(workspaceRoot, items, options = {}) {
 }
 
 function loadDreamCandidates(workspaceRoot, options = {}) {
-  const targetDomain = options.domain ? options.domain.toLowerCase() : null;
-  const { activeEntries } = scanLayerEntries(workspaceRoot, 'all');
+  const safeOpts = (options && typeof options === 'object') ? options : {};
+  const resolvedRoot = path.resolve(workspaceRoot || process.cwd());
+  const targetDomain = (typeof safeOpts.domain === 'string' && safeOpts.domain.trim())
+    ? safeOpts.domain.trim().toLowerCase()
+    : null;
+  const { activeEntries } = scanLayerEntries(resolvedRoot, 'all');
   const candidates = targetDomain
     ? activeEntries.filter(e => (e.domain || '').toLowerCase() === targetDomain)
     : activeEntries;
-  const cachedVectors = loadCachedVectorsMap(workspaceRoot);
-  return { candidates, cachedVectors };
+  const cachedVectors = loadCachedVectorsMap(resolvedRoot);
+  return { resolvedRoot, candidates, cachedVectors };
 }
 
 /**
  * Synchronous Memory Dreaming & Autonomous Semantic Synthesis Engine (/kc-dream).
  */
 export function dreamMemoryConsolidation(workspaceRoot = process.cwd(), options = {}) {
-  const { candidates, cachedVectors } = loadDreamCandidates(workspaceRoot, options);
+  const { resolvedRoot, candidates, cachedVectors } = loadDreamCandidates(workspaceRoot, options);
   const items = [];
   let hasUncached = false;
 
@@ -123,11 +167,12 @@ export function dreamMemoryConsolidation(workspaceRoot = process.cwd(), options 
       body = parsed.body || '';
     } catch {}
 
+    const rawTrigger = typeof entry.rawTrigger === 'string' ? entry.rawTrigger : '';
     const cacheKey = `${entry.layerKey}:${entry.teamSlug || ''}:${entry.file}`;
     const cachedVec = cachedVectors.get(cacheKey);
     if (!cachedVec) hasUncached = true;
     const multiVec = cachedVec || generateMultiVector({
-      trigger: entry.trigger,
+      trigger: rawTrigger,
       body,
       slug: entry.slug,
       domain: entry.domain,
@@ -140,10 +185,12 @@ export function dreamMemoryConsolidation(workspaceRoot = process.cwd(), options 
       layer: entry.layerKey,
       domain: entry.domain || 'general',
       type: entry.type || 'convention',
+      rawTrigger,
       trigger: entry.trigger,
       body,
       related: entry.related || [],
       overrides: entry.overrides || null,
+      overridesList: entry.overridesList || [],
       multiVec
     });
   }
@@ -153,7 +200,7 @@ export function dreamMemoryConsolidation(workspaceRoot = process.cwd(), options 
     for (const it of items) {
       if (it.multiVec.trigger_vector.length !== 128) {
         it.multiVec = generateMultiVector({
-          trigger: it.trigger,
+          trigger: it.rawTrigger,
           body: it.body,
           slug: it.slug,
           domain: it.domain,
@@ -164,7 +211,7 @@ export function dreamMemoryConsolidation(workspaceRoot = process.cwd(), options 
     }
   }
 
-  return clusterItemsForConsolidation(workspaceRoot, items, options);
+  return clusterItemsForConsolidation(resolvedRoot, items, options);
 }
 
 /**
@@ -172,7 +219,7 @@ export function dreamMemoryConsolidation(workspaceRoot = process.cwd(), options 
  * Uses active ONNX / Heuristic embedding provider for uncached entries.
  */
 export async function dreamMemoryConsolidationAsync(workspaceRoot = process.cwd(), options = {}) {
-  const { candidates, cachedVectors } = loadDreamCandidates(workspaceRoot, options);
+  const { resolvedRoot, candidates, cachedVectors } = loadDreamCandidates(workspaceRoot, options);
   const initialConfig = getActiveEmbeddingConfig();
   const initialProvider = getEffectiveEmbeddingProviderId(initialConfig);
   const items = [];
@@ -185,11 +232,12 @@ export async function dreamMemoryConsolidationAsync(workspaceRoot = process.cwd(
       body = parsed.body || '';
     } catch {}
 
+    const rawTrigger = typeof entry.rawTrigger === 'string' ? entry.rawTrigger : '';
     const cacheKey = `${entry.layerKey}:${entry.teamSlug || ''}:${entry.file}`;
     let multiVec = cachedVectors.get(cacheKey);
     if (!multiVec) {
       const vecInput = {
-        trigger: entry.trigger,
+        trigger: rawTrigger,
         body,
         slug: entry.slug,
         domain: entry.domain,
@@ -206,10 +254,12 @@ export async function dreamMemoryConsolidationAsync(workspaceRoot = process.cwd(
       layer: entry.layerKey,
       domain: entry.domain || 'general',
       type: entry.type || 'convention',
+      rawTrigger,
       trigger: entry.trigger,
       body,
       related: entry.related || [],
       overrides: entry.overrides || null,
+      overridesList: entry.overridesList || [],
       multiVec
     });
   }
@@ -219,7 +269,7 @@ export async function dreamMemoryConsolidationAsync(workspaceRoot = process.cwd(
   if (postProvider !== initialProvider) {
     for (const it of items) {
       const vecInput = {
-        trigger: it.trigger,
+        trigger: it.rawTrigger,
         body: it.body,
         slug: it.slug,
         domain: it.domain,
@@ -232,5 +282,5 @@ export async function dreamMemoryConsolidationAsync(workspaceRoot = process.cwd(
     }
   }
 
-  return clusterItemsForConsolidation(workspaceRoot, items, options);
+  return clusterItemsForConsolidation(resolvedRoot, items, options);
 }

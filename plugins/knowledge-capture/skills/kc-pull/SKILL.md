@@ -14,7 +14,7 @@ Fast-forward the local memory repositories with the latest changes from their up
 
 1. Identify the target store from the command arguments (`team`, `private`, `all`, or a specific `<team-slug>`). Default to `team`.
 
-2. Call the MCP tool **`sync_memory_layer({ layer: target })`** or **`manage_team_repositories({ action: 'sync', slug: target })`** directly (or execute `node "<plugin-root>/bin/pull.js" <target>` from terminal). When multiple team repositories are configured, syncing pulls all active team repositories scoped under `<storage-dir>/team/<slug>/` (`KC_STORAGE_DIR`, else `${GEMINI_HOME:-$HOME/.gemini}/knowledge-capture`) and triggers SQLite index synchronization.
+2. Call the MCP tool **`sync_memory_layer({ layer: target })`** (supports `team`, `private`, `all`, or a specific `<team-slug>`), or call **`manage_team_repositories({ action: 'sync', slug: '<team-slug>' })`** for a specific team repository (omit `slug` to sync all active team repositories), or execute `node "<plugin-root>/bin/pull.js" <target>` from terminal. When multiple team repositories are configured, syncing pulls all active team repositories scoped under `<storage-dir>/team/<slug>/` (`KC_STORAGE_DIR`, else `${GEMINI_HOME:-$HOME/.gemini}/knowledge-capture`) and triggers SQLite index synchronization.
 
 3. Report the outcome cleanly:
    - If changes were pulled, confirm that memory is now up to date.

@@ -20,9 +20,9 @@ node "<plugin-root>/bin/status.js"
 Report current paths, whether `settings.json` already exists, and whether any layers are currently active or unconfigured.
 
 ### 2. Scaffold Storage Directories
-Run initial scaffolding to guarantee the base directory structure exists:
+Run initial scaffolding to guarantee the base directory structure exists (pass `--no-install` to avoid unexpected npm installs during directory scaffolding):
 ```bash
-node "<plugin-root>/bin/setup.js"
+node "<plugin-root>/bin/setup.js" --no-install
 ```
 Ensures (inside `<storage-dir>` = `$KC_STORAGE_DIR`, else `$GEMINI_HOME/knowledge-capture`, else `~/.gemini/knowledge-capture`, as reported by `status.js`):
 - `<storage-dir>/private/`
@@ -76,7 +76,7 @@ If the user chooses to connect or add a Team Git repository:
 When the developer provides a repository URL:
 1. Test connectivity before saving:
    ```bash
-   git ls-remote "<repoUrl>" HEAD
+   git ls-remote -- "<repoUrl>" HEAD
    ```
 2. If connectivity succeeds: confirm with a `[SUCCESS]` indicator.
 3. If connectivity fails (e.g., authentication failure or typo):

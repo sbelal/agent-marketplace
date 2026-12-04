@@ -115,13 +115,14 @@ export function scanLayerEntries(workspaceRoot, targetLayer = 'all') {
         const type = coerceScalarString(parsed.frontmatter.type, 'general').trim() || 'general';
         const domain = (coerceScalarString(parsed.frontmatter.domain, 'general').trim() || 'general').toLowerCase();
         const overridesRaw = parsed.frontmatter.overrides || '';
-        const overridesList = parseInlineArrayOrList(overridesRaw);
-        const related = parseInlineArrayOrList(parsed.frontmatter.related);
+        const overridesList = parseInlineArrayOrList(overridesRaw).map(s => stripMdExt(s)).filter(Boolean);
+        const related = parseInlineArrayOrList(parsed.frontmatter.related).map(s => stripMdExt(s)).filter(Boolean);
         const verified = coerceScalarString(parsed.frontmatter.verified, '');
-        const trigger =
+        const rawTrigger =
           coerceScalarString(parsed.frontmatter.description) ||
           coerceScalarString(parsed.frontmatter.trigger) ||
-          'General guideline';
+          '';
+        const trigger = rawTrigger || 'General guideline';
 
         const entry = {
           layer: layer.name,
@@ -134,6 +135,7 @@ export function scanLayerEntries(workspaceRoot, targetLayer = 'all') {
           overridesList,
           related,
           verified,
+          rawTrigger,
           trigger,
           file,
           frontmatter: parsed.frontmatter
@@ -144,6 +146,8 @@ export function scanLayerEntries(workspaceRoot, targetLayer = 'all') {
       } catch {}
     }
 
+    // Stage overrides per layer so alphabetical filename order never creates order-dependent intra-layer shadowing
+    const layerOverrides = [];
     for (const entry of layerParsed) {
       const slugKey = entry.slug.toLowerCase();
       const directShadow = seenSlugs.get(slugKey);
@@ -163,9 +167,14 @@ export function scanLayerEntries(workspaceRoot, targetLayer = 'all') {
       seenSlugs.set(slugKey, { byLayer: entry.layer, bySlug: entry.slug });
       for (const target of entry.overridesList) {
         const targetKey = target.toLowerCase();
-        if (!overriddenSlugs.has(targetKey)) {
-          overriddenSlugs.set(targetKey, { byLayer: entry.layer, bySlug: entry.slug });
+        if (targetKey && targetKey !== slugKey) {
+          layerOverrides.push({ targetKey, byLayer: entry.layer, bySlug: entry.slug });
         }
+      }
+    }
+    for (const ov of layerOverrides) {
+      if (!overriddenSlugs.has(ov.targetKey)) {
+        overriddenSlugs.set(ov.targetKey, { byLayer: ov.byLayer, bySlug: ov.bySlug });
       }
     }
   }

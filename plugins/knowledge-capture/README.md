@@ -97,20 +97,20 @@ The plugin includes a lightweight, zero-dependency Node.js stdio **Model Context
 | **`get_memory_graph`** | Returns referentially validated node-and-link graph dataset with broken link isolation for D3/SVG canvas rendering. | *None* |
 | **`get_memory_graph_neighbors`** | Retrieves bi-directional graph neighbors (outgoing links and incoming backlinks) for a memory slug. | `slug` (*required*), `depth` (*optional*) |
 | **`proactive_memory_probe`** | Zero-turn pre-flight probe evaluating user prompts against memory triggers in < 5ms to surface immediate guidance cards. | `query` (*required* string), `threshold` (*optional* number), `limit` (*optional* number), `workspaceRoot` (*optional*) |
-| **`mine_git_history_memories`** | Tacit knowledge archeology scanning Git commits, reverts, and bug fixes for undocumented gotchas. | `workspaceRoot` (*optional*), `maxCommits` (*optional* number) |
+| **`mine_git_history_memories`** | Tacit knowledge archeology scanning Git commits, reverts, and bug fixes for undocumented gotchas. | `workspaceRoot` (*optional*), `maxCommits` (*optional* number), `limit` (*optional* number) |
 | **`save_memory_entry`** | Creates or updates a Workspace/Private memory file with YAML frontmatter validation and automatic `oldSlug` reference re-wiring. | `layer` (*required*), `slug` (*required*), `description` (*required*), `oldSlug`, `title`, `why`, `howToApply`, `body`, `type`, `domain`, `verified`, `related`, `overrides` |
 | **`merge_memory_entries`** | Consolidates 2+ fragmented memories into one target slug, removing source files and re-wiring incoming references. | `layer` (*required*), `targetSlug` (*required*), `sourceSlugs` (*required* `string[]`), `description` (*required*), `title`, `why`, `howToApply`, `body`, `type`, `domain`, `verified`, `related`, `overrides` |
 | **`delete_memory_entry`** | Deletes a Workspace or Private memory file and cleans dangling references across remaining files. | `layer` (*required*), `slug` (*required*) |
-| **`sync_memory_layer`** | Executes fast-forward `git pull --ff-only` safely on configured Private and active Team repositories. | `layer` (*optional*: `"all"`, `"private"`, `"team"`) |
+| **`sync_memory_layer`** | Executes fast-forward `git pull --ff-only` safely on configured Private and active Team repositories. | `layer` (*optional*: `"all"`, `"private"`, `"team"`, or `<team-slug>`) |
 | **`prepare_team_promotion`** | Stages sanitized memory content on an isolated `promote/<date>-<slug>` branch in a Team repository for PR creation. | `slug` (*required*), `teamSlug` (*optional*), `content` (*optional*), `frontmatter` (*optional*) |
 | **`ingest_team_adr`** | Ingests an Architecture Decision Record markdown file into Workspace, Private, or Team memory storage. | `adrPath` (*required*), `targetLayer` (*optional*), `teamSlug` (*optional*) |
 | **`bootstrap_workspace_memories`** | Scans repository ADRs, CI workflows, linters, Dockerfiles, and documentation to discover and propose initial Workspace memory rules on day one. | `workspaceRoot` (*optional*) |
 | **`generate_knowledge_graph_html`** | Generates the Bidirectional Memory Studio: a complete interactive standalone HTML canvas visualizer with D3.js force physics, Connect Mode, Quick Edit Drawer, and Staged Patch export. | `workspaceRoot` (*optional*) |
-| **`render_visual_memory_studio`** | Platform-adaptive studio launcher generating an in-chat Generative UI artifact in Antigravity or starting the HTTP persistence server in Claude Code / browser mode. | `workspaceRoot` (*optional*), `mode` (*optional*: `"auto"`, `"in_chat"`, `"browser"`), `compact` (*optional* boolean) |
+| **`render_visual_memory_studio`** | Platform-adaptive studio launcher generating an in-chat Generative UI artifact in Antigravity or starting the HTTP persistence server in Claude Code / browser mode. | `workspaceRoot` (*optional*), `mode` (*optional*: `"auto"`, `"in_chat"`, `"browser"`), `compact` (*optional* boolean), `port` (*optional* number), `strictPort` (*optional* boolean), `autoOpen` (*optional* boolean) |
 | **`auto_elicit_session_knowledge`** | Audits uncommitted working tree diffs, transcripts, commands, and errors to propose session-end memory candidates. | `workspaceRoot`, `transcript`, `userFeedback`, `recentCommands`, `errorLogs` (*all optional*) |
 | **`detect_contradictions_and_drift`** | Audits active memories for semantic contradictions and codebase drift (missing files, runtime mismatches, staleness). | `workspaceRoot` (*optional*), `domain` (*optional*), `threshold` (*optional*) |
 | **`record_memory_efficacy`** | Records verification feedback and efficacy telemetry (`test_pass`, `test_fail`, `applied`, `apply`, `recall`) scoped to the memory partition. | `slug` (*required*), `feedbackType` (*required*), `workspaceRoot` (*optional*), `layer` (*optional*), `teamSlug` (*optional*), `details` (*optional* object) |
-| **`correlate_test_efficacy`** | Closed-loop test verification hook correlating command exit codes and output with recently applied/recalled memories. | `command`, `exitCode`, `stdout`, `stderr`, `slugs`, `workspaceRoot` (*all optional*) |
+| **`correlate_test_efficacy`** | Closed-loop test verification hook correlating command exit codes and output with recently applied/recalled memories. | `exitCode` (*required* number), `command`, `stdout`, `stderr`, `slugs`, `workspaceRoot` (*optional*) |
 | **`manage_team_repositories`** | Manages multi-team knowledge repositories by slug. Supports registering, activating, deactivating, removing, and pulling team repos. | `action` (*required*: `"list"`, `"add"`, `"activate"`, `"deactivate"`, `"remove"`, `"sync"`), `slug`, `url`, `name`, `cleanDisk` |
 | **`apply_memory_patch`** | Atomically updates memory frontmatters and directional graph links (`related:`, `overrides:`) on disk from a Memory Studio patch, then re-synchronizes SQLite. | `patch` (*required* object) |
 | **`audit_team_conflicts`** | Audits Private overrides vs active Team repositories for divergence conflicts with 3-way diff summaries. | `workspaceRoot` (*optional*) |
@@ -123,7 +123,7 @@ The plugin includes a lightweight, zero-dependency Node.js stdio **Model Context
 
 1. **`SessionStart` (`bin/session-start.js` & `bin/claude-rules.js`):**
    - Reads `settings.json`.
-   - Executes non-blocking `git pull --ff-only` on configured private and active team remotes with strict network/SSH guards (`timeout: 3000` ms, `GIT_TERMINAL_PROMPT=0`, `GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=3"`).
+   - Executes non-blocking `git pull --ff-only` on configured private and active team remotes with strict network/SSH guards (`timeout: 4000` ms per repo with a 7s overall pull budget, `GIT_TERMINAL_PROMPT=0`, `GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=3"`).
    - Alerts if a Team clone is on a promotion branch or behind upstream, or if entries are stale (`verified` > 180 days).
    - Audits the Private layer for uncommitted Git modifications.
    - Injects memory counts per layer, active domain breakdown, and operational recall/capture directives into session context (with `bin/claude-rules.js` injecting `rules/AGENTS.md` on Claude Code within its separate 10,000-char stdout budget).
@@ -182,7 +182,7 @@ For automation, headless CI runs, or terminal workflows:
   - `--no-install`: Skip automatic dependency installation.
 - **`node ./bin/status.js [--workspace <path>] [--json]`**: Prints formatted memory statistics, domain breakdowns, and Git health (or machine-readable JSON with `--json`).
 - **`node ./bin/pull.js [--workspace <path>] [team|private|all|<slug>]`**: Fast-forwards local Git clones from remote upstreams.
-- **`node ./bin/sync-manifests.js [--check]`**: Synchronizes plugin manifests and validates zero configuration drift across Antigravity and Claude Code.
+- **`npm run sync-manifests [-- --check]`** *(from monorepo root)*: Synchronizes plugin manifests and validates zero configuration drift across Antigravity and Claude Code.
 
 ---
 

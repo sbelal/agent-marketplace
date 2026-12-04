@@ -72,24 +72,42 @@ export function getKnowledgeGraphData(workspaceRoot) {
     );
 
     const seenSlugs = new Set();
-    const overriddenSlugs = new Set();
+    const overriddenSlugs = new Map(); // targetLower -> overridingCanonicalSlug
+    const shadowedSlugSet = new Set();
     const activeRows = [];
-    for (const { row: r } of eligible) {
+    let currentOrder = null;
+    let stagedOverrides = [];
+    for (const { row: r, order } of eligible) {
+      if (currentOrder !== null && order !== currentOrder) {
+        for (const ov of stagedOverrides) {
+          if (!overriddenSlugs.has(ov.target)) overriddenSlugs.set(ov.target, ov.bySlug);
+        }
+        stagedOverrides = [];
+      }
+      currentOrder = order;
       const slugLower = String(r.slug || '').toLowerCase();
       if (seenSlugs.has(slugLower) || overriddenSlugs.has(slugLower)) {
+        shadowedSlugSet.add(slugLower);
         continue;
       }
       seenSlugs.add(slugLower);
       const ovKey = `${r.layer}:${r.team_slug || ''}:${r.path || ''}:${slugLower}`;
       const targets = overrideMap.get(ovKey) || [];
       for (const t of targets) {
-        if (t) overriddenSlugs.add(t);
+        if (t && t !== slugLower) stagedOverrides.push({ target: t, bySlug: r.slug });
       }
       activeRows.push(r);
+    }
+    for (const ov of stagedOverrides) {
+      if (!overriddenSlugs.has(ov.target)) overriddenSlugs.set(ov.target, ov.bySlug);
     }
 
     rawNodes = activeRows.map(r => {
       const tEntry = pickTelemetryEntry(teleLookup, r.workspace_id || currentWsId, r.layer, r.team_slug || '', r.slug);
+      const rawEff = tEntry?.efficacy_score;
+      const effScore = (typeof rawEff === 'number' && Number.isFinite(rawEff))
+        ? Math.max(0.1, Math.min(1.0, rawEff))
+        : 1.0;
       return {
         id: r.id,
         slug: r.slug,
@@ -103,16 +121,33 @@ export function getKnowledgeGraphData(workspaceRoot) {
         recalled_count: tEntry?.recalled_count || 0,
         test_pass_count: tEntry?.test_pass_count || 0,
         test_fail_count: tEntry?.test_fail_count || 0,
-        efficacy_score: typeof tEntry?.efficacy_score === 'number' ? tEntry.efficacy_score : 1.0,
+        efficacy_score: effScore,
         _path: r.path || ''
       };
     });
+    var shadowedTargetMap = overriddenSlugs;
+    var knownShadowedSlugs = shadowedSlugSet;
   } else {
-    const { activeEntries } = scanLayerEntries(resolvedRoot, 'all');
+    const { activeEntries, shadowedEntries } = scanLayerEntries(resolvedRoot, 'all');
+    var shadowedTargetMap = new Map();
+    var knownShadowedSlugs = new Set();
+    for (const se of shadowedEntries) {
+      const sKey = String(se.slug || '').toLowerCase();
+      if (sKey) {
+        knownShadowedSlugs.add(sKey);
+        if (se.shadowedBySlug && !shadowedTargetMap.has(sKey)) {
+          shadowedTargetMap.set(sKey, se.shadowedBySlug);
+        }
+      }
+    }
 
     rawNodes = activeEntries.map(e => {
       const entryWsId = e.layerKey === 'workspace' ? currentWsId : 'global';
       const tEntry = pickTelemetryEntry(teleLookup, entryWsId, e.layerKey, e.teamSlug || '', e.slug);
+      const rawEff = tEntry?.efficacy_score;
+      const effScore = (typeof rawEff === 'number' && Number.isFinite(rawEff))
+        ? Math.max(0.1, Math.min(1.0, rawEff))
+        : 1.0;
       return {
         id: e.slug,
         slug: e.slug,
@@ -126,7 +161,7 @@ export function getKnowledgeGraphData(workspaceRoot) {
         recalled_count: tEntry?.recalled_count || 0,
         test_pass_count: tEntry?.test_pass_count || 0,
         test_fail_count: tEntry?.test_fail_count || 0,
-        efficacy_score: typeof tEntry?.efficacy_score === 'number' ? tEntry.efficacy_score : 1.0,
+        efficacy_score: effScore,
         _path: e.file || ''
       };
     });
@@ -189,8 +224,10 @@ export function getKnowledgeGraphData(workspaceRoot) {
   }
 
   const validLinks = [];
+  const overrideLinks = [];
   const brokenLinks = [];
   const seenValidLinks = new Set();
+  const seenOverrideLinks = new Set();
 
   for (const l of rawLinks) {
     // Exclude links originating from shadowed lower-tier or shadowed sibling memories
@@ -203,12 +240,27 @@ export function getKnowledgeGraphData(workspaceRoot) {
       continue;
     }
     const canonicalSource = validNodeIdLookup.get(sourceSlugLower);
-    const canonicalTarget = validNodeIdLookup.get(String(l.target || '').toLowerCase());
+    const targetLower = String(l.target || '').toLowerCase();
+    let canonicalTarget = validNodeIdLookup.get(targetLower);
+
+    // Redirect 'related' edges pointing to an overridden lower-tier slug to the active overriding node
+    if (!canonicalTarget && l.type === 'related' && shadowedTargetMap.has(targetLower)) {
+      const redirectedSlug = String(shadowedTargetMap.get(targetLower) || '').toLowerCase();
+      canonicalTarget = validNodeIdLookup.get(redirectedSlug);
+    }
+
     if (canonicalSource && canonicalTarget) {
       const linkKey = `${canonicalSource.toLowerCase()}->${canonicalTarget.toLowerCase()}:${l.type}`;
       if (!seenValidLinks.has(linkKey)) {
         seenValidLinks.add(linkKey);
         validLinks.push({ source: canonicalSource, target: canonicalTarget, type: l.type });
+      }
+    } else if (canonicalSource && l.type === 'overrides' && knownShadowedSlugs.has(targetLower)) {
+      // Valid cross-layer override targeting a shadowed lower-tier memory (excluded from brokenLinks)
+      const ovKey = `${canonicalSource.toLowerCase()}->${targetLower}:overrides`;
+      if (!seenOverrideLinks.has(ovKey)) {
+        seenOverrideLinks.add(ovKey);
+        overrideLinks.push({ source: canonicalSource, target: l.target, type: 'overrides', shadowedTarget: true });
       }
     } else {
       brokenLinks.push({ source: canonicalSource || l.source, target: canonicalTarget || l.target, type: l.type });
@@ -240,16 +292,18 @@ export function getKnowledgeGraphData(workspaceRoot) {
   }
 
   const avgEfficacy = nodes.length
-    ? Number((nodes.reduce((acc, n) => acc + (typeof n.efficacy_score === 'number' ? n.efficacy_score : 1.0), 0) / nodes.length).toFixed(2))
+    ? Number((nodes.reduce((acc, n) => acc + (typeof n.efficacy_score === 'number' && Number.isFinite(n.efficacy_score) ? n.efficacy_score : 1.0), 0) / nodes.length).toFixed(2))
     : 1.0;
 
   return {
     nodes,
     links: validLinks,
+    overrideLinks,
     brokenLinks,
     summary: {
       totalNodes: nodes.length,
       totalLinks: validLinks.length,
+      overrideLinksCount: overrideLinks.length,
       brokenLinksCount: brokenLinks.length,
       staleNodesCount: nodes.filter(n => n.stale).length,
       avgEfficacyScore: avgEfficacy,
@@ -266,18 +320,24 @@ export function getMemoryGraphNeighbors(workspaceRoot, slug, options = {}) {
   if (!slug) return { slug: '', outgoing: [], incoming: [] };
   const cleanSlug = stripMdExt(slug);
   const cleanKey = cleanSlug.toLowerCase();
-  const depth = typeof options === 'number' ? options : (options.depth || 1);
+  const safeOpts = (options && typeof options === 'object') ? options : {};
+  const depth = typeof options === 'number' ? options : (safeOpts.depth || 1);
 
   if (depth > 1) {
-    return getMemorySpanningTree(workspaceRoot, cleanSlug, typeof options === 'object' ? options : { depth });
+    return getMemorySpanningTree(workspaceRoot, cleanSlug, (options && typeof options === 'object') ? options : { depth });
   }
 
   const graph = getKnowledgeGraphData(workspaceRoot);
   const targetNode = graph.nodes.find(n => n.id.toLowerCase() === cleanKey || n.slug.toLowerCase() === cleanKey);
 
-  const outgoing = graph.links
-    .filter(l => l.source.toLowerCase() === cleanKey)
-    .map(l => ({ target_slug: l.target, rel_type: l.type }));
+  const outgoing = [
+    ...graph.links
+      .filter(l => l.source.toLowerCase() === cleanKey)
+      .map(l => ({ target_slug: l.target, rel_type: l.type })),
+    ...(graph.overrideLinks || [])
+      .filter(l => l.source.toLowerCase() === cleanKey)
+      .map(l => ({ target_slug: l.target, rel_type: 'overrides', shadowedTarget: true }))
+  ];
 
   const incoming = graph.links
     .filter(l => l.target.toLowerCase() === cleanKey)
@@ -299,8 +359,9 @@ export function getMemoryGraphNeighbors(workspaceRoot, slug, options = {}) {
  * up to maxDepth (1 to 3) to construct an interconnected sub-graph context envelope.
  */
 export function getMemorySpanningTree(workspaceRoot, rootSlug, options = {}) {
-  const maxDepth = Math.max(1, Math.min(3, parseInt(options.maxDepth ?? options.depth ?? 2, 10) || 2));
-  const maxNodes = Math.max(1, Math.min(30, parseInt(options.maxNodes || 15, 10) || 15));
+  const safeOpts = (options && typeof options === 'object') ? options : {};
+  const maxDepth = Math.max(1, Math.min(3, parseInt(safeOpts.maxDepth ?? safeOpts.depth ?? 2, 10) || 2));
+  const maxNodes = Math.max(1, Math.min(30, parseInt(safeOpts.maxNodes || 15, 10) || 15));
   if (!rootSlug) {
     return { rootSlug: '', depth: maxDepth, totalDiscovered: 0, nodes: [], links: [], contextEnvelope: '' };
   }

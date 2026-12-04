@@ -46,22 +46,41 @@ function buildAllowedOrigins(host, port) {
 
 function isValidHostHeader(req, host, port) {
   const rawHost = req.headers.host;
-  if (rawHost === undefined || rawHost === null || rawHost === '') return true;
-  if (typeof rawHost !== 'string' || /[\s/\\@]/.test(rawHost)) return false;
+  if (rawHost === undefined || rawHost === null) {
+    return req.httpVersion === '1.0';
+  }
+  if (typeof rawHost !== 'string' || rawHost.length === 0 || /[\s/\\@?#]/.test(rawHost) || rawHost.endsWith(':')) {
+    return false;
+  }
   let parsed;
   try {
     parsed = new URL(`http://${rawHost}`);
   } catch {
     return false;
   }
-  const hostname = (parsed.hostname || '').toLowerCase();
+  if (parsed.pathname !== '/' || parsed.search || parsed.hash) {
+    return false;
+  }
+  const hostname = (parsed.hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
   const normConfigured = String(host || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
-  const validHostnames = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+  const validHostnames = new Set(['127.0.0.1', 'localhost', '::1']);
   if (normConfigured && normConfigured !== '0.0.0.0' && normConfigured !== '::') {
     validHostnames.add(normConfigured);
   }
   if (!validHostnames.has(hostname)) return false;
-  if (parsed.port && parsed.port !== String(port)) return false;
+
+  let explicitPort = '';
+  if (rawHost.startsWith('[')) {
+    const closeIdx = rawHost.indexOf(']');
+    if (closeIdx === -1) return false;
+    const rest = rawHost.slice(closeIdx + 1);
+    if (rest.startsWith(':')) explicitPort = rest.slice(1);
+    else if (rest.length > 0) return false;
+  } else {
+    const colonIdx = rawHost.lastIndexOf(':');
+    if (colonIdx !== -1) explicitPort = rawHost.slice(colonIdx + 1);
+  }
+  if (explicitPort !== '' && explicitPort !== String(port)) return false;
   return true;
 }
 
@@ -77,10 +96,6 @@ function isAuthorizedRequest(req, studioToken, allowedOrigins, host, boundPort) 
   if (!isValidHostHeader(req, host, boundPort)) {
     return false;
   }
-  const secFetchSite = req.headers['sec-fetch-site'];
-  if (secFetchSite === 'cross-site') {
-    return false;
-  }
 
   const tokenHeader = req.headers['x-studio-token'];
   if (!tokensEqual(tokenHeader, studioToken)) {
@@ -88,11 +103,17 @@ function isAuthorizedRequest(req, studioToken, allowedOrigins, host, boundPort) 
   }
 
   const origin = req.headers.origin;
+  const secFetchSite = req.headers['sec-fetch-site'];
+  const isAllowedOrigin = origin !== undefined && (
+    origin === 'null' || allowedOrigins.has(String(origin).toLowerCase())
+  );
+
+  if (secFetchSite === 'cross-site') {
+    return isAllowedOrigin;
+  }
+
   if (origin !== undefined) {
-    if (origin === 'null') {
-      return true;
-    }
-    return allowedOrigins.has(String(origin).toLowerCase());
+    return isAllowedOrigin;
   }
 
   return true;
@@ -137,12 +158,12 @@ export function parseCliArgs(args) {
       if (inlineVal !== null) {
         hostVal = inlineVal;
       } else {
-        if (i + 1 >= args.length) {
+        if (i + 1 >= args.length || !args[i + 1] || args[i + 1].startsWith('-')) {
           throw new Error(`Missing value for ${arg}`);
         }
         hostVal = args[++i];
       }
-      if (!hostVal || /\s|[\x00-\x1f]/.test(hostVal)) {
+      if (!hostVal || hostVal.startsWith('-') || /\s|[\x00-\x1f]/.test(hostVal)) {
         throw new Error(`Invalid host '${hostVal}'.`);
       }
       options.host = hostVal;
@@ -152,7 +173,7 @@ export function parseCliArgs(args) {
         if (!inlineVal) throw new Error(`Missing path for ${flag}`);
         wsVal = inlineVal;
       } else {
-        if (i + 1 >= args.length || !args[i + 1]) {
+        if (i + 1 >= args.length || !args[i + 1] || args[i + 1].startsWith('-')) {
           throw new Error(`Missing path for ${arg}`);
         }
         wsVal = args[++i];
@@ -177,6 +198,8 @@ Options:
       process.exit(0);
     } else if (arg.startsWith('-')) {
       throw new Error(`Unknown flag: ${arg}`);
+    } else {
+      throw new Error(`Unexpected argument: ${arg}`);
     }
   }
 
@@ -225,9 +248,19 @@ export function startStudioServer(arg1 = {}, arg2 = undefined) {
   const options = typeof arg1 === 'string'
     ? { ...(arg2 && typeof arg2 === 'object' ? arg2 : {}), workspaceRoot: arg1 }
     : (arg1 && typeof arg1 === 'object' ? arg1 : {});
-  const host = options.host || '127.0.0.1';
-  const urlHost = formatUrlHost(host);
+  const rawHost = options.host === undefined || options.host === null ? '127.0.0.1' : String(options.host).trim();
+  const listenHost = rawHost.replace(/^\[|\]$/g, '') || '127.0.0.1';
+  if (/\s|[\x00-\x1f]/.test(listenHost)) {
+    return Promise.reject(new Error(`Invalid host '${options.host}'.`));
+  }
+  const displayHost = listenHost === '0.0.0.0'
+    ? '127.0.0.1'
+    : (listenHost === '::' ? '::1' : listenHost);
+  const urlHost = formatUrlHost(displayHost);
   const rawPort = options.port ?? 4242;
+  if (typeof rawPort === 'boolean' || (typeof rawPort === 'string' && rawPort.trim() === '')) {
+    return Promise.reject(new Error(`Invalid port number '${rawPort}'. Must be an integer between 0 and 65535.`));
+  }
   const initialPort = Number(rawPort);
   if (!Number.isInteger(initialPort) || initialPort < 0 || initialPort > 65535) {
     return Promise.reject(new Error(`Invalid port number '${rawPort}'. Must be an integer between 0 and 65535.`));
@@ -248,7 +281,7 @@ export function startStudioServer(arg1 = {}, arg2 = undefined) {
           ? addrInfo.port
           : portAttempt;
 
-        if (!isValidHostHeader(req, host, boundPort)) {
+        if (!isValidHostHeader(req, listenHost, boundPort)) {
           res.writeHead(403, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: 'Forbidden host' }));
           return;
@@ -265,7 +298,7 @@ export function startStudioServer(arg1 = {}, arg2 = undefined) {
         const pathname = url.pathname;
         const origin = req.headers.origin;
         const secFetchSite = req.headers['sec-fetch-site'];
-        const allowedOrigins = buildAllowedOrigins(host, boundPort);
+        const allowedOrigins = buildAllowedOrigins(listenHost, boundPort);
 
         let isAllowedOriginForRoute = false;
         if (origin) {
@@ -277,7 +310,23 @@ export function startStudioServer(arg1 = {}, arg2 = undefined) {
           }
         }
 
-        if (origin && secFetchSite !== 'cross-site' && isAllowedOriginForRoute) {
+        const isFileOriginPatchPreflight =
+          req.method === 'OPTIONS' &&
+          pathname === '/api/patch' &&
+          isAllowedOriginForRoute &&
+          String(req.headers['access-control-request-method'] || '').toUpperCase() === 'POST' &&
+          String(req.headers['access-control-request-headers'] || '')
+            .split(',')
+            .map(h => h.trim().toLowerCase())
+            .includes('x-studio-token');
+
+        const isAuthorizedCrossSitePatch =
+          req.method === 'POST' &&
+          pathname === '/api/patch' &&
+          isAllowedOriginForRoute &&
+          tokensEqual(req.headers['x-studio-token'], studioToken);
+
+        if (origin && isAllowedOriginForRoute && (secFetchSite !== 'cross-site' || isFileOriginPatchPreflight || isAuthorizedCrossSitePatch)) {
           res.setHeader('Access-Control-Allow-Origin', origin);
           res.setHeader('Vary', 'Origin');
         }
@@ -287,7 +336,7 @@ export function startStudioServer(arg1 = {}, arg2 = undefined) {
         }
 
         if (req.method === 'OPTIONS') {
-          if (secFetchSite === 'cross-site' || (origin && !isAllowedOriginForRoute)) {
+          if ((secFetchSite === 'cross-site' && !isFileOriginPatchPreflight) || (origin && !isAllowedOriginForRoute)) {
             res.writeHead(403, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ error: 'Forbidden origin' }));
             return;
@@ -305,7 +354,8 @@ export function startStudioServer(arg1 = {}, arg2 = undefined) {
             });
             res.writeHead(200, {
               'Content-Type': 'text/html; charset=utf-8',
-              'Cache-Control': 'no-store'
+              'Cache-Control': 'no-store',
+              'Content-Security-Policy': "default-src 'none'; script-src 'unsafe-inline' https://cdn.jsdelivr.net; style-src 'unsafe-inline'; connect-src 'self' http://127.0.0.1:* http://localhost:* http://[::1]:*; img-src 'self' data:;"
             });
             res.end(html);
             return;
@@ -325,13 +375,13 @@ export function startStudioServer(arg1 = {}, arg2 = undefined) {
               status: 'running',
               workspace: workspaceRoot,
               port: boundPort,
-              host
+              host: listenHost
             }));
             return;
           }
 
           if (req.method === 'POST' && pathname === '/api/patch') {
-            if (!isAuthorizedRequest(req, studioToken, allowedOrigins, host, boundPort)) {
+            if (!isAuthorizedRequest(req, studioToken, allowedOrigins, listenHost, boundPort)) {
               res.writeHead(403, { 'Content-Type': 'application/json' });
               res.end(JSON.stringify({ ok: false, success: false, errors: ['Forbidden: cross-site or unauthorized origin'] }));
               return;
@@ -414,7 +464,7 @@ export function startStudioServer(arg1 = {}, arg2 = undefined) {
         }
       });
 
-      server.listen(portAttempt, host, () => {
+      server.listen(portAttempt, listenHost, () => {
         const addr = server.address();
         if (addr && typeof addr === 'object' && typeof addr.port === 'number') {
           portAttempt = addr.port;
@@ -426,7 +476,7 @@ export function startStudioServer(arg1 = {}, arg2 = undefined) {
         resolve({
           server,
           port: portAttempt,
-          host,
+          host: listenHost,
           url: boundUrl,
           studioToken,
           close: () => new Promise((r) => {

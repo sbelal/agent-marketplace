@@ -162,6 +162,11 @@ export function parseYamlFrontmatter(fileContent, options = {}) {
   let subBlockStyle = null;
   let subKeyIndent = null;
   let pendingBlankLines = 0;
+  let openFlowBuf = null;
+  let openFlowTarget = null; // { key, subKey }
+  let openQuoteChar = null;
+  let openQuoteBuf = null;
+  let openQuoteTarget = null; // { key, subKey }
 
   const appendBlockSegment = (existing, segment, style) => {
     if (!existing) {
@@ -179,13 +184,73 @@ export function parseYamlFrontmatter(fileContent, options = {}) {
   };
 
   const isBlockHeader = (val) =>
-    val === '>' || val === '|' || val === '|-' || val === '>-' || val === '|+' || val === '>+';
+    /^[|>](?:[+-]?\d*|\d*[+-]?)$/.test(val);
+
+  const isUnclosedQuote = (val) => {
+    if (!val || val.length < 1) return null;
+    const ch = val[0];
+    if (ch !== '"' && ch !== "'") return null;
+    if (val.length === 1) return ch;
+    let closed = false;
+    for (let idx = 1; idx < val.length; idx++) {
+      if (ch === '"' && val[idx] === '\\') {
+        idx++;
+        continue;
+      }
+      if (val[idx] === ch) {
+        if (ch === "'" && val[idx + 1] === "'") {
+          idx++;
+          continue;
+        }
+        closed = (idx === val.length - 1);
+      }
+    }
+    return closed ? null : ch;
+  };
+
+  const assignTarget = (target, val) => {
+    if (target.subKey) {
+      frontmatter[target.key][target.subKey] = val;
+    } else {
+      frontmatter[target.key] = val;
+    }
+  };
 
   for (let i = 0; i < lines.length; i++) {
     const rawLine = lines[i];
     const trimmedLine = rawLine.trim();
     const indent = rawLine.search(/\S/);
     const activeBlock = (isSubMap && currentSubKey) ? subBlockStyle : blockStyle;
+
+    // Continue accumulating an open multiline flow array ([ ... ])
+    if (openFlowBuf !== null && openFlowTarget) {
+      if (!trimmedLine || trimmedLine.startsWith('#')) continue;
+      const piece = stripInlineYamlComment(trimmedLine);
+      openFlowBuf += ' ' + piece;
+      if (piece.endsWith(']')) {
+        assignTarget(openFlowTarget, parseInlineArrayOrList(openFlowBuf, { stripMd: false }));
+        openFlowBuf = null;
+        openFlowTarget = null;
+      }
+      continue;
+    }
+
+    // Continue accumulating an open multiline quoted scalar ("..." or '...')
+    if (openQuoteChar !== null && openQuoteTarget) {
+      if (!trimmedLine) {
+        openQuoteBuf += '\n';
+        continue;
+      }
+      const piece = stripInlineYamlComment(trimmedLine);
+      openQuoteBuf += ' ' + piece;
+      if (!isUnclosedQuote(openQuoteBuf)) {
+        assignTarget(openQuoteTarget, stripQuotes(openQuoteBuf));
+        openQuoteChar = null;
+        openQuoteBuf = null;
+        openQuoteTarget = null;
+      }
+      continue;
+    }
 
     if (!trimmedLine) {
       if (activeBlock && currentKey) {
@@ -238,12 +303,29 @@ export function parseYamlFrontmatter(fileContent, options = {}) {
           frontmatter[key] = isBlock ? '' : null;
           blockStyle = value.startsWith('|') ? 'literal' : (value.startsWith('>') ? 'folded' : null);
           currentKey = key;
+        } else if (value === '{}') {
+          frontmatter[key] = {};
+          currentKey = key;
         } else if (value.startsWith('[') && value.endsWith(']')) {
           frontmatter[key] = parseInlineArrayOrList(value, { stripMd: false });
           currentKey = key;
-        } else {
-          frontmatter[key] = stripQuotes(value);
+        } else if (value.startsWith('[') && !value.endsWith(']')) {
+          frontmatter[key] = [];
+          openFlowBuf = value;
+          openFlowTarget = { key, subKey: null };
           currentKey = key;
+        } else {
+          const unclosed = isUnclosedQuote(value);
+          if (unclosed) {
+            frontmatter[key] = '';
+            openQuoteChar = unclosed;
+            openQuoteBuf = value;
+            openQuoteTarget = { key, subKey: null };
+            currentKey = key;
+          } else {
+            frontmatter[key] = stripQuotes(value);
+            currentKey = key;
+          }
         }
       }
     } else if (currentKey) {
@@ -272,14 +354,28 @@ export function parseYamlFrontmatter(fileContent, options = {}) {
         subBlockStyle = null;
         pendingBlankLines = 0;
 
-        if (subVal.startsWith('[') && subVal.endsWith(']')) {
+        if (subVal === '{}') {
+          frontmatter[currentKey][subKey] = {};
+        } else if (subVal.startsWith('[') && subVal.endsWith(']')) {
           frontmatter[currentKey][subKey] = parseInlineArrayOrList(subVal, { stripMd: false });
+        } else if (subVal.startsWith('[') && !subVal.endsWith(']')) {
+          frontmatter[currentKey][subKey] = [];
+          openFlowBuf = subVal;
+          openFlowTarget = { key: currentKey, subKey };
         } else if (subVal === '' || isBlockHeader(subVal)) {
           const isBlock = isBlockHeader(subVal);
-          frontmatter[currentKey][subKey] = isBlock ? '' : [];
+          frontmatter[currentKey][subKey] = isBlock ? '' : null;
           subBlockStyle = subVal.startsWith('|') ? 'literal' : (subVal.startsWith('>') ? 'folded' : null);
         } else {
-          frontmatter[currentKey][subKey] = stripQuotes(subVal);
+          const unclosed = isUnclosedQuote(subVal);
+          if (unclosed) {
+            frontmatter[currentKey][subKey] = '';
+            openQuoteChar = unclosed;
+            openQuoteBuf = subVal;
+            openQuoteTarget = { key: currentKey, subKey };
+          } else {
+            frontmatter[currentKey][subKey] = stripQuotes(subVal);
+          }
         }
       } else if (
         blockStyle === null &&
@@ -309,6 +405,9 @@ export function parseYamlFrontmatter(fileContent, options = {}) {
               trimmedLine,
               subBlockStyle || 'folded'
             );
+          } else if (frontmatter[currentKey][currentSubKey] === null) {
+            pendingBlankLines = 0;
+            frontmatter[currentKey][currentSubKey] = stripQuotes(trimmedLine);
           }
         } else if (!isSubMap) {
           if (typeof frontmatter[currentKey] === 'string') {
@@ -319,15 +418,29 @@ export function parseYamlFrontmatter(fileContent, options = {}) {
             );
           } else if (frontmatter[currentKey] === null) {
             pendingBlankLines = 0;
-            frontmatter[currentKey] = trimmedLine;
+            frontmatter[currentKey] = stripQuotes(trimmedLine);
           }
         }
       }
     }
   }
 
+  // Finalize any unclosed multiline flow array or quoted scalar gracefully
+  if (openFlowBuf !== null && openFlowTarget) {
+    assignTarget(openFlowTarget, parseInlineArrayOrList(openFlowBuf.replace(/^\[/, '').replace(/\]$/, ''), { stripMd: false }));
+  }
+  if (openQuoteBuf !== null && openQuoteTarget) {
+    assignTarget(openQuoteTarget, stripQuotes(openQuoteBuf));
+  }
+
   for (const [k, v] of Object.entries(frontmatter)) {
-    if (v === null) frontmatter[k] = '';
+    if (v === null) {
+      frontmatter[k] = '';
+    } else if (typeof v === 'object' && !Array.isArray(v)) {
+      for (const [sk, sv] of Object.entries(v)) {
+        if (sv === null) v[sk] = '';
+      }
+    }
   }
 
   if (!frontmatter.slug && frontmatter.name) {
@@ -379,8 +492,16 @@ export function parseYamlFrontmatter(fileContent, options = {}) {
   return { frontmatter, body };
 }
 
+function isSafeYamlKey(key) {
+  return typeof key === 'string' && key.length > 0 && !FORBIDDEN_KEYS.has(key) && !/[\r\n:]/.test(key) && key === key.trim();
+}
+
+function formatDateScalar(val) {
+  return Number.isNaN(val.getTime()) ? '' : val.toISOString().slice(0, 10);
+}
+
 function formatYamlScalar(val) {
-  const str = String(val);
+  const str = val instanceof Date ? formatDateScalar(val) : String(val);
   if (!str) return '""';
   const needsQuoting =
     /[\r\n]/.test(str) ||
@@ -392,7 +513,7 @@ function formatYamlScalar(val) {
 }
 
 function formatYamlArrayItem(val) {
-  const str = String(val).trim();
+  const str = (val instanceof Date ? formatDateScalar(val) : String(val)).trim();
   if (!str) return '""';
   if (/[,[\]{}:#"']/.test(str) || /\s/.test(str)) {
     return JSON.stringify(str);
@@ -401,15 +522,21 @@ function formatYamlArrayItem(val) {
 }
 
 function serializeObjectField(lines, key, val) {
+  const entries = Object.entries(val).filter(([subk, subv]) => isSafeYamlKey(subk) && subv !== undefined);
+  if (entries.length === 0) {
+    lines.push(`${key}: {}`);
+    return;
+  }
   lines.push(`${key}:`);
-  for (const [subk, subv] of Object.entries(val)) {
-    if (subv === undefined) continue;
+  for (const [subk, subv] of entries) {
     if (Array.isArray(subv)) {
       if (subv.length === 0) {
         lines.push(`  ${subk}: []`);
       } else {
         lines.push(`  ${subk}: [${subv.map(v => formatYamlArrayItem(v)).filter(Boolean).join(', ')}]`);
       }
+    } else if (subv instanceof Date) {
+      lines.push(`  ${subk}: ${formatYamlScalar(subv)}`);
     } else if (typeof subv === 'object' && subv !== null) {
       lines.push(`  ${subk}: ${JSON.stringify(subv)}`);
     } else {
@@ -419,18 +546,22 @@ function serializeObjectField(lines, key, val) {
 }
 
 export function serializeYamlFrontmatter(frontmatter, body) {
+  const safeFm = (frontmatter && typeof frontmatter === 'object' && !Array.isArray(frontmatter)) ? frontmatter : {};
   const lines = ['---'];
   const keys = ['name', 'type', 'domain', 'description', 'verified', 'overrides', 'related'];
 
   for (const k of keys) {
-    if (frontmatter[k] !== undefined && frontmatter[k] !== null && frontmatter[k] !== '') {
-      const val = frontmatter[k];
+    if (safeFm[k] !== undefined && safeFm[k] !== null && safeFm[k] !== '') {
+      const val = safeFm[k];
       if (Array.isArray(val)) {
         if (val.length === 0) {
           lines.push(`${k}: []`);
         } else {
           lines.push(`${k}: [${val.map(v => formatYamlArrayItem(v)).filter(Boolean).join(', ')}]`);
         }
+      } else if (val instanceof Date) {
+        const formatted = formatDateScalar(val);
+        if (formatted) lines.push(`${k}: ${formatYamlScalar(formatted)}`);
       } else if (typeof val === 'object') {
         serializeObjectField(lines, k, val);
       } else {
@@ -439,12 +570,15 @@ export function serializeYamlFrontmatter(frontmatter, body) {
     }
   }
 
-  for (const [k, v] of Object.entries(frontmatter)) {
-    if (k === 'slug' && frontmatter.name && v === frontmatter.name) continue;
-    if (k === 'trigger' && frontmatter.description && v === frontmatter.description) continue;
+  for (const [k, v] of Object.entries(safeFm)) {
+    if (!isSafeYamlKey(k)) continue;
+    if (k === 'slug' && safeFm.name && v === safeFm.name) continue;
+    if (k === 'trigger' && safeFm.description && v === safeFm.description) continue;
     if (!keys.includes(k) && v !== undefined && v !== null) {
       if (Array.isArray(v)) {
         lines.push(`${k}: [${v.map(item => formatYamlArrayItem(item)).filter(Boolean).join(', ')}]`);
+      } else if (v instanceof Date) {
+        lines.push(`${k}: ${formatYamlScalar(v)}`);
       } else if (typeof v === 'object') {
         serializeObjectField(lines, k, v);
       } else {
@@ -455,7 +589,7 @@ export function serializeYamlFrontmatter(frontmatter, body) {
 
   lines.push('---');
   lines.push('');
-  const cleanBody = body ? String(body).trimStart().replace(/\r?\n+$/, '') : '';
+  const cleanBody = body ? String(body).trimStart().replace(/(?:\r?\n)+$/, '') : '';
   if (cleanBody) {
     lines.push(cleanBody);
   }
