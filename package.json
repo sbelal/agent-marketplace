@@ -10,6 +10,8 @@
   "scripts": {
     "install-plugins": "node ./bin/install.js",
     "sync-manifests": "node ./bin/sync-manifests.js",
+    "build:vendor": "node ./bin/build-vendor.js",
+    "check:vendor": "node ./bin/build-vendor.js --check",
     "test": "node test/test-all.mjs"
   },
   "repository": {
@@ -27,5 +29,13 @@
   "license": "Apache-2.0",
   "engines": {
     "node": ">=20.0.0"
+  },
+  "devDependencies": {
+    "d3-drag": "^3.0.1",
+    "d3-force": "^3.0.1",
+    "d3-selection": "^3.0.1",
+    "d3-zoom": "^3.0.1",
+    "esbuild": "^0.28.2",
+    "js-yaml": "^5.5.0"
   }
 }
