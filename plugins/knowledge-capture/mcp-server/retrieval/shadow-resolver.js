@@ -3,9 +3,17 @@ import path from 'node:path';
 import { resolveStoragePaths } from '../core/storage-paths.js';
 import { parseYamlFrontmatter, parseInlineArrayOrList } from '../core/yaml-parser.js';
 
-export function findMarkdownFiles(dirPath) {
+export function findMarkdownFiles(dirPath, options = {}) {
   if (!fs.existsSync(dirPath)) {
     return [];
+  }
+
+  const { excludeDirs = null, excludeNestedGitRepos = false } = options || {};
+  const excludedSet = new Set();
+  if (excludeDirs) {
+    for (const d of excludeDirs) {
+      if (d) excludedSet.add(path.resolve(String(d)));
+    }
   }
 
   const results = [];
@@ -16,6 +24,9 @@ export function findMarkdownFiles(dirPath) {
         const fullPath = path.join(currentDir, entry.name);
         if (entry.isDirectory()) {
           if (!entry.name.startsWith('.') && entry.name !== 'node_modules') {
+            const resolvedSub = path.resolve(fullPath);
+            if (excludedSet.has(resolvedSub)) continue;
+            if (excludeNestedGitRepos && fs.existsSync(path.join(resolvedSub, '.git'))) continue;
             scan(fullPath);
           }
         } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.md')) {
@@ -25,7 +36,7 @@ export function findMarkdownFiles(dirPath) {
     } catch {}
   }
   scan(dirPath);
-  return results.sort((a, b) => path.basename(a).localeCompare(path.basename(b)));
+  return results.sort((a, b) => path.basename(a).localeCompare(path.basename(b)) || a.localeCompare(b));
 }
 
 /**
@@ -56,7 +67,9 @@ export function scanLayerEntries(workspaceRoot, targetLayer = 'all') {
           name: `Team (${tRepo.slug})`,
           key: 'team',
           teamSlug: tRepo.slug,
-          dir: tRepo.dir
+          dir: tRepo.dir,
+          excludeDirs: tRepo.excludeDirs || null,
+          excludeNestedGitRepos: Boolean(tRepo.excludeNestedGitRepos)
         });
       }
     } else if (!paths.settings?.teamRepos || paths.settings.teamRepos.length === 0) {
@@ -74,7 +87,10 @@ export function scanLayerEntries(workspaceRoot, targetLayer = 'all') {
   const overriddenSlugs = new Map(); // targetSlug -> { byLayer, bySlug }
 
   for (const layer of layersToScan) {
-    const files = findMarkdownFiles(layer.dir);
+    const files = findMarkdownFiles(layer.dir, {
+      excludeDirs: layer.excludeDirs,
+      excludeNestedGitRepos: layer.excludeNestedGitRepos
+    });
     const layerParsed = [];
 
     for (const file of files) {
@@ -84,7 +100,7 @@ export function scanLayerEntries(workspaceRoot, targetLayer = 'all') {
       try {
         const content = fs.readFileSync(file, 'utf8');
         const parsed = parseYamlFrontmatter(content);
-        const slug = (parsed.frontmatter.slug || parsed.frontmatter.name || base).replace(/\.md$/i, '');
+        const slug = (parsed.frontmatter.name || parsed.frontmatter.slug || base).replace(/\.md$/i, '');
         const type = parsed.frontmatter.type || 'general';
         const domain = parsed.frontmatter.domain || 'general';
         const overridesRaw = parsed.frontmatter.overrides || '';
@@ -94,8 +110,8 @@ export function scanLayerEntries(workspaceRoot, targetLayer = 'all') {
           : [];
         const verified = parsed.frontmatter.verified || '';
         const trigger =
-          parsed.frontmatter.trigger ||
           parsed.frontmatter.description ||
+          parsed.frontmatter.trigger ||
           'General guideline';
 
         const entry = {

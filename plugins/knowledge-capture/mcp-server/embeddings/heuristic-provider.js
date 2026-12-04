@@ -76,9 +76,9 @@ export function generateDenseEmbedding(text, dimensions = 128) {
     for (let i = 0; i < feat.length; i++) {
       const code = feat.charCodeAt(i);
       h1 = ((h1 << 5) + h1) ^ code;
-      h2 = (h2 ^ code) * 16777619;
+      h2 = Math.imul(h2 ^ code, 16777619);
     }
-    const idx = Math.abs(h1) % dimensions;
+    const idx = (h1 >>> 0) % dimensions;
     const sign = (h2 & 1) === 0 ? 1 : -1;
     vec[idx] += sign;
   }

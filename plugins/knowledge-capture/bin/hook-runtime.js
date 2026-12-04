@@ -12,32 +12,56 @@ export async function getStdinPayload(timeoutMs = 150) {
     if (process.stdin.isTTY) {
       return resolve({});
     }
+    let settled = false;
     let data = '';
-    const timer = setTimeout(() => {
+
+    const parseBuffered = () => {
+      try {
+        return data.trim() ? JSON.parse(data.trim()) : {};
+      } catch {
+        return {};
+      }
+    };
+
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      process.stdin.removeListener('data', onData);
+      process.stdin.removeListener('end', onEnd);
+      process.stdin.removeListener('error', onError);
       process.stdin.pause();
-      resolve({});
+      resolve(result);
+    };
+
+    const onData = (chunk) => {
+      data += chunk;
+    };
+
+    const onEnd = () => {
+      finish(parseBuffered());
+    };
+
+    const onError = () => {
+      finish({});
+    };
+
+    const timer = setTimeout(() => {
+      finish(parseBuffered());
     }, timeoutMs);
 
     process.stdin.setEncoding('utf8');
-    process.stdin.on('data', (chunk) => {
-      data += chunk;
-    });
-    process.stdin.on('end', () => {
-      clearTimeout(timer);
-      process.stdin.pause();
-      try {
-        resolve(data.trim() ? JSON.parse(data.trim()) : {});
-      } catch {
-        resolve({});
-      }
-    });
+    process.stdin.on('data', onData);
+    process.stdin.on('end', onEnd);
+    process.stdin.on('error', onError);
     process.stdin.resume();
   });
 }
 
 export function resolveHookWorkspace(payload = {}) {
-  if (process.env.WORKSPACE_DIR) {
-    return path.resolve(process.env.WORKSPACE_DIR);
+  const envWs = process.env.WORKSPACE_ROOT || process.env.WORKSPACE_DIR;
+  if (envWs) {
+    return path.resolve(envWs);
   }
   if (Array.isArray(payload?.workspacePaths) && payload.workspacePaths.length > 0) {
     return path.resolve(payload.workspacePaths[0]);

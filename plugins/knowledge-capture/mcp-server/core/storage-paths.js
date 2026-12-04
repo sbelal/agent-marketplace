@@ -2,11 +2,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 
-export const GIT_EXEC_ENV = {
-  ...process.env,
-  GIT_TERMINAL_PROMPT: '0',
-  GIT_SSH_COMMAND: 'ssh -o BatchMode=yes -o ConnectTimeout=3'
-};
+export function getGitExecEnv(connectTimeoutSeconds = 3) {
+  return {
+    ...process.env,
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_SSH_COMMAND: `ssh -o BatchMode=yes -o ConnectTimeout=${connectTimeoutSeconds}`
+  };
+}
+
+export const GIT_EXEC_ENV = getGitExecEnv();
 
 /**
  * Returns user home directory with multi-platform environment support.
@@ -103,7 +107,7 @@ export function getSettings(storageDir = getStorageDir()) {
  */
 export function deriveTeamRepoSlug(url) {
   if (!url || typeof url !== 'string') return 'team-repo';
-  const clean = url.trim().replace(/\.git$/i, '').replace(/\/+$/, '');
+  const clean = url.trim().replace(/\/+$/, '').replace(/\.git$/i, '');
 
   // Handle scp-like syntax: git@github.com:org/repo or URL path
   const scpMatch = clean.match(/[:/]([^/:]+)\/([^/:]+)$/);
@@ -132,6 +136,16 @@ export function resolveStoragePaths(workspaceRoot = process.cwd()) {
 
   const teamBaseDir = path.join(baseDir, 'team');
   const activeTeamDirs = [];
+  const configuredTeamSubDirs = [];
+
+  if (Array.isArray(settings.teamRepos) && settings.teamRepos.length > 0) {
+    for (const repo of settings.teamRepos) {
+      const slug = repo && typeof repo.slug === 'string' ? repo.slug.trim() : '';
+      if (repo && slug && /^[a-z0-9_-]+$/i.test(slug)) {
+        configuredTeamSubDirs.push(path.resolve(teamBaseDir, slug));
+      }
+    }
+  }
 
   // 1. Scan configured teamRepos
   if (Array.isArray(settings.teamRepos) && settings.teamRepos.length > 0) {
@@ -139,13 +153,20 @@ export function resolveStoragePaths(workspaceRoot = process.cwd()) {
       const slug = repo && typeof repo.slug === 'string' ? repo.slug.trim() : '';
       if (repo && slug && /^[a-z0-9_-]+$/i.test(slug) && repo.active !== false) {
         const defaultSubDir = path.join(teamBaseDir, slug);
-        const dir = (repo._legacyRoot && !fs.existsSync(defaultSubDir)) ? teamBaseDir : defaultSubDir;
-        activeTeamDirs.push({
+        const usesLegacyRoot = Boolean(repo._legacyRoot && !fs.existsSync(defaultSubDir));
+        const dir = usesLegacyRoot ? teamBaseDir : defaultSubDir;
+        const entry = {
           slug,
           name: repo.name || slug,
           dir,
           url: repo.url || ''
-        });
+        };
+        if (usesLegacyRoot) {
+          const resolvedBase = path.resolve(teamBaseDir);
+          entry.excludeDirs = configuredTeamSubDirs.filter(d => path.resolve(d) !== resolvedBase);
+          entry.excludeNestedGitRepos = true;
+        }
+        activeTeamDirs.push(entry);
       }
     }
   }
@@ -156,7 +177,8 @@ export function resolveStoragePaths(workspaceRoot = process.cwd()) {
       slug: 'default',
       name: 'Default Team Memory',
       dir: teamBaseDir,
-      url: settings.teamRepoUrl || ''
+      url: settings.teamRepoUrl || '',
+      _unconfiguredFallback: !Boolean(settings.teamRepoUrl)
     });
   }
 

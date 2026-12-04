@@ -2,11 +2,12 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { execFileSync, execFile } from 'node:child_process';
 import { getLayerStatistics } from '../mcp-server/memory-service.js';
-import { resolveStoragePaths } from '../mcp-server/core/storage-paths.js';
+import { resolveStoragePaths, getHomeDir, getGitExecEnv } from '../mcp-server/core/storage-paths.js';
+import { parsePorcelainZ } from '../mcp-server/core/memory-store.js';
+import { findMarkdownFiles } from '../mcp-server/retrieval/shadow-resolver.js';
 import {
   getStdinPayload,
   resolveHookWorkspace,
@@ -29,25 +30,38 @@ const pluginRoot = path.dirname(__dirname);
  * 5. Output injectSteps system message via stdout complying with the Antigravity hook schema
  */
 
-const GIT_EXEC_ENV = {
-  ...process.env,
-  GIT_TERMINAL_PROMPT: '0',
-  GIT_SSH_COMMAND: 'ssh -o BatchMode=yes -o ConnectTimeout=3'
-};
-
 function safeGitPullAsync(repoDir) {
   return new Promise((resolve) => {
     if (!fs.existsSync(path.join(repoDir, '.git'))) {
       return resolve(false);
     }
-    execFile('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
-      cwd: repoDir,
-      encoding: 'utf8',
-      timeout: 3000,
-      env: GIT_EXEC_ENV
-    }, (err, branchOut) => {
-      if (err) return resolve('failed');
-      const branch = (branchOut || '').trim();
+    const gitEnv = getGitExecEnv();
+    const resolveBranch = (cb) => {
+      execFile('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
+        cwd: repoDir,
+        encoding: 'utf8',
+        timeout: 3000,
+        env: gitEnv
+      }, (err, branchOut) => {
+        if (!err && (branchOut || '').trim()) {
+          return cb((branchOut || '').trim());
+        }
+        execFile('git', ['symbolic-ref', '--short', 'HEAD'], {
+          cwd: repoDir,
+          encoding: 'utf8',
+          timeout: 3000,
+          env: gitEnv
+        }, (errSym, symOut) => {
+          if (errSym) return cb('');
+          cb((symOut || '').trim());
+        });
+      });
+    };
+
+    resolveBranch((branch) => {
+      if (!branch || branch === 'HEAD') {
+        return resolve('failed');
+      }
       if (branch.startsWith('promote/') || branch.startsWith('adr/')) {
         return resolve('on-promote-branch');
       }
@@ -56,22 +70,28 @@ function safeGitPullAsync(repoDir) {
         cwd: repoDir,
         encoding: 'utf8',
         timeout: 3000,
-        env: GIT_EXEC_ENV
+        env: gitEnv
       }, (err2, dirtyOut) => {
         if (err2) return resolve('failed');
-        const dirty = (dirtyOut || '').split('\0').filter(Boolean);
+        const dirty = parsePorcelainZ(dirtyOut || '');
         if (dirty.length > 0) {
           return resolve('dirty');
         }
 
-        execFile('git', ['pull', '--ff-only'], {
+        execFile('git', ['branch', `--set-upstream-to=origin/${branch}`, branch], {
           cwd: repoDir,
-          encoding: 'utf8',
-          timeout: 4000,
-          env: GIT_EXEC_ENV
-        }, (err3) => {
-          if (err3) return resolve('failed');
-          resolve('success');
+          timeout: 2000,
+          env: gitEnv
+        }, () => {
+          execFile('git', ['pull', '--ff-only'], {
+            cwd: repoDir,
+            encoding: 'utf8',
+            timeout: 4000,
+            env: gitEnv
+          }, (err3) => {
+            if (err3) return resolve('failed');
+            resolve('success');
+          });
         });
       });
     });
@@ -79,12 +99,13 @@ function safeGitPullAsync(repoDir) {
 }
 
 function detectDefaultUpstreamRef(repoDir) {
+  const gitEnv = getGitExecEnv();
   try {
     const symRef = execFileSync('git', ['symbolic-ref', 'refs/remotes/origin/HEAD'], {
       cwd: repoDir,
       timeout: 1000,
       encoding: 'utf8',
-      env: GIT_EXEC_ENV,
+      env: gitEnv,
       stdio: ['ignore', 'pipe', 'ignore']
     }).trim();
     if (symRef.startsWith('refs/remotes/')) {
@@ -97,7 +118,7 @@ function detectDefaultUpstreamRef(repoDir) {
       execFileSync('git', ['rev-parse', '--verify', '--quiet', candidate], {
         cwd: repoDir,
         timeout: 1000,
-        env: GIT_EXEC_ENV,
+        env: gitEnv,
         stdio: 'ignore'
       });
       return candidate;
@@ -123,7 +144,9 @@ function compareSemver(v1, v2) {
 
 function checkPluginUpdateNotice(pluginRoot, pluginName, homeDir) {
   try {
-    const cacheFile = path.join(homeDir, '.gemini', 'config', `.update_check_${pluginName}.json`);
+    const geminiBase = process.env.GEMINI_HOME || path.join(homeDir, '.gemini');
+    const cacheFile = path.join(geminiBase, 'config', `.update_check_${pluginName}.json`);
+    const gitEnv = getGitExecEnv();
     const now = Date.now();
     let cache = null;
     if (fs.existsSync(cacheFile)) {
@@ -148,7 +171,7 @@ function checkPluginUpdateNotice(pluginRoot, pluginName, homeDir) {
         execFileSync('git', ['fetch', '--quiet', 'origin'], {
           cwd: repoDir,
           timeout: 2000,
-          env: GIT_EXEC_ENV,
+          env: gitEnv,
           stdio: ['ignore', 'pipe', 'ignore']
         });
         const upstreamRef = detectDefaultUpstreamRef(repoDir);
@@ -157,7 +180,7 @@ function checkPluginUpdateNotice(pluginRoot, pluginName, homeDir) {
             cwd: repoDir,
             timeout: 1000,
             encoding: 'utf8',
-            env: GIT_EXEC_ENV,
+            env: gitEnv,
             stdio: ['ignore', 'pipe', 'ignore']
           }).trim();
           const count = parseInt(behind, 10) || 0;
@@ -211,7 +234,7 @@ async function main(hookState = {}) {
   const paths = resolveStoragePaths(workspaceRoot);
   const settings = paths.settings;
   const privateDir = paths.privateDir;
-  const home = process.env.USERPROFILE || process.env.HOME || os.homedir();
+  const home = getHomeDir();
 
   // Pull remote repositories concurrently if configured
   let privateSyncStatus = 'Not configured (Local store active)';
@@ -244,7 +267,16 @@ async function main(hookState = {}) {
           })
         );
       } else {
-        teamStatuses.push(`${tRepo.slug}: Local store active`);
+        const hasLocalTeamData =
+          !tRepo._unconfiguredFallback ||
+          fs.existsSync(path.join(tRepo.dir, '.git')) ||
+          findMarkdownFiles(tRepo.dir, {
+            excludeDirs: tRepo.excludeDirs,
+            excludeNestedGitRepos: tRepo.excludeNestedGitRepos
+          }).length > 0;
+        if (hasLocalTeamData) {
+          teamStatuses.push(`${tRepo.slug}: Local store active`);
+        }
       }
     }
   }

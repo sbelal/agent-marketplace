@@ -1,24 +1,88 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { resolveStoragePaths, GIT_EXEC_ENV } from './storage-paths.js';
+import { resolveStoragePaths, getGitExecEnv } from './storage-paths.js';
 import { parsePorcelainZ } from './memory-store.js';
 import { findMarkdownFiles } from '../retrieval/shadow-resolver.js';
 import { searchMemoriesHybrid } from '../retrieval/hybrid-search.js';
+
+const MAX_TAIL_BYTES = 512 * 1024;
+const MAX_JSON_ARRAY_BYTES = 5 * 1024 * 1024;
+
+function extractContentText(content) {
+  if (!content) return '';
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content
+      .map(block => {
+        if (!block) return '';
+        if (typeof block === 'string') return block;
+        if (typeof block === 'object') {
+          if (typeof block.text === 'string') return block.text;
+          if (block.content !== undefined) return extractContentText(block.content);
+          if (typeof block.message === 'string') return block.message;
+          if (block.systemMessage?.systemMessage) return String(block.systemMessage.systemMessage);
+        }
+        return '';
+      })
+      .filter(Boolean)
+      .join('\n');
+  }
+  if (typeof content === 'object') {
+    if (typeof content.text === 'string') return content.text;
+    if (content.content !== undefined) return extractContentText(content.content);
+    if (typeof content.message === 'string') return content.message;
+    if (content.systemMessage?.systemMessage) return String(content.systemMessage.systemMessage);
+    return '';
+  }
+  return String(content);
+}
 
 function readTranscriptFromPath(transcriptPath) {
   if (!transcriptPath || typeof transcriptPath !== 'string' || !fs.existsSync(transcriptPath)) {
     return [];
   }
   try {
-    const raw = fs.readFileSync(transcriptPath, 'utf8');
+    const stat = fs.statSync(transcriptPath);
+    if (!stat.isFile() || stat.size === 0) return [];
+
+    let firstNonWs = '';
+    const fd = fs.openSync(transcriptPath, 'r');
+    let raw = '';
+    let isTailRead = false;
+    try {
+      const headBuf = Buffer.alloc(Math.min(256, stat.size));
+      const headRead = fs.readSync(fd, headBuf, 0, headBuf.length, 0);
+      firstNonWs = headBuf.subarray(0, headRead).toString('utf8').trimStart().charAt(0);
+
+      if (firstNonWs === '[') {
+        if (stat.size > MAX_JSON_ARRAY_BYTES) return [];
+        raw = fs.readFileSync(transcriptPath, 'utf8');
+      } else if (stat.size > MAX_TAIL_BYTES) {
+        isTailRead = true;
+        const startOffset = stat.size - MAX_TAIL_BYTES;
+        const tailBuf = Buffer.alloc(MAX_TAIL_BYTES);
+        const bytesRead = fs.readSync(fd, tailBuf, 0, MAX_TAIL_BYTES, startOffset);
+        raw = tailBuf.subarray(0, bytesRead).toString('utf8');
+      } else {
+        raw = fs.readFileSync(transcriptPath, 'utf8');
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+
     const trimmed = raw.trim();
     if (!trimmed) return [];
-    if (trimmed.startsWith('[')) {
+    if (firstNonWs === '[' && trimmed.startsWith('[')) {
       const parsed = JSON.parse(trimmed);
       return Array.isArray(parsed) ? parsed : [];
     }
-    const lines = trimmed.split(/\r?\n/).slice(-200);
+
+    let rawLines = trimmed.split(/\r?\n/);
+    if (isTailRead && rawLines.length > 1) {
+      rawLines = rawLines.slice(1);
+    }
+    const lines = rawLines.slice(-200);
     const messages = [];
     for (const line of lines) {
       if (!line.trim()) continue;
@@ -79,19 +143,10 @@ export async function proactiveMemoryProbe(workspaceRoot = process.cwd(), queryO
 function toTextArray(input) {
   if (!input) return [];
   if (Array.isArray(input)) {
-    return input.map(item => {
-      if (typeof item === 'string') return item;
-      if (item && typeof item === 'object') {
-        return item.content || item.text || item.message || (item.systemMessage?.systemMessage) || JSON.stringify(item);
-      }
-      return String(item);
-    }).filter(Boolean);
+    return input.map(item => extractContentText(item)).filter(Boolean);
   }
-  if (typeof input === 'string') return [input];
-  if (typeof input === 'object') {
-    return [input.content || input.text || input.message || (input.systemMessage?.systemMessage) || JSON.stringify(input)].filter(Boolean);
-  }
-  return [];
+  const text = extractContentText(input);
+  return text ? [text] : [];
 }
 
 /**
@@ -122,7 +177,7 @@ export function autoElicitSessionKnowledge(workspaceRoot = process.cwd(), option
         cwd: workspaceRoot,
         encoding: 'utf8',
         timeout: 3000,
-        env: GIT_EXEC_ENV,
+        env: getGitExecEnv(),
         stdio: ['ignore', 'pipe', 'ignore']
       });
 
@@ -225,7 +280,8 @@ export function autoElicitSessionKnowledge(workspaceRoot = process.cwd(), option
       if (item && typeof item === 'object') {
         const isUser = item.role === 'user' || item.type === 'USER_INPUT' || item.source === 'USER_EXPLICIT';
         if (isUser && item.content) {
-          feedbackTexts.push(typeof item.content === 'string' ? item.content : JSON.stringify(item.content));
+          const text = extractContentText(item.content);
+          if (text) feedbackTexts.push(text);
         }
       }
     }
@@ -317,7 +373,7 @@ export function autoElicitSessionKnowledge(workspaceRoot = process.cwd(), option
       } else if (cmd.error) {
         errorTexts.push(`${cmd.command || 'command'}: ${cmd.error}`);
       }
-    } else if (typeof cmd === 'string' && /(?:failed with exit code [1-9]|command failed|fatal:|error:|exception:)/i.test(cmd)) {
+    } else if (typeof cmd === 'string' && /(?:failed with exit code [1-9]\d*|command failed|fatal:|error:|exception:)/i.test(cmd)) {
       errorTexts.push(cmd);
     }
   }
@@ -325,15 +381,15 @@ export function autoElicitSessionKnowledge(workspaceRoot = process.cwd(), option
   if (Array.isArray(resolvedOptions.transcript)) {
     for (const item of resolvedOptions.transcript) {
       if (item && typeof item === 'object' && item.content) {
-        const textContent = typeof item.content === 'string' ? item.content : JSON.stringify(item.content);
-        const errorMatches = textContent.match(/(?:Error:|Exception:|failed with exit code \d+|ENOENT|ECONNREFUSED|TypeError:|AssertionError:)[^\n]+/gi);
+        const textContent = extractContentText(item.content);
+        const errorMatches = textContent.match(/(?:Error:|Exception:|failed with exit code [1-9]\d*|ENOENT|ECONNREFUSED|TypeError:|AssertionError:)[^\n]+/gi);
         if (errorMatches) {
           errorTexts.push(...errorMatches.slice(0, 2));
         }
       }
     }
   } else if (typeof resolvedOptions.transcript === 'string') {
-    const errorMatches = resolvedOptions.transcript.match(/(?:Error:|Exception:|failed with exit code \d+|ENOENT|ECONNREFUSED|TypeError:|AssertionError:)[^\n]+/gi);
+    const errorMatches = resolvedOptions.transcript.match(/(?:Error:|Exception:|failed with exit code [1-9]\d*|ENOENT|ECONNREFUSED|TypeError:|AssertionError:)[^\n]+/gi);
     if (errorMatches) {
       errorTexts.push(...errorMatches.slice(0, 3));
     }

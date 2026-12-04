@@ -10,10 +10,11 @@
  *   node ./bin/studio.js [--port 4242] [--host 127.0.0.1] [--workspace <path>] [--no-open]
  */
 
+import fs from 'node:fs';
 import http from 'node:http';
 import crypto from 'node:crypto';
 import path from 'node:path';
-import { execFile } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 import {
@@ -153,18 +154,33 @@ export function openBrowser(rawUrl) {
 
   const safeHref = parsedUrl.href;
   const platform = process.platform;
+  let cmd = null;
+  let cmdArgs = [];
   if (platform === 'darwin') {
-    execFile('open', [safeHref], { stdio: 'ignore' }, () => {});
+    cmd = 'open';
+    cmdArgs = [safeHref];
   } else if (platform === 'win32') {
-    execFile('cmd.exe', ['/c', 'start', '', safeHref], { stdio: 'ignore' }, () => {});
-  } else if (platform === 'linux') {
-    if (process.env.DISPLAY || process.env.WAYLAND_DISPLAY) {
-      execFile('xdg-open', [safeHref], { stdio: 'ignore' }, () => {});
-    }
+    cmd = 'cmd.exe';
+    cmdArgs = ['/c', 'start', '', safeHref];
+  } else if (platform === 'linux' && (process.env.DISPLAY || process.env.WAYLAND_DISPLAY)) {
+    cmd = 'xdg-open';
+    cmdArgs = [safeHref];
   }
+  if (!cmd) return;
+
+  try {
+    const child = spawn(cmd, cmdArgs, { detached: true, stdio: 'ignore' });
+    child.on('error', () => {});
+    if (typeof child.unref === 'function') {
+      child.unref();
+    }
+  } catch {}
 }
 
-export function startStudioServer(options = {}) {
+export function startStudioServer(arg1 = {}, arg2 = undefined) {
+  const options = typeof arg1 === 'string'
+    ? { ...(arg2 && typeof arg2 === 'object' ? arg2 : {}), workspaceRoot: arg1 }
+    : (arg1 && typeof arg1 === 'object' ? arg1 : {});
   const host = options.host || '127.0.0.1';
   const urlHost = formatUrlHost(host);
   const initialPort = options.port ?? 4242;
@@ -255,6 +271,13 @@ export function startStudioServer(options = {}) {
             let totalBytes = 0;
             let abortedTooLarge = false;
 
+            req.on('error', () => {
+              if (!res.headersSent) {
+                res.writeHead(400, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ ok: false, success: false, errors: ['Request stream error'] }));
+              }
+            });
+
             req.on('data', chunk => {
               totalBytes += chunk.length;
               if (totalBytes > MAX_PATCH_BODY_BYTES) {
@@ -274,8 +297,17 @@ export function startStudioServer(options = {}) {
               try {
                 const body = Buffer.concat(chunks).toString('utf8');
                 const patchData = JSON.parse(body || '{}');
+                if (!patchData || typeof patchData !== 'object' || Array.isArray(patchData)) {
+                  throw new Error('Patch payload must be a JSON object.');
+                }
                 const patchResult = applyMemoryPatch(workspaceRoot, patchData);
-                await syncSqliteIndex(workspaceRoot);
+                if (patchResult.nodesUpdated > 0 || patchResult.linksAdded > 0 || patchResult.linksRemoved > 0) {
+                  try {
+                    await syncSqliteIndex(workspaceRoot);
+                  } catch (syncErr) {
+                    patchResult.syncWarning = syncErr.message;
+                  }
+                }
                 res.writeHead(200, { 'Content-Type': 'application/json' });
                 res.end(JSON.stringify(patchResult));
               } catch (err) {
@@ -323,7 +355,12 @@ export function startStudioServer(options = {}) {
           host,
           url: boundUrl,
           studioToken,
-          close: () => new Promise(r => server.close(r))
+          close: () => new Promise((r) => {
+            server.close(r);
+            if (typeof server.closeAllConnections === 'function') {
+              server.closeAllConnections();
+            }
+          })
         });
       });
     }
@@ -333,9 +370,14 @@ export function startStudioServer(options = {}) {
 }
 
 // Auto-run if executed from CLI
-const isDirectCli = process.argv[1] && (
-  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))
-);
+const isDirectCli = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+  }
+})();
 
 if (isDirectCli) {
   let cliOptions;

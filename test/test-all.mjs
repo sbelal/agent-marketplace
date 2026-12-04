@@ -4013,6 +4013,428 @@ related: [keep-target-53]
   }
   console.log('  ✔ Passed: Diagrams plugin manifests, installer, template, ASAR lookup, and validator checks verified.\n');
 
+  // ==========================================
+  // TEST 55: Memory Plugin Stabilization Suite
+  // ==========================================
+  console.log('Test 55: Memory Plugin Stabilization Suite...');
+  {
+    const savedStorageDir55 = process.env.KC_STORAGE_DIR;
+    try {
+      const { spawn: spawnProc55 } = await import('node:child_process');
+      const { pathToFileURL } = await import('node:url');
+      const { getDatabase, resetDatabaseInstance } = await import('../plugins/knowledge-capture/mcp-server/db/connection.js');
+
+      // 55.1 MCP server immediate tools/call (0ms after initialize, no notifications/initialized) + roots/list deadlock fix + clean EOF shutdown
+      const mcpWs55 = path.join(tempRoot, 't55-mcp-ws');
+      const mcpMemDir55 = path.join(mcpWs55, '.agents', 'rules', 'memory');
+      const mcpStorage55 = path.join(tempRoot, 't55-mcp-storage');
+      fs.mkdirSync(mcpMemDir55, { recursive: true });
+      fs.mkdirSync(mcpStorage55, { recursive: true });
+
+      await new Promise((resolve, reject) => {
+        const mcpBin = path.resolve('plugins/knowledge-capture/mcp-server/index.js');
+        const child = spawnProc55(process.execPath, [mcpBin], {
+          cwd: tempRoot,
+          env: { ...process.env, KC_STORAGE_DIR: mcpStorage55, WORKSPACE_ROOT: '', WORKSPACE_DIR: '' },
+          stdio: ['pipe', 'pipe', 'pipe']
+        });
+        const msgs = [];
+        let buf = '';
+        let settled = false;
+        let sentFollowUps = false;
+        const timer = setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            try { child.kill(); } catch {}
+            reject(new Error('Test 55.1 timed out waiting for MCP response/exit'));
+          }
+        }, 5000);
+
+        child.stdout.on('data', (chunk) => {
+          buf += chunk.toString('utf8');
+          const lines = buf.split('\n');
+          buf = lines.pop();
+          for (const line of lines) {
+            if (!line.trim()) continue;
+            const msg = JSON.parse(line);
+            msgs.push(msg);
+
+            if (msg.id === 1 && !sentFollowUps) {
+              sentFollowUps = true;
+              child.stdin.write(JSON.stringify({
+                jsonrpc: '2.0',
+                id: 2,
+                method: 'tools/call',
+                params: { name: 'get_layer_statistics', arguments: {} }
+              }) + '\n');
+              child.stdin.write(JSON.stringify({
+                jsonrpc: '2.0',
+                id: 3,
+                params: {}
+              }) + '\n');
+            }
+
+            if (msg.method === 'roots/list' && msg.id !== undefined) {
+              child.stdin.write(JSON.stringify({
+                jsonrpc: '2.0',
+                id: msg.id,
+                result: { roots: [{ uri: pathToFileURL(mcpWs55).href, name: 'mcpWs55' }] }
+              }) + '\n');
+            }
+
+            if (msgs.some(m => m.id === 2) && msgs.some(m => m.id === 3) && !child.stdin.writableEnded) {
+              child.stdin.end();
+            }
+          }
+        });
+
+        child.on('error', (err) => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            reject(err);
+          }
+        });
+
+        child.on('exit', (code) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          try {
+            assert.equal(code, 0, `MCP server must exit cleanly with code 0 on stdin EOF, got ${code}`);
+            const statsResp = msgs.find(m => m.id === 2);
+            assert.ok(statsResp && statsResp.result && !statsResp.result.isError, 'get_layer_statistics via MCP must succeed');
+            const parsedStats = JSON.parse(statsResp.result.content[0].text);
+            assert.equal(parsedStats.paths.workspace, mcpMemDir55, 'Immediate tools/call must resolve workspace via roots/list without deadlocking');
+            const errResp = msgs.find(m => m.id === 3);
+            assert.equal(errResp?.error?.code, -32600, 'Missing method on id-bearing request must return -32600 Invalid Request');
+            resolve();
+          } catch (err) {
+            reject(err);
+          }
+        });
+
+        child.stdin.write(JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: { protocolVersion: '2025-03-26', capabilities: { roots: {} }, clientInfo: { name: 't55', version: '1.0' } }
+        }) + '\n');
+      });
+
+      // 55.2 Studio 2-arg overload startStudioServer(ws, opts) & immediate close() with keep-alive socket
+      const studioSrv55 = await startStudioServer(mcpWs55, { port: 0, autoOpen: false });
+      try {
+        const studioRes55 = await fetch(studioSrv55.url);
+        assert.equal(studioRes55.status, 200);
+        await studioRes55.text();
+      } finally {
+        const closeStart55 = Date.now();
+        await studioSrv55.close();
+        assert.ok(Date.now() - closeStart55 < 2000, 'startStudioServer close() must close keep-alive sockets promptly');
+      }
+
+      // 55.3 _legacyRoot isolation, setupEnvironment preservation & teamRepoConfigured === false when unconfigured
+      const emptyStorage55 = path.join(tempRoot, 't55-empty-storage');
+      fs.mkdirSync(emptyStorage55, { recursive: true });
+      process.env.KC_STORAGE_DIR = emptyStorage55;
+      resetDatabaseInstance();
+      assert.equal(getLayerStatistics(mcpWs55).syncStatus.teamRepoConfigured, false, 'Fresh empty storage must report teamRepoConfigured === false');
+
+      const makeBareRepo55 = (name, filesMap = {}) => {
+        const bareDir = path.join(tempRoot, `${name}.git`);
+        const seedDir = path.join(tempRoot, `${name}-seed`);
+        fs.mkdirSync(bareDir, { recursive: true });
+        fs.mkdirSync(seedDir, { recursive: true });
+        execFileSync('git', ['init', '--bare', '-b', 'main'], { cwd: bareDir, stdio: 'ignore' });
+        execFileSync('git', ['init', '-b', 'main'], { cwd: seedDir, stdio: 'ignore' });
+        execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: seedDir, stdio: 'ignore' });
+        execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: seedDir, stdio: 'ignore' });
+        for (const [fname, content] of Object.entries(filesMap)) {
+          fs.writeFileSync(path.join(seedDir, fname), content, 'utf8');
+        }
+        execFileSync('git', ['add', '.'], { cwd: seedDir, stdio: 'ignore' });
+        execFileSync('git', ['commit', '-m', 'init'], { cwd: seedDir, stdio: 'ignore' });
+        execFileSync('git', ['remote', 'add', 'origin', bareDir], { cwd: seedDir, stdio: 'ignore' });
+        execFileSync('git', ['push', '-u', 'origin', 'main'], { cwd: seedDir, stdio: 'ignore' });
+        return pathToFileURL(bareDir).href;
+      };
+
+      const bareLegacyUrl55 = makeBareRepo55('t55-legacy-team', {
+        'legacy-root-rule.md': '---\nname: legacy-root-rule\ndomain: infra\ntype: convention\ndescription: Legacy root team convention\nverified: 2026-04-01\n---\n# Legacy Root Rule\nApply root team standard.\n'
+      });
+      const bareGammaUrl55 = makeBareRepo55('t55-gamma-team', {
+        'gamma-rule.md': '---\nname: gamma-rule\ndomain: ci\ntype: convention\ndescription: Gamma CI team convention\nverified: 2026-04-01\n---\n# Gamma Rule\nUse gamma CI runner.\n'
+      });
+
+      const legacyStorage55 = path.join(tempRoot, 't55-legacy-storage');
+      process.env.KC_STORAGE_DIR = legacyStorage55;
+      resetDatabaseInstance();
+      setupEnvironment({ teamRepoUrl: bareLegacyUrl55, embeddingEngine: 'heuristic', installDependencies: false, silent: true });
+
+      const legacyPaths55 = resolveStoragePaths(mcpWs55);
+      assert.ok(fs.existsSync(path.join(legacyPaths55.teamDir, 'legacy-root-rule.md')), 'Legacy root team repo must clone into teamDir');
+      const alphaDir55 = path.join(legacyPaths55.teamDir, 'alpha');
+      const betaDir55 = path.join(legacyPaths55.teamDir, 'beta');
+      fs.mkdirSync(alphaDir55, { recursive: true });
+      fs.mkdirSync(betaDir55, { recursive: true });
+      fs.writeFileSync(path.join(alphaDir55, 'alpha-rule.md'), '---\nname: alpha-rule\ndomain: infra\ntype: convention\ndescription: Alpha team rule uniquealphatoken55\nverified: 2026-04-01\n---\n# Alpha Rule\nUse uniquealphatoken55.\n', 'utf8');
+      fs.writeFileSync(path.join(betaDir55, 'beta-rule.md'), '---\nname: beta-rule\ndomain: infra\ntype: convention\ndescription: Beta team rule uniquebetatoken55\nverified: 2026-04-01\n---\n# Beta Rule\nUse uniquebetatoken55.\n', 'utf8');
+
+      const legacySettings55 = JSON.parse(fs.readFileSync(legacyPaths55.settingsPath, 'utf8'));
+      legacySettings55.teamRepos = [
+        { slug: 'default', url: bareLegacyUrl55, active: true, name: 'Default Team', _legacyRoot: true },
+        { slug: 'alpha', url: 'https://example.com/alpha.git', active: true, name: 'Alpha' },
+        { slug: 'beta', url: 'https://example.com/beta.git', active: false, name: 'Beta' }
+      ];
+      fs.writeFileSync(legacyPaths55.settingsPath, JSON.stringify(legacySettings55, null, 2), 'utf8');
+
+      assert.equal(getLayerStatistics(mcpWs55).counts.team, 2, '_legacyRoot isolation must count legacy-root-rule + alpha-rule once each and exclude inactive beta');
+      const legacySummary55 = getMemorySummary(mcpWs55, 'team');
+      assert.ok(legacySummary55.includes('legacy-root-rule') && legacySummary55.includes('alpha-rule'), 'Team summary must include active legacy root and alpha');
+      assert.ok(!legacySummary55.includes('beta-rule'), 'Team summary must exclude inactive beta');
+      await syncSqliteIndex(mcpWs55);
+      const alphaSearch55 = await searchMemoriesHybrid(mcpWs55, 'uniquealphatoken55', { mode: 'lexical' });
+      assert.equal(alphaSearch55.filter(r => r.slug === 'alpha-rule').length, 1, 'alpha-rule must not be double-counted under _legacyRoot');
+      const betaSearch55 = await searchMemoriesHybrid(mcpWs55, 'uniquebetatoken55', { mode: 'lexical' });
+      assert.equal(betaSearch55.length, 0, 'Inactive beta-rule must not appear in hybrid search');
+
+      setupEnvironment({ teamRepoSlug: 'gamma', teamRepoUrl: bareGammaUrl55, embeddingEngine: 'heuristic', installDependencies: false, silent: true });
+      assert.ok(fs.existsSync(path.join(legacyPaths55.teamDir, '.git')), '_legacyRoot .git must stay in teamDir');
+      assert.equal(fs.existsSync(path.join(legacyPaths55.teamDir, 'default')), false, 'setupEnvironment must not clone _legacyRoot into team/default');
+      assert.ok(fs.existsSync(path.join(legacyPaths55.teamDir, 'gamma', 'gamma-rule.md')), 'gamma team repo must clone into team/gamma');
+
+      // 55.4 getKnowledgeGraphData clean/dirty parity & getMemorySpanningTree strict maxNodes
+      const graphStorage55 = path.join(tempRoot, 't55-graph-storage');
+      const graphWs55 = path.join(tempRoot, 't55-graph-ws');
+      const graphWsMemDir55 = path.join(graphWs55, '.agents', 'rules', 'memory');
+      const graphPrivDir55 = path.join(graphStorage55, 'private');
+      const graphTeamDir55 = path.join(graphStorage55, 'team', 't55team');
+      fs.mkdirSync(graphWsMemDir55, { recursive: true });
+      fs.mkdirSync(graphPrivDir55, { recursive: true });
+      fs.mkdirSync(graphTeamDir55, { recursive: true });
+      fs.writeFileSync(path.join(graphStorage55, 'settings.json'), JSON.stringify({
+        embeddingEngine: 'heuristic',
+        teamRepos: [{ slug: 't55team', url: 'https://example.com/t55team.git', active: true }]
+      }), 'utf8');
+      process.env.KC_STORAGE_DIR = graphStorage55;
+      resetDatabaseInstance();
+
+      fs.writeFileSync(path.join(graphTeamDir55, 'base-rule.md'), '---\nname: base-rule\ndomain: arch\ntype: convention\ndescription: Base team rule\nverified: 2026-04-01\n---\n# Base Rule\nBase body.\n', 'utf8');
+      fs.writeFileSync(path.join(graphPrivDir55, 'custom-rule.md'), '---\nname: custom-rule\ndomain: arch\ntype: convention\noverrides: base-rule\nrelated:\n  - n1\ndescription: Custom override rule\nverified: 2026-04-01\n---\n# Custom Rule\nOverrides base-rule.\n', 'utf8');
+      for (let k = 1; k <= 5; k++) {
+        const relLine = k < 5 ? `related:\n  - n${k + 1}\n` : '';
+        fs.writeFileSync(path.join(graphWsMemDir55, `n${k}.md`), `---\nname: n${k}\ndomain: graph\ntype: convention\n${relLine}description: Graph chain node ${k}\nverified: 2026-04-01\n---\n# Node ${k}\nChain body ${k}.\n`, 'utf8');
+      }
+
+      await syncSqliteIndex(graphWs55);
+      const cleanGraph55 = getKnowledgeGraphData(graphWs55);
+      fs.appendFileSync(path.join(graphWsMemDir55, 'n5.md'), '\n<!-- dirty marker -->\n', 'utf8');
+      const dirtyGraph55 = getKnowledgeGraphData(graphWs55);
+
+      assert.equal(cleanGraph55.nodes.some(n => n.slug === 'base-rule'), false, 'Clean graph must exclude base-rule shadowed by overrides');
+      assert.equal(dirtyGraph55.nodes.some(n => n.slug === 'base-rule'), false, 'Dirty fallback graph must exclude base-rule shadowed by overrides');
+      const linkSigSet55 = (links) => new Set(links.map(l => `${String(l.source.id || l.source).toLowerCase()}->${String(l.target.id || l.target).toLowerCase()}:${l.type}`));
+      assert.equal(linkSigSet55(cleanGraph55.links).size, cleanGraph55.links.length, 'Clean graph links must be deduplicated');
+      assert.equal(linkSigSet55(dirtyGraph55.links).size, dirtyGraph55.links.length, 'Dirty graph links must be deduplicated');
+
+      const tree55 = getMemorySpanningTree(graphWs55, 'n1', { depth: 3, maxNodes: 2 });
+      assert.ok(tree55.nodes.length <= 2, `getMemorySpanningTree must enforce maxNodes <= 2, got ${tree55.nodes.length}`);
+      const treeNodeSet55 = new Set(tree55.nodes.map(n => n.slug.toLowerCase()));
+      for (const edge of tree55.links) {
+        assert.ok(treeNodeSet55.has(String(edge.source).toLowerCase()) && treeNodeSet55.has(String(edge.target).toLowerCase()), 'Spanning tree must emit zero dangling edges');
+      }
+
+      // 55.5 Content resolution via overrides alias, rewire self-loop guard & nested subdir in-place save
+      const aliasedContent55 = getMemoryContent(graphWs55, 'all', 'base-rule', undefined, { depth: 2 });
+      assert.equal(aliasedContent55.resolvedSlug, 'custom-rule', 'base-rule lookup must resolve overriding custom-rule');
+      assert.equal(aliasedContent55.backlinks.some(b => b.slug.toLowerCase() === 'custom-rule'), false, 'Overriding entry must not appear as self-backlink');
+      assert.ok(aliasedContent55.spanningTree && aliasedContent55.spanningTree.rootSlug === 'custom-rule', 'depth: 2 must build spanningTree on resolvedSlug');
+
+      fs.writeFileSync(path.join(graphWsMemDir55, 'r-target.md'), '---\nname: r-target\ndomain: graph\ntype: convention\nrelated:\n  - r-old\n  - n1\ndescription: Rewire target\nverified: 2026-04-01\n---\n# R Target\nBody.\n', 'utf8');
+      rewireMemoryReferences(graphWs55, 'r-old', 'r-target');
+      const rewiredTargetParsed55 = parseYamlFrontmatter(fs.readFileSync(path.join(graphWsMemDir55, 'r-target.md'), 'utf8'));
+      assert.equal(rewiredTargetParsed55.frontmatter.related.map(s => s.toLowerCase()).includes('r-target'), false, 'rewireMemoryReferences must prevent self-loops');
+      assert.ok(rewiredTargetParsed55.frontmatter.related.map(s => s.toLowerCase()).includes('n1'), 'rewireMemoryReferences must keep valid related links');
+
+      const nestedDir55 = path.join(graphPrivDir55, 'nested');
+      fs.mkdirSync(nestedDir55, { recursive: true });
+      const nestedFile55 = path.join(nestedDir55, 'deep-rule.md');
+      fs.writeFileSync(nestedFile55, '---\nname: deep-rule\ndomain: arch\ntype: convention\ndescription: Initial deep trigger\nverified: 2026-04-01\n---\n# Deep Rule\nInitial body.\n', 'utf8');
+      saveMemoryEntry(graphWs55, {
+        layer: 'private',
+        slug: 'deep-rule',
+        description: 'Updated deep trigger',
+        body: '# Deep Rule\nUpdated nested body.'
+      });
+      assert.ok(fs.readFileSync(nestedFile55, 'utf8').includes('Updated deep trigger'), 'saveMemoryEntry must update nested file in place');
+      assert.equal(fs.existsSync(path.join(graphPrivDir55, 'deep-rule.md')), false, 'saveMemoryEntry must not create flat duplicate for nested file');
+
+      // 55.6 YAML parser hardening & resolveTeamConflict('merge_both')
+      const strictYamlRaw55 = `---\nname: yaml-hardening\ndescription: Parse URLs and nested maps\nurl: https://example.com/path:segment\n----\nextra: still-frontmatter\ntags:\n  - README.md\n  - setup.md\nmeta:\n  env: prod\n  region: us-east-1\n---\n# Body Heading\nBody text after real delimiter.\n`;
+      const strictYamlParsed55 = parseYamlFrontmatter(strictYamlRaw55);
+      assert.equal(strictYamlParsed55.frontmatter.url, 'https://example.com/path:segment', 'URL colons must stay scalar strings');
+      assert.equal(strictYamlParsed55.frontmatter.extra, 'still-frontmatter', '4 dashes (----) must not close YAML frontmatter');
+      assert.deepEqual(strictYamlParsed55.frontmatter.tags, ['README.md', 'setup.md'], 'Generic arrays must preserve .md suffix');
+      assert.deepEqual(strictYamlParsed55.frontmatter.meta, { env: 'prod', region: 'us-east-1' }, 'Nested extra map must parse cleanly');
+      const roundTrippedYaml55 = parseYamlFrontmatter(serializeYamlFrontmatter(strictYamlParsed55.frontmatter, strictYamlParsed55.body));
+      assert.deepEqual(roundTrippedYaml55.frontmatter.meta, { env: 'prod', region: 'us-east-1' }, 'Nested extra map must survive serializeYamlFrontmatter round-trip');
+
+      const conflictFlatFile55 = path.join(graphPrivDir55, 'conflict-rule.md');
+      const conflictAltSubDir55 = path.join(graphPrivDir55, 'alt');
+      fs.mkdirSync(conflictAltSubDir55, { recursive: true });
+      const conflictAltFile55 = path.join(conflictAltSubDir55, 'conflict-alt.md');
+      fs.writeFileSync(conflictFlatFile55, '---\nname: conflict-rule\ndomain: old\ntype: convention\ndescription: Flat untouched\nverified: 2026-04-01\n---\n# Flat\nUntouched flat copy.\n', 'utf8');
+      fs.writeFileSync(conflictAltFile55, '---\nname: conflict-alt\ndomain: security\ntype: tool-gotcha\nrelated:\n  - n1\ndescription: Alt private trigger\nverified: 2026-04-01\n---\n# Alt\nOriginal alt body.\n', 'utf8');
+      fs.writeFileSync(path.join(graphTeamDir55, 'conflict-rule.md'), '---\nname: conflict-rule\ndomain: security\ntype: convention\ndescription: Team rule\nverified: 2026-04-01\n---\n# Team\nTeam body.\n', 'utf8');
+
+      resolveTeamConflict(graphWs55, {
+        slug: 'conflict-rule',
+        privatePath: conflictAltFile55,
+        resolution: 'merge_both',
+        mergedContent: '---\ndescription: Merged custom trigger\n---\n# Merged Rule\nCombined guidance.'
+      });
+      const mergedAltParsed55 = parseYamlFrontmatter(fs.readFileSync(conflictAltFile55, 'utf8'));
+      assert.equal(mergedAltParsed55.frontmatter.type, 'tool-gotcha', 'merge_both must preserve existing type');
+      assert.equal(mergedAltParsed55.frontmatter.domain, 'security', 'merge_both must preserve existing domain');
+      assert.ok(mergedAltParsed55.frontmatter.related.includes('n1'), 'merge_both must preserve existing related array');
+      assert.equal(mergedAltParsed55.frontmatter.description, 'Merged custom trigger');
+      assert.ok(fs.readFileSync(conflictFlatFile55, 'utf8').includes('Untouched flat copy'), 'Explicit privatePath must take precedence over flat file');
+
+      // 55.7 Session sentinel content blocks / >512 KB tail & ingestTeamAdr frontmatter stripping
+      const bigJsonlPath55 = path.join(tempRoot, 't55-big-session.jsonl');
+      const padLine55 = JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: 'x'.repeat(2048) } }) + '\n';
+      fs.writeFileSync(bigJsonlPath55, padLine55.repeat(270) + JSON.stringify({
+        type: 'user',
+        message: { role: 'user', content: [{ type: 'text', text: 'Always use pnpm instead of npm in this repo.' }] }
+      }) + '\n', 'utf8');
+      assert.ok(fs.statSync(bigJsonlPath55).size > 512 * 1024, 'Transcript test file must exceed 512 KB');
+      const tailElicit55 = autoElicitSessionKnowledge(graphWs55, { transcript_path: bigJsonlPath55 });
+      assert.equal(tailElicit55.elicitation_needed, true, 'Sentinel must detect preference in >512 KB JSONL tail');
+      const prefCand55 = tailElicit55.suggested_candidates.find(c => c.type === 'preference');
+      assert.ok(prefCand55, 'Sentinel must extract Claude Code content block array preference');
+      assert.equal(prefCand55.suggested_body.includes('"}]'), false, 'Extracted content block text must not leak JSON syntax');
+
+      const adrWithFm55 = path.join(tempRoot, 'adr-0099-frontmatter.md');
+      fs.writeFileSync(adrWithFm55, '---\ntitle: ADR 99\nstatus: accepted\n---\n# Decision\nUse strict schema validation.\n', 'utf8');
+      const adrRes55 = ingestTeamAdr(graphWs55, adrWithFm55, { targetLayer: 'workspace' });
+      const adrSavedRaw55 = fs.readFileSync(adrRes55.path, 'utf8');
+      assert.equal((adrSavedRaw55.match(/^---$/gm) || []).length, 2, 'ingestTeamAdr must strip existing ADR YAML frontmatter');
+
+      // 55.8 DB KC_STORAGE_DIR auto-reopen, same-ms size dirty detection & hybrid-search guards
+      const dbDirA55 = path.join(tempRoot, 't55-db-a');
+      const dbDirB55 = path.join(tempRoot, 't55-db-b');
+      fs.mkdirSync(dbDirA55, { recursive: true });
+      fs.mkdirSync(dbDirB55, { recursive: true });
+      fs.writeFileSync(path.join(dbDirA55, 'settings.json'), JSON.stringify({ embeddingEngine: 'heuristic' }), 'utf8');
+      fs.writeFileSync(path.join(dbDirB55, 'settings.json'), JSON.stringify({ embeddingEngine: 'heuristic' }), 'utf8');
+      process.env.KC_STORAGE_DIR = dbDirA55;
+      const dbInstA55 = getDatabase();
+      const dbFileA55 = dbInstA55.prepare('PRAGMA database_list').all()[0]?.file || '';
+      process.env.KC_STORAGE_DIR = dbDirB55;
+      const dbInstB55 = getDatabase();
+      const dbFileB55 = dbInstB55.prepare('PRAGMA database_list').all()[0]?.file || '';
+      assert.notEqual(dbInstA55, dbInstB55, 'getDatabase() must auto-reopen when KC_STORAGE_DIR changes');
+      assert.ok(dbFileA55.startsWith(dbDirA55) && dbFileB55.startsWith(dbDirB55), 'Database file paths must track KC_STORAGE_DIR');
+
+      const sizeWs55 = path.join(tempRoot, 't55-size-ws');
+      const sizeMemDir55 = path.join(sizeWs55, '.agents', 'rules', 'memory');
+      const sizePrivDir55 = path.join(dbDirB55, 'private');
+      fs.mkdirSync(sizeMemDir55, { recursive: true });
+      fs.mkdirSync(sizePrivDir55, { recursive: true });
+      const sizeFile55 = path.join(sizeMemDir55, 'ov-target-ws.md');
+      fs.writeFileSync(sizeFile55, '---\nname: ov-target-ws\ndomain: zzz\ntype: preference\ndescription: Totally unrelated zzzz alphaq\nverified: 2026-04-01\n---\n# Unrelated\nUnrelated zzzz body.\n', 'utf8');
+      fs.writeFileSync(path.join(sizeMemDir55, 'ov-peer.md'), '---\nname: ov-peer\ndomain: testing\ntype: convention\ndescription: Peer memory rule\nverified: 2026-04-01\n---\n# Peer\nPeer rule.\n', 'utf8');
+      fs.writeFileSync(path.join(sizePrivDir55, 'ov-lower.md'), '---\nname: ov-lower\ndomain: testing\ntype: convention\noverrides: ov-target-ws\nrelated:\n  - ov-peer\ndescription: Uniquequerytoken55 rule trigger\nverified: 2026-04-01\n---\n# Ov Lower\nContains uniquequerytoken55.\n', 'utf8');
+      await syncSqliteIndex(sizeWs55);
+      assert.equal(isIndexDirty(sizeWs55), false, 'Index must be clean right after sync');
+      const origStat55 = fs.statSync(sizeFile55);
+      fs.appendFileSync(sizeFile55, '\n<!-- same-ms size change -->\n', 'utf8');
+      fs.utimesSync(sizeFile55, origStat55.atime, origStat55.mtime);
+      assert.equal(isIndexDirty(sizeWs55), true, 'isIndexDirty must detect same-mtime file size changes');
+      await syncSqliteIndex(sizeWs55);
+
+      const punctSearch55 = await searchMemoriesHybrid(sizeWs55, '--- !!!', { mode: 'hybrid' });
+      assert.ok(Array.isArray(punctSearch55), 'Punctuation-only FTS query must not throw');
+      const ovBoostSearch55 = await searchMemoriesHybrid(sizeWs55, 'uniquequerytoken55', { mode: 'hybrid', limit: 5 });
+      const ovLowerHit55 = ovBoostSearch55.find(r => r.slug === 'ov-lower');
+      assert.ok(ovLowerHit55, 'Primary matching rule must be recalled');
+      assert.ok(ovLowerHit55.related.includes('ov-peer'), 'related edges must be returned in search result related[]');
+      assert.equal(ovLowerHit55.related.includes('ov-target-ws'), false, 'overrides edges must not leak into search result related[]');
+
+      // 55.9 Drift detector multi-team shadowing & system config path exclusion
+      const driftMultiStorage55 = path.join(tempRoot, 't55-drift-storage');
+      const driftMultiWs55 = path.join(tempRoot, 't55-drift-ws');
+      fs.mkdirSync(path.join(driftMultiWs55, '.agents', 'rules', 'memory'), { recursive: true });
+      fs.mkdirSync(path.join(driftMultiStorage55, 'private'), { recursive: true });
+      fs.mkdirSync(path.join(driftMultiStorage55, 'team', 'team-a'), { recursive: true });
+      fs.mkdirSync(path.join(driftMultiStorage55, 'team', 'team-b'), { recursive: true });
+      fs.writeFileSync(path.join(driftMultiStorage55, 'settings.json'), JSON.stringify({
+        embeddingEngine: 'heuristic',
+        teamRepos: [
+          { slug: 'team-a', url: 'https://example.com/a.git', active: true },
+          { slug: 'team-b', url: 'https://example.com/b.git', active: true }
+        ]
+      }), 'utf8');
+      process.env.KC_STORAGE_DIR = driftMultiStorage55;
+      resetDatabaseInstance();
+
+      fs.writeFileSync(path.join(driftMultiStorage55, 'team', 'team-a', 'shared-rule.md'), '---\nname: shared-rule\ndomain: tooling\ntype: convention\ndescription: When selecting Node package manager\nverified: 2026-04-01\n---\n# Shared Rule A\nAlways use pnpm. Check /etc/nginx/nginx.conf on production hosts.\n', 'utf8');
+      fs.writeFileSync(path.join(driftMultiStorage55, 'team', 'team-b', 'shared-rule.md'), '---\nname: shared-rule\ndomain: tooling\ntype: convention\ndescription: Legacy shadowed rule\nverified: 2026-04-01\n---\n# Shared Rule B\nLegacy copy.\n', 'utf8');
+      fs.writeFileSync(path.join(driftMultiWs55, '.agents', 'rules', 'memory', 'ws-npm-rule.md'), '---\nname: ws-npm-rule\ndomain: tooling\ntype: convention\ndescription: When selecting Node package manager\nverified: 2026-04-01\n---\n# WS NPM Rule\nAlways use npm.\n', 'utf8');
+
+      const driftMultiRes55 = detectContradictionsAndDrift(driftMultiWs55);
+      assert.ok(
+        driftMultiRes55.contradictions.some(c =>
+          (c.slug_a === 'shared-rule' && c.slug_b === 'ws-npm-rule') ||
+          (c.slug_b === 'shared-rule' && c.slug_a === 'ws-npm-rule')
+        ),
+        'Shadowed team-b:shared-rule must not suppress contradictions on active team-a:shared-rule'
+      );
+      assert.equal(
+        driftMultiRes55.drifts.some(d => String(d.detail || '').includes('/etc/nginx/nginx.conf') || String(d.detail || '').includes('nginx.conf')),
+        false,
+        'System config path /etc/nginx/nginx.conf must not be flagged as missing workspace drift'
+      );
+
+      // 55.10 Team sync mixed-case slug & pull.js deactivated-team guard
+      const caseSyncStorage55 = path.join(tempRoot, 't55-casesync-storage');
+      fs.mkdirSync(path.join(caseSyncStorage55, 'private'), { recursive: true });
+      fs.mkdirSync(path.join(caseSyncStorage55, 'team'), { recursive: true });
+      fs.writeFileSync(path.join(caseSyncStorage55, 'settings.json'), JSON.stringify({
+        embeddingEngine: 'heuristic',
+        teamRepoUrl: 'https://example.invalid/unreachable-legacy.git',
+        teamRepos: [
+          { slug: 'MyTeam', url: 'https://example.invalid/myteam.git', active: true }
+        ]
+      }), 'utf8');
+      process.env.KC_STORAGE_DIR = caseSyncStorage55;
+      resetDatabaseInstance();
+
+      const deactMix55 = setTeamRepositoryActive(driftMultiWs55, { slug: 'myteam', active: false });
+      assert.equal(deactMix55.active, false, 'setTeamRepositoryActive must match mixed-case slugs case-insensitively');
+
+      const pullScript55 = path.resolve('plugins/knowledge-capture/bin/pull.js');
+      const pullDeactRun55 = spawnSync(process.execPath, [pullScript55, 'team'], {
+        cwd: driftMultiWs55,
+        env: { ...process.env, KC_STORAGE_DIR: caseSyncStorage55 },
+        encoding: 'utf8'
+      });
+      assert.equal(pullDeactRun55.status, 0, `pull.js team must not fall back to unreachable legacy teamRepoUrl when all teamRepos are inactive; stderr=${pullDeactRun55.stderr}`);
+      assert.ok(pullDeactRun55.stdout.includes('not configured in settings.json'), 'pull.js must skip legacy teamRepoUrl fallback when teamRepos array is non-empty');
+
+      const remMix55 = removeTeamRepository(driftMultiWs55, { slug: 'MYTEAM', deleteFiles: false });
+      assert.equal(remMix55.ok, true, 'removeTeamRepository must match mixed-case slugs case-insensitively');
+    } finally {
+      process.env.KC_STORAGE_DIR = savedStorageDir55;
+      try {
+        const { resetDatabaseInstance } = await import('../plugins/knowledge-capture/mcp-server/db/connection.js');
+        resetDatabaseInstance();
+      } catch {}
+    }
+  }
+  console.log('  ✔ Passed: Memory plugin stabilization suite (MCP deadlock/EOF, studio keep-alive, legacyRoot, graph/tree, YAML, sentinel, DB, drift, pull) verified.\n');
+
   console.log('============================================================');
   console.log('🎉 ALL TESTS PASSED SUCCESSFULLY!');
   console.log('============================================================\n');

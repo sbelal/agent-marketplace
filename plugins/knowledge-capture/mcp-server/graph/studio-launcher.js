@@ -92,10 +92,19 @@ export async function renderVisualMemoryStudio(workspaceRoot = process.cwd(), op
     studioToken: serverInfo?.server ? (serverInfo?.studioToken || '') : ''
   });
 
+  let resolvedHtmlPath = htmlPath;
   try {
     fs.mkdirSync(artifactDir, { recursive: true });
-    fs.writeFileSync(htmlPath, htmlContent, 'utf8');
-  } catch {}
+    fs.writeFileSync(resolvedHtmlPath, htmlContent, 'utf8');
+  } catch {
+    try {
+      const fallbackDir = path.join(paths.baseDir, 'artifacts');
+      const fallbackPath = path.join(fallbackDir, htmlFileName);
+      fs.mkdirSync(fallbackDir, { recursive: true });
+      fs.writeFileSync(fallbackPath, htmlContent, 'utf8');
+      resolvedHtmlPath = fallbackPath;
+    } catch {}
+  }
 
   // 1. Claude Code Fallback: Local HTTP persistence daemon + automatic browser open
   if (mode === 'browser' || (isClaudeCode && mode !== 'in_chat')) {
@@ -108,7 +117,7 @@ export async function renderVisualMemoryStudio(workspaceRoot = process.cwd(), op
       compact: isCompact,
       workspace: resolvedWorkspace,
       serverUrl: serverInfo.url,
-      offlineHtmlPath: htmlPath,
+      offlineHtmlPath: resolvedHtmlPath,
       ...(serverInfo?.error ? { error: serverInfo.error } : {}),
       stats: {
         nodes: graphData.nodes.length,
@@ -117,19 +126,19 @@ export async function renderVisualMemoryStudio(workspaceRoot = process.cwd(), op
         domains: graphData.summary.domains
       },
       message: serverStarted
-        ? `Visual Memory Studio listening on ${serverInfo.url} with direct persistence via /api/patch (use port forwarding or open offlineHtmlPath ${htmlPath} when running on a remote VM).`
-        : `Visual Memory Studio HTTP server could not start (${serverInfo?.error || 'unknown error'}). Generated offline HTML at ${htmlPath}.`
+        ? `Visual Memory Studio listening on ${serverInfo.url} with direct persistence via /api/patch (use port forwarding or open offlineHtmlPath ${resolvedHtmlPath} when running on a remote VM).`
+        : `Visual Memory Studio HTTP server could not start (${serverInfo?.error || 'unknown error'}). Generated offline HTML at ${resolvedHtmlPath}.`
     };
   }
 
   // 2. Antigravity In-Chat Generative UI: Flush, compact interactive widget embed
-  const embedCode = `<agent-embed src="file://${htmlPath}"></agent-embed>`;
+  const embedCode = `<agent-embed src="file://${resolvedHtmlPath}"></agent-embed>`;
   return {
     status: 'ready',
     platform: 'antigravity',
     mode: 'in_chat',
     compact: isCompact,
-    artifactPath: htmlPath,
+    artifactPath: resolvedHtmlPath,
     embedTag: embedCode,
     stats: {
       nodes: graphData.nodes.length,

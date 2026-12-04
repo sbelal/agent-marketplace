@@ -1,20 +1,26 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { resolveStoragePaths, GIT_EXEC_ENV } from '../core/storage-paths.js';
-import { serializeYamlFrontmatter } from '../core/yaml-parser.js';
+import { resolveStoragePaths, getGitExecEnv } from '../core/storage-paths.js';
+import { parseYamlFrontmatter, serializeYamlFrontmatter } from '../core/yaml-parser.js';
 import { findMarkdownFiles } from '../retrieval/shadow-resolver.js';
-import { atomicWriteFileSync } from '../core/memory-store.js';
+import { atomicWriteFileSync, parsePorcelainZ } from '../core/memory-store.js';
 
 /**
  * Ingests an Architectural Decision Record (ADR) file cleanly into memory.
  */
 export function ingestTeamAdr(workspaceRoot, adrFilePath, options = {}) {
+  if (!adrFilePath || typeof adrFilePath !== 'string' || !adrFilePath.trim()) {
+    throw new Error('A valid ADR file path is required.');
+  }
   const resolvedAdrPath = path.isAbsolute(adrFilePath)
     ? adrFilePath
     : path.resolve(workspaceRoot || process.cwd(), adrFilePath);
   if (!fs.existsSync(resolvedAdrPath)) {
     throw new Error(`ADR file not found at ${resolvedAdrPath}`);
+  }
+  if (!fs.statSync(resolvedAdrPath).isFile()) {
+    throw new Error(`ADR path is not a regular file: ${resolvedAdrPath}`);
   }
 
   const targetLayer = String(options.targetLayer || 'workspace').trim().toLowerCase();
@@ -22,7 +28,11 @@ export function ingestTeamAdr(workspaceRoot, adrFilePath, options = {}) {
   if (targetLayer !== 'workspace' && targetLayer !== 'private' && !isTeamLayer) {
     throw new Error(`Invalid targetLayer "${options.targetLayer}". Expected 'workspace', 'private', 'team', or 'team/<slug>'.`);
   }
-  const content = fs.readFileSync(resolvedAdrPath, 'utf8');
+  const rawContent = fs.readFileSync(resolvedAdrPath, 'utf8');
+  const parsedAdr = rawContent.trimStart().startsWith('---')
+    ? parseYamlFrontmatter(rawContent, { applyDefaults: false })
+    : { frontmatter: {}, body: rawContent };
+  const content = parsedAdr.body || '';
   const baseName = path.basename(resolvedAdrPath, path.extname(resolvedAdrPath));
   let slug = `adr-${baseName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`.replace(/--+/g, '-').replace(/^-|-$/g, '') || 'adr-entry';
   if (slug === 'adr') slug = 'adr-entry';
@@ -71,13 +81,15 @@ export function ingestTeamAdr(workspaceRoot, adrFilePath, options = {}) {
 
   let branchName = null;
   if ((targetLayer === 'team' || targetLayer.startsWith('team/')) && fs.existsSync(path.join(targetDir, '.git'))) {
-    const dirtyOut = execFileSync('git', ['status', '--porcelain'], {
+    const gitEnv = getGitExecEnv();
+    const dirtyRaw = execFileSync('git', ['status', '--porcelain', '-z'], {
       cwd: targetDir,
-      env: GIT_EXEC_ENV,
+      env: gitEnv,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe']
-    }).trim();
-    if (dirtyOut) {
+    });
+    const dirtyEntries = parsePorcelainZ(dirtyRaw);
+    if (dirtyEntries.length > 0) {
       throw new Error(`Team repository at '${targetDir}' has uncommitted changes. Commit or stash before ingesting ADR.`);
     }
 
@@ -86,7 +98,7 @@ export function ingestTeamAdr(workspaceRoot, adrFilePath, options = {}) {
     try {
       const sym = execFileSync('git', ['symbolic-ref', 'refs/remotes/origin/HEAD', '--short'], {
         cwd: targetDir,
-        env: GIT_EXEC_ENV,
+        env: gitEnv,
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'ignore']
       }).trim();
@@ -97,7 +109,7 @@ export function ingestTeamAdr(workspaceRoot, adrFilePath, options = {}) {
         try {
           execFileSync('git', ['rev-parse', '--verify', '--quiet', `refs/heads/${cand}`], {
             cwd: targetDir,
-            env: GIT_EXEC_ENV,
+            env: gitEnv,
             stdio: 'ignore'
           });
           baseBranch = cand;
@@ -106,14 +118,14 @@ export function ingestTeamAdr(workspaceRoot, adrFilePath, options = {}) {
       }
     }
     if (baseBranch) {
-      execFileSync('git', ['checkout', baseBranch], { cwd: targetDir, env: GIT_EXEC_ENV, stdio: 'ignore' });
+      execFileSync('git', ['checkout', baseBranch], { cwd: targetDir, env: gitEnv, stdio: 'ignore' });
     }
 
     try {
-      execFileSync('git', ['checkout', '-b', desiredBranch], { cwd: targetDir, env: GIT_EXEC_ENV, stdio: 'ignore' });
+      execFileSync('git', ['checkout', '-b', desiredBranch], { cwd: targetDir, env: gitEnv, stdio: 'ignore' });
       branchName = desiredBranch;
     } catch {
-      execFileSync('git', ['checkout', desiredBranch], { cwd: targetDir, env: GIT_EXEC_ENV, stdio: 'ignore' });
+      execFileSync('git', ['checkout', desiredBranch], { cwd: targetDir, env: gitEnv, stdio: 'ignore' });
       branchName = desiredBranch;
     }
   }

@@ -38,7 +38,7 @@ export function isIndexDirty(workspaceRoot = process.cwd()) {
 
   try {
     const memRows = db.prepare(`
-      SELECT workspace_id, layer, team_slug, path, mtime, trigger_vector, content_vector, entity_vector
+      SELECT workspace_id, layer, team_slug, path, mtime, size, trigger_vector, content_vector, entity_vector
       FROM memories
       WHERE workspace_id = ? OR workspace_id = 'global'
     `).all(currentWsId);
@@ -48,7 +48,7 @@ export function isIndexDirty(workspaceRoot = process.cwd()) {
     }
 
     const dimRows = db.prepare(`
-      SELECT workspace_id, layer, team_slug, path, mtime, trigger_vector, content_vector, entity_vector
+      SELECT workspace_id, layer, team_slug, path, mtime, size, trigger_vector, content_vector, entity_vector
       FROM memory_vectors
       WHERE (workspace_id = ? OR workspace_id = 'global') AND dimensions = ?
     `).all(currentWsId, activeConfig.dimensions);
@@ -60,8 +60,8 @@ export function isIndexDirty(workspaceRoot = process.cwd()) {
   }
 
   let diskCount = 0;
-  for (const { dir, wsId, layer, teamSlug } of layerDirs) {
-    const files = findMarkdownFiles(dir);
+  for (const { dir, wsId, layer, teamSlug, excludeDirs, excludeNestedGitRepos } of layerDirs) {
+    const files = findMarkdownFiles(dir, { excludeDirs, excludeNestedGitRepos });
     for (const f of files) {
       const base = path.basename(f, '.md');
       if (base.toUpperCase() === 'README') continue;
@@ -69,15 +69,24 @@ export function isIndexDirty(workspaceRoot = process.cwd()) {
       try {
         const stats = fs.statSync(f);
         const mtime = Math.floor(stats.mtimeMs);
+        const size = stats.size;
         const key = `${wsId}:${layer}:${teamSlug || ''}:${f}`;
         const row = rowMap.get(key);
         if (!row || row.mtime !== mtime) {
           return true;
         }
+        if (row.size !== null && row.size !== undefined && row.size !== size) {
+          return true;
+        }
         const hasMainVec = isVectorTupleValidForDim(row.trigger_vector, row.content_vector, row.entity_vector, activeConfig.dimensions);
         if (!hasMainVec) {
           const dimRow = vecMap.get(key);
-          const hasCachedDimVec = dimRow && dimRow.mtime === mtime && dimRow.trigger_vector && dimRow.content_vector && dimRow.entity_vector;
+          const hasCachedDimVec = Boolean(
+            dimRow &&
+            dimRow.mtime === mtime &&
+            (dimRow.size === null || dimRow.size === undefined || dimRow.size === size) &&
+            isVectorTupleValidForDim(dimRow.trigger_vector, dimRow.content_vector, dimRow.entity_vector, activeConfig.dimensions)
+          );
           if (!hasCachedDimVec) {
             return true;
           }
@@ -173,6 +182,16 @@ export function searchMemoriesFileBasedFallback(workspaceRoot, queryText, option
     return cand;
   });
 
+  for (const item of topResults) {
+    if (item.slug) {
+      emitTelemetryEvent(item.slug, 'recall', {
+        workspaceRoot,
+        layer: item.layer,
+        teamSlug: item.teamSlug || ''
+      });
+    }
+  }
+
   return topResults;
 }
 
@@ -202,6 +221,7 @@ export async function searchMemoriesHybrid(workspaceRoot, queryText, options = {
 
   const activeConfig = getActiveEmbeddingConfig();
   const queryVec = await generateEmbedding(cleanQuery, activeConfig.dimensions);
+  const effectiveConfig = getActiveEmbeddingConfig();
   const { layerDirs, currentWsId } = getIndexLayerDirs(workspaceRoot);
   const teleLookup = loadScopedTelemetryMap(workspaceRoot, db);
 
@@ -221,7 +241,7 @@ export async function searchMemoriesHybrid(workspaceRoot, queryText, options = {
     WHERE (m.workspace_id = ? OR m.workspace_id = 'global')
   `).all(currentWsId);
 
-  const provider384Mismatch = has384ProviderMismatch(db, activeConfig);
+  const provider384Mismatch = has384ProviderMismatch(db, effectiveConfig);
   const dimVecMap = new Map();
   if (!provider384Mismatch) {
     try {
@@ -229,7 +249,7 @@ export async function searchMemoriesHybrid(workspaceRoot, queryText, options = {
         SELECT workspace_id, layer, team_slug, path, mtime, trigger_vector, content_vector, entity_vector
         FROM memory_vectors
         WHERE (workspace_id = ? OR workspace_id = 'global') AND dimensions = ?
-      `).all(currentWsId, activeConfig.dimensions);
+      `).all(currentWsId, effectiveConfig.dimensions);
       for (const vr of dimRows) {
         dimVecMap.set(`${vr.workspace_id}:${vr.layer}:${vr.team_slug || ''}:${vr.path}`, vr);
       }
@@ -260,7 +280,11 @@ export async function searchMemoriesHybrid(workspaceRoot, queryText, options = {
     if (!r.path || !fs.existsSync(r.path)) continue;
     eligibleRows.push({ row: r, order: partInfo.order });
   }
-  eligibleRows.sort((a, b) => a.order - b.order);
+  eligibleRows.sort((a, b) =>
+    (a.order - b.order) ||
+    path.basename(a.row.path).localeCompare(path.basename(b.row.path)) ||
+    a.row.path.localeCompare(b.row.path)
+  );
 
   // Resolve shadowing identically to shadow-resolver.js without reading markdown files
   const precedence = { workspace: 3, private: 2, team: 1 };
@@ -291,14 +315,14 @@ export async function searchMemoriesHybrid(workspaceRoot, queryText, options = {
       try {
         const dimKey = `${row.workspace_id}:${row.layer}:${row.team_slug || ''}:${row.path}`;
         const dimRow = dimVecMap.get(dimKey);
-        const tRaw = isVectorTupleValidForDim(row.trigger_vector, row.content_vector, row.entity_vector, activeConfig.dimensions)
+        const tRaw = isVectorTupleValidForDim(row.trigger_vector, row.content_vector, row.entity_vector, effectiveConfig.dimensions)
           ? row
           : (dimRow && dimRow.mtime === row.mtime ? dimRow : null);
         if (tRaw && tRaw.trigger_vector && tRaw.content_vector && tRaw.entity_vector) {
           const tVec = bufferOrJsonToArray(tRaw.trigger_vector);
           const cVec = bufferOrJsonToArray(tRaw.content_vector);
           const eVec = bufferOrJsonToArray(tRaw.entity_vector);
-          if (tVec && cVec && eVec && tVec.length === activeConfig.dimensions) {
+          if (tVec && cVec && eVec && tVec.length === effectiveConfig.dimensions) {
             multiVec = {
               trigger_vector: tVec,
               content_vector: cVec,
@@ -310,7 +334,7 @@ export async function searchMemoriesHybrid(workspaceRoot, queryText, options = {
     }
 
     if (!multiVec) {
-      if (activeConfig.engine === 'onnx') {
+      if (effectiveConfig.engine === 'onnx') {
         multiVec = await generateMultiVectorAsync({
           trigger: row.trigger,
           body: '',
@@ -341,32 +365,37 @@ export async function searchMemoriesHybrid(workspaceRoot, queryText, options = {
     }
   });
 
-  const ftsQuery = queryTokens.map(tok => `"${tok}"*`).join(' OR ');
+  const ftsTokens = queryTokens.filter(tok => /[a-z0-9]/i.test(tok));
   let ftsMatches = [];
-  try {
-    const stmt = db.prepare(`
-      SELECT f.slug, f.layer, f.team_slug, f.workspace_id, f.domain, f.type, f.trigger, f.content, bm25(memories_fts) as bm25_score
-      FROM memories_fts f
-      WHERE memories_fts MATCH ?
-        AND (f.workspace_id = ? OR f.workspace_id = 'global')
-      ORDER BY bm25_score ASC
-      LIMIT 50
-    `);
-    ftsMatches = stmt.all(ftsQuery, currentWsId);
-  } catch {
-    return searchMemoriesFileBasedFallback(workspaceRoot, queryText, options);
+  if (ftsTokens.length > 0) {
+    const ftsQuery = ftsTokens.map(tok => `"${tok}"*`).join(' OR ');
+    try {
+      const stmt = db.prepare(`
+        SELECT f.slug, f.layer, f.team_slug, f.workspace_id, f.domain, f.type, f.trigger, f.content, bm25(memories_fts) as bm25_score
+        FROM memories_fts f
+        WHERE memories_fts MATCH ?
+          AND (f.workspace_id = ? OR f.workspace_id = 'global')
+        ORDER BY bm25_score ASC
+        LIMIT 50
+      `);
+      ftsMatches = stmt.all(ftsQuery, currentWsId);
+    } catch {
+      return searchMemoriesFileBasedFallback(workspaceRoot, queryText, options);
+    }
   }
 
   const ftsRankMap = new Map();
-  ftsMatches.forEach((row, idx) => {
+  let activeFtsRank = 0;
+  for (const row of ftsMatches) {
     const slugLower = row.slug.toLowerCase();
     const teamSlug = row.team_slug || '';
     const activeRow = allRowsMap.get(slugLower);
     const isActiveMatch = activeRow && activeRow.layer === row.layer && (activeRow.team_slug || '') === teamSlug;
     if (isActiveMatch && !ftsRankMap.has(slugLower)) {
-      ftsRankMap.set(slugLower, { rank: idx + 1, bm25_score: row.bm25_score, row });
+      activeFtsRank++;
+      ftsRankMap.set(slugLower, { rank: activeFtsRank, bm25_score: row.bm25_score, row });
     }
-  });
+  }
 
   const candidateSlugs = new Set([...vecRankMap.keys(), ...ftsRankMap.keys()]);
   const candidateMap = new Map();
@@ -378,6 +407,7 @@ export async function searchMemoriesHybrid(workspaceRoot, queryText, options = {
     SELECT target_slug, rel_type FROM memories_graph
     WHERE (workspace_id = ? OR workspace_id = 'global')
       AND source_layer = ? AND source_team_slug = ? AND LOWER(source_slug) = ?
+      AND rel_type = 'related'
   `);
 
   for (const slugLower of candidateSlugs) {

@@ -1,13 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { getGitExecEnv } from '../core/storage-paths.js';
 import { scanLayerEntries } from '../retrieval/shadow-resolver.js';
-
-const GIT_EXEC_ENV = {
-  ...process.env,
-  GIT_TERMINAL_PROMPT: '0',
-  GIT_SSH_COMMAND: 'ssh -o BatchMode=yes -o ConnectTimeout=3'
-};
 
 /**
  * Historical Tacit Knowledge Archeologist (/kc-archeology).
@@ -28,8 +23,8 @@ export function mineGitHistoryMemories(workspaceRoot = process.cwd(), options = 
   try {
     logOutput = execFileSync(
       'git',
-      ['log', '-n', String(maxCommits), '--no-merges', '--format=%x1eCOMMIT:%H|%an|%ad|%s%n%b%nEND_COMMIT', '--date=short'],
-      { cwd: workspaceRoot, encoding: 'utf8', timeout: 5000, env: GIT_EXEC_ENV }
+      ['log', '-n', String(maxCommits), '--no-merges', '--format=%x1eCOMMIT:%H%x1f%an%x1f%ad%x1f%s%n%b%nEND_COMMIT', '--date=short'],
+      { cwd: workspaceRoot, encoding: 'utf8', timeout: 5000, maxBuffer: 10 * 1024 * 1024, env: getGitExecEnv() }
     );
   } catch (err) {
     return {
@@ -60,13 +55,13 @@ export function mineGitHistoryMemories(workspaceRoot = process.cwd(), options = 
   for (const block of commitBlocks) {
     const lines = block.split(/\r?\n/);
     const header = lines[0] || '';
-    const parts = header.split('|');
+    const parts = header.split('\x1f');
     if (parts.length < 4) continue;
 
     const hash = parts[0].trim();
     const author = parts[1].trim();
     const date = parts[2].trim();
-    const subject = parts.slice(3).join('|').trim();
+    const subject = parts.slice(3).join('\x1f').trim();
     const bodyLines = lines.slice(1).filter(l => l.trim() && l.trim() !== 'END_COMMIT');
     const fullMessage = `${subject}\n${bodyLines.join('\n')}`;
 
@@ -108,7 +103,8 @@ export function mineGitHistoryMemories(workspaceRoot = process.cwd(), options = 
     if (!slug || seenSlugs.has(slugLower) || existingSlugs.has(slugLower)) continue;
     seenSlugs.add(slugLower);
 
-    const title = subject.replace(/^(fix|feat|chore|refactor|docs|test|style|perf)\s*(\([^)]+\))?:\s*/i, '');
+    const strippedTitle = subject.replace(/^(fix|feat|chore|refactor|docs|test|style|perf)\s*(\([^)]+\))?:\s*/i, '').trim();
+    const title = strippedTitle || subject;
     const titleFormatted = title.charAt(0).toUpperCase() + title.slice(1);
 
     const why = `Uncovered from Git history (commit ${hash.slice(0, 8)} on ${date} by ${author}):\n${fullMessage.trim()}`;

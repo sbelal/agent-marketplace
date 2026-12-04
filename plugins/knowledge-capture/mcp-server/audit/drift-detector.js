@@ -4,7 +4,7 @@ import { scanLayerEntries } from '../retrieval/shadow-resolver.js';
 import { parseYamlFrontmatter } from '../core/yaml-parser.js';
 import { generateMultiVector, generateMultiVectorAsync } from '../embeddings/multi-vector.js';
 import { computeDenseCosineSimilarity } from '../embeddings/heuristic-provider.js';
-import { getActiveEmbeddingConfig } from '../embeddings/onnx-provider.js';
+import { getActiveEmbeddingConfig, getEffectiveEmbeddingProviderId } from '../embeddings/onnx-provider.js';
 import { loadCachedVectorsMap } from '../db/indexer.js';
 
 function escapeRegex(str) {
@@ -80,6 +80,7 @@ function extractAffirmativeConfigReferences(body) {
     if (!matches) continue;
     for (const cf of matches) {
       const clean = cf.replace(/^\.\//, '');
+      if (clean.startsWith('/')) continue;
       const base = path.basename(clean).toLowerCase();
       if (base.startsWith('.') || base.includes('config') || base.includes('docker') || base.includes('lint') || clean.includes('/')) {
         refs.add(clean);
@@ -106,7 +107,9 @@ function analyzeContradictionsAndDrifts(workspaceRoot, entryVectors, allKnownSlu
       if (aOverrides.includes(b.entry.slug.toLowerCase()) || bOverrides.includes(a.entry.slug.toLowerCase())) {
         continue;
       }
-      if (shadowedSet.has(`${a.entry.layerKey}:${a.entry.slug}`) || shadowedSet.has(`${b.entry.layerKey}:${b.entry.slug}`)) {
+      const aKey = `${a.entry.layerKey}:${a.entry.teamSlug || ''}:${a.entry.slug.toLowerCase()}`;
+      const bKey = `${b.entry.layerKey}:${b.entry.teamSlug || ''}:${b.entry.slug.toLowerCase()}`;
+      if (shadowedSet.has(aKey) || shadowedSet.has(bKey)) {
         continue;
       }
 
@@ -382,8 +385,7 @@ function prepareEntriesForAudit(workspaceRoot, options = {}) {
 
   const shadowedSet = new Set();
   for (const shadowed of shadowedEntries) {
-    shadowedSet.add(`${shadowed.layerKey}:${shadowed.slug}`);
-    shadowedSet.add(shadowed.slug);
+    shadowedSet.add(`${shadowed.layerKey}:${shadowed.teamSlug || ''}:${shadowed.slug.toLowerCase()}`);
   }
 
   const cachedVectors = loadCachedVectorsMap(workspaceRoot);
@@ -448,7 +450,8 @@ export function detectContradictionsAndDrift(workspaceRoot = process.cwd(), opti
  */
 export async function detectContradictionsAndDriftAsync(workspaceRoot = process.cwd(), options = {}) {
   const { targetEntries, allKnownSlugs, shadowedSet, cachedVectors } = prepareEntriesForAudit(workspaceRoot, options);
-  const activeConfig = getActiveEmbeddingConfig();
+  const initialConfig = getActiveEmbeddingConfig();
+  const initialProvider = getEffectiveEmbeddingProviderId(initialConfig);
 
   const entryVectors = [];
   for (const entry of targetEntries) {
@@ -472,12 +475,30 @@ export async function detectContradictionsAndDriftAsync(workspaceRoot = process.
         type: entry.type,
         related: entry.related
       };
-      multiVec = activeConfig.engine === 'onnx'
+      multiVec = initialConfig.engine === 'onnx'
         ? await generateMultiVectorAsync(vecInput)
         : generateMultiVector(vecInput);
     }
 
     entryVectors.push({ entry, body, fm, multiVec });
+  }
+
+  const postConfig = getActiveEmbeddingConfig();
+  const postProvider = getEffectiveEmbeddingProviderId(postConfig);
+  if (postProvider !== initialProvider) {
+    for (const ev of entryVectors) {
+      const vecInput = {
+        trigger: ev.entry.trigger,
+        body: ev.body,
+        slug: ev.entry.slug,
+        domain: ev.entry.domain,
+        type: ev.entry.type,
+        related: ev.entry.related
+      };
+      ev.multiVec = postConfig.engine === 'onnx'
+        ? await generateMultiVectorAsync(vecInput)
+        : generateMultiVector(vecInput);
+    }
   }
 
   return analyzeContradictionsAndDrifts(workspaceRoot, entryVectors, allKnownSlugs, shadowedSet, options);
