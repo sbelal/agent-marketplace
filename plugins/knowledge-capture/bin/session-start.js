@@ -79,31 +79,30 @@ function safeGitPullAsync(repoDir, excludeDirs = []) {
           return resolve('dirty');
         }
 
-        const doPull = () => {
-          execFile('git', ['pull', '--ff-only'], {
+        execFile('git', ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'], {
+          cwd: repoDir,
+          timeout: 2000,
+          env: gitEnv
+        }, (errUp) => {
+          const hasUpstream = !errUp;
+          const pullArgs = hasUpstream ? ['pull', '--ff-only'] : ['pull', '--ff-only', 'origin', branch];
+          execFile('git', pullArgs, {
             cwd: repoDir,
             encoding: 'utf8',
             timeout: 4000,
             env: gitEnv
           }, (err3) => {
             if (err3) return resolve('failed');
-            resolve('success');
+            if (!hasUpstream) {
+              execFile('git', ['branch', `--set-upstream-to=origin/${branch}`, branch], {
+                cwd: repoDir,
+                timeout: 1500,
+                env: gitEnv
+              }, () => resolve('success'));
+            } else {
+              resolve('success');
+            }
           });
-        };
-
-        execFile('git', ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'], {
-          cwd: repoDir,
-          timeout: 2000,
-          env: gitEnv
-        }, (errUp) => {
-          if (!errUp) {
-            return doPull();
-          }
-          execFile('git', ['branch', `--set-upstream-to=origin/${branch}`, branch], {
-            cwd: repoDir,
-            timeout: 2000,
-            env: gitEnv
-          }, doPull);
         });
       });
     });
@@ -233,6 +232,7 @@ function checkPluginUpdateNotice(pluginRoot, pluginName, homeDir) {
 }
 
 async function main(hookState = {}) {
+  const startTime = Date.now();
   // Read stdin context if piped (with 150ms fallback to prevent hangs)
   let payload = {};
   try {
@@ -294,7 +294,18 @@ async function main(hookState = {}) {
   }
 
   if (pullTasks.length > 0) {
-    await Promise.all(pullTasks);
+    let budgetTimer;
+    try {
+      await Promise.race([
+        Promise.all(pullTasks),
+        new Promise((resolve) => {
+          budgetTimer = setTimeout(resolve, 7000);
+          if (typeof budgetTimer.unref === 'function') budgetTimer.unref();
+        })
+      ]);
+    } finally {
+      if (budgetTimer) clearTimeout(budgetTimer);
+    }
   }
 
   if (teamStatuses.length > 0) {
@@ -355,12 +366,14 @@ async function main(hookState = {}) {
 
   if (!settings || !fs.existsSync(paths.settingsPath)) {
     report += `\n> [!NOTE]\n`;
-    report += `> Settings file not detected at \`~/.gemini/knowledge-capture/settings.json\`.\n`;
+    report += `> Settings file not detected at \`${paths.settingsPath}\`.\n`;
     report += `> The Private layer operates locally without Git sync. Run \`/kc-init\` to configure remotes.\n`;
   }
 
-  // Check for plugin updates and inject notice if available
-  const updateNotice = checkPluginUpdateNotice(pluginRoot, 'knowledge-capture', home);
+  // Check for plugin updates and inject notice if available (skip if startup budget nearly exhausted)
+  const updateNotice = (Date.now() - startTime < 9000)
+    ? checkPluginUpdateNotice(pluginRoot, 'knowledge-capture', home)
+    : null;
   if (updateNotice) {
     report += updateNotice;
   }

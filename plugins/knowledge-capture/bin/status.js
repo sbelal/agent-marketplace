@@ -1,24 +1,42 @@
 #!/usr/bin/env node
 
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { getLayerStatistics } from '../mcp-server/memory-service.js';
 
 /**
  * CLI Utility: Print full memory layer status (Cross-platform)
  */
 
-function main() {
+export function main(rawArgs = process.argv.slice(2)) {
   let workspaceRoot = process.cwd();
   let jsonOutput = false;
-  const args = process.argv.slice(2);
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i];
-    if ((a === '--workspace' || a === '-w') && i + 1 < args.length) {
-      workspaceRoot = path.resolve(args[++i]);
-    } else if (a.startsWith('--workspace=')) {
-      workspaceRoot = path.resolve(a.slice('--workspace='.length));
+  for (let i = 0; i < rawArgs.length; i++) {
+    const a = rawArgs[i];
+    if (a === '--help' || a === '-h') {
+      console.log('Usage: node bin/status.js [--workspace <path>] [--json]');
+      return 0;
+    } else if (a === '--workspace' || a === '-w') {
+      if (i + 1 >= rawArgs.length || !rawArgs[i + 1] || rawArgs[i + 1].startsWith('-')) {
+        console.error(`Error: Missing path value for ${a}.`);
+        process.exit(1);
+      }
+      workspaceRoot = path.resolve(rawArgs[++i]);
+    } else if (a.startsWith('--workspace=') || a.startsWith('-w=')) {
+      const val = a.slice(a.indexOf('=') + 1);
+      if (!val) {
+        console.error(`Error: Missing path value for ${a}.`);
+        process.exit(1);
+      }
+      workspaceRoot = path.resolve(val);
     } else if (a === '--json') {
       jsonOutput = true;
+    } else if (a.startsWith('-')) {
+      console.error(`Error: Unknown flag '${a}'.`);
+      process.exit(1);
+    } else {
+      console.error(`Error: Unexpected positional argument '${a}'.`);
+      process.exit(1);
     }
   }
 
@@ -111,4 +129,7 @@ function main() {
   }
 }
 
-main();
+const isDirectCli = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isDirectCli) {
+  main();
+}

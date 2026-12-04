@@ -147,7 +147,12 @@ export function loadCachedVectorsMap(workspaceRoot = process.cwd()) {
     if (has384ProviderMismatch(db, activeConfig)) {
       return cached;
     }
-    const currentWsId = normalizeWorkspaceId(path.resolve(workspaceRoot || process.cwd()));
+    const { layerDirs, currentWsId } = getIndexLayerDirs(workspaceRoot);
+    const partitionRank = new Map();
+    layerDirs.forEach((ld, idx) => {
+      const pKey = `${ld.wsId}:${ld.layer}:${ld.teamSlug || ''}`;
+      if (!partitionRank.has(pKey)) partitionRank.set(pKey, idx);
+    });
 
     const vecRows = new Map();
     try {
@@ -167,7 +172,15 @@ export function loadCachedVectorsMap(workspaceRoot = process.cwd()) {
       WHERE workspace_id = ? OR workspace_id = 'global'
     `).all(currentWsId);
 
-    for (const r of rows) {
+    const eligibleRows = rows
+      .filter(r => partitionRank.has(`${r.workspace_id}:${r.layer}:${r.team_slug || ''}`))
+      .sort((a, b) =>
+        (partitionRank.get(`${a.workspace_id}:${a.layer}:${a.team_slug || ''}`) -
+          partitionRank.get(`${b.workspace_id}:${b.layer}:${b.team_slug || ''}`)) ||
+        a.path.localeCompare(b.path)
+      );
+
+    for (const r of eligibleRows) {
       let diskMtime = null;
       let diskSize = null;
       try {
@@ -210,7 +223,10 @@ export function loadCachedVectorsMap(workspaceRoot = process.cwd()) {
           entity_vector: eVec
         };
         cached.set(`${r.layer}:${r.team_slug || ''}:${r.path}`, vecObj);
-        cached.set(r.slug.toLowerCase(), vecObj);
+        const slugKey = r.slug.toLowerCase();
+        if (!cached.has(slugKey)) {
+          cached.set(slugKey, vecObj);
+        }
       }
     }
   } catch {}
@@ -252,7 +268,14 @@ function collectPendingDiskState(db, workspaceRoot, activeConfig, checkVectors, 
         WHERE (workspace_id = ? OR workspace_id = 'global') AND dimensions = ?
       `).all(currentWsId, activeConfig.dimensions);
       for (const vr of dimRows) {
-        if (vr.trigger_vector && vr.content_vector && vr.entity_vector) {
+        if (
+          vr.trigger_vector &&
+          vr.content_vector &&
+          vr.entity_vector &&
+          hasDimensionMatch(vr.trigger_vector, activeConfig.dimensions) &&
+          hasDimensionMatch(vr.content_vector, activeConfig.dimensions) &&
+          hasDimensionMatch(vr.entity_vector, activeConfig.dimensions)
+        ) {
           const key = `${vr.workspace_id}:${vr.layer}:${vr.team_slug || ''}:${vr.path}`;
           cachedDimMap.set(key, vr);
         }
@@ -273,7 +296,7 @@ function collectPendingDiskState(db, workspaceRoot, activeConfig, checkVectors, 
     existingMap.set(key, { slug: row.slug, mtime: row.mtime, size: row.size ?? null, hasValidVector });
   }
 
-  return { currentFiles, existingRows, existingMap, cachedDimMap };
+  return { currentFiles, existingRows, existingMap, cachedDimMap, currentWsId };
 }
 
 function parseEntryForSync(item) {
@@ -299,7 +322,21 @@ function parseEntryForSync(item) {
   };
 }
 
-function flushSyncToDatabase(db, currentFiles, existingRows, pendingUpdates, writeVectors, vectorDimensions = null) {
+function flushSyncToDatabase(
+  db,
+  currentFiles,
+  existingRows,
+  pendingUpdates,
+  writeVectors,
+  vectorDimensions = null,
+  txOptions = {}
+) {
+  const {
+    invalidate384Cache = false,
+    currentWsId = null,
+    metaUpdates = null
+  } = txOptions || {};
+
   const insertMetaWithVec = db.prepare(`
     INSERT INTO memories (
       workspace_id, layer, team_slug, path, slug, domain, type, verified, trigger, mtime, size,
@@ -373,6 +410,17 @@ function flushSyncToDatabase(db, currentFiles, existingRows, pendingUpdates, wri
 
   db.exec('BEGIN IMMEDIATE');
   try {
+    if (invalidate384Cache) {
+      db.prepare('DELETE FROM memory_vectors WHERE dimensions = 384').run();
+      if (currentWsId) {
+        db.prepare(`
+          UPDATE memories
+          SET trigger_vector = NULL, content_vector = NULL, entity_vector = NULL
+          WHERE workspace_id != ? AND workspace_id != 'global' AND LENGTH(trigger_vector) = 1536
+        `).run(currentWsId);
+      }
+    }
+
     for (const u of pendingUpdates) {
       if (u.vectorsOnly && u.rawVectorBuffers) {
         restoreMemoryVectorsOnly.run(
@@ -499,6 +547,13 @@ function flushSyncToDatabase(db, currentFiles, existingRows, pendingUpdates, wri
       }
     }
 
+    if (Array.isArray(metaUpdates) && metaUpdates.length > 0) {
+      const upsertMeta = db.prepare('INSERT OR REPLACE INTO meta (key, val) VALUES (?, ?)');
+      for (const [mk, mv] of metaUpdates) {
+        upsertMeta.run(mk, mv);
+      }
+    }
+
     db.exec('COMMIT');
   } catch (err) {
     try { db.exec('ROLLBACK'); } catch {}
@@ -539,7 +594,7 @@ async function runSyncSqliteCore(workspaceRoot = process.cwd(), { computeVectors
     return syncSqliteMetadataSync(workspaceRoot);
   }
 
-  const db = getDatabase();
+  let db = getDatabase();
   if (!db) {
     return { totalIndexed: 0, fileBasedFallback: true };
   }
@@ -550,13 +605,17 @@ async function runSyncSqliteCore(workspaceRoot = process.cwd(), { computeVectors
     try {
       await getOnnxExtractor();
     } catch {}
+    db = getDatabase();
+    if (!db) {
+      return { totalIndexed: 0, fileBasedFallback: true };
+    }
   }
 
   const initialConfig = getActiveEmbeddingConfig();
   const initialProvider = getEffectiveEmbeddingProviderId(initialConfig);
   const providerMismatch = has384ProviderMismatch(db, initialConfig);
 
-  const { currentFiles, existingRows, existingMap, cachedDimMap } = collectPendingDiskState(
+  const { currentFiles, existingRows, existingMap, cachedDimMap, currentWsId } = collectPendingDiskState(
     db,
     workspaceRoot,
     initialConfig,
@@ -635,12 +694,9 @@ async function runSyncSqliteCore(workspaceRoot = process.cwd(), { computeVectors
   const postConfig = getActiveEmbeddingConfig();
   const postProvider = getEffectiveEmbeddingProviderId(postConfig);
   const targetDimensions = postConfig.dimensions;
+  const shouldInvalidate384 = (postProvider !== initialProvider) || providerMismatch;
 
   if (postProvider !== initialProvider) {
-    try {
-      db.prepare('DELETE FROM memory_vectors WHERE dimensions = 384').run();
-    } catch {}
-
     pendingUpdates = [];
     for (const [key, item] of Array.from(currentFiles.entries())) {
       const prev = existingMap.get(key);
@@ -673,27 +729,29 @@ async function runSyncSqliteCore(workspaceRoot = process.cwd(), { computeVectors
         }
       }
     }
-  } else if (providerMismatch) {
-    try {
-      db.prepare('DELETE FROM memory_vectors WHERE dimensions = 384').run();
-    } catch {}
   }
 
-  const flushRes = flushSyncToDatabase(db, currentFiles, existingRows, pendingUpdates, true, targetDimensions);
+  db = getDatabase();
+  if (!db) {
+    return { totalIndexed: 0, fileBasedFallback: true };
+  }
 
-  // Record final active engine/provider after vector computation so runtime ONNX fallback is tracked accurately.
-  try {
-    const finalConfig = getActiveEmbeddingConfig();
-    const finalProvider = getEffectiveEmbeddingProviderId(finalConfig);
-    db.prepare('INSERT OR REPLACE INTO meta (key, val) VALUES (?, ?)').run('embedding_engine', finalConfig.engine);
-    db.prepare('INSERT OR REPLACE INTO meta (key, val) VALUES (?, ?)').run('embedding_dim', String(finalConfig.dimensions));
-    db.prepare('INSERT OR REPLACE INTO meta (key, val) VALUES (?, ?)').run('embedding_provider', finalProvider);
-    if (finalConfig.dimensions === 384) {
-      db.prepare('INSERT OR REPLACE INTO meta (key, val) VALUES (?, ?)').run('embedding_provider_384', finalProvider);
-    }
-  } catch {}
+  const finalConfig = getActiveEmbeddingConfig();
+  const finalProvider = getEffectiveEmbeddingProviderId(finalConfig);
+  const metaUpdates = [
+    ['embedding_engine', finalConfig.engine],
+    ['embedding_dim', String(finalConfig.dimensions)],
+    ['embedding_provider', finalProvider]
+  ];
+  if (finalConfig.dimensions === 384) {
+    metaUpdates.push(['embedding_provider_384', finalProvider]);
+  }
 
-  return flushRes;
+  return flushSyncToDatabase(db, currentFiles, existingRows, pendingUpdates, true, targetDimensions, {
+    invalidate384Cache: shouldInvalidate384,
+    currentWsId,
+    metaUpdates
+  });
 }
 
 /**

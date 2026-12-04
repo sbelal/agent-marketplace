@@ -16,13 +16,13 @@ function hasAffirmativeToolMention(text, tool) {
   if (!toolRe.test(text)) return false;
 
   const lines = text.split(/\r?\n/);
-  const negationBeforeRe = new RegExp(`\\b(?:never|do\\s+not|don't|avoid|stop\\s+using|instead\\s+of|not\\s+use|replace)\\b[^\\n.;,]*\\b${escapeRegex(tool)}\\b`, 'i');
-  const negationAfterRe = new RegExp(`\\b${escapeRegex(tool)}\\b[^\\n.;,]*\\b(?:is\\s+deprecated|deprecated|prohibited|forbidden|must\\s+not|not\\s+allowed)\\b`, 'i');
+  const negationBeforeRe = new RegExp(`\\b(?:never|do\\s+not|don't|avoid|stop\\s+using|instead\\s+of|not\\s+use|replace|over)\\b[^\\n;.]*\\b${escapeRegex(tool)}\\b`, 'i');
+  const negationAfterRe = new RegExp(`\\b${escapeRegex(tool)}\\b[^\\n;.]*\\b(?:is\\s+deprecated|deprecated|prohibited|forbidden|must\\s+not|not\\s+allowed)\\b`, 'i');
 
   for (const line of lines) {
     if (!toolRe.test(line)) continue;
-    // Split on sentence & clause boundaries so "Never use npm. Always enforce npm" or commas isolate clauses
-    const clauses = line.split(/[,;.]+/);
+    // Split on sentence boundaries (semicolons or period followed by space/EOL) without breaking negation lists or filenames
+    const clauses = line.split(/[;]+|\.(?=\s|$)/);
     for (const clause of clauses) {
       if (!toolRe.test(clause)) continue;
       if (!negationBeforeRe.test(clause) && !negationAfterRe.test(clause)) {
@@ -37,7 +37,7 @@ function findFileInWorkspace(workspaceRoot, ref) {
   const resolvedRoot = path.resolve(workspaceRoot || process.cwd());
   const candidate = path.resolve(resolvedRoot, String(ref || ''));
   const rel = path.relative(resolvedRoot, candidate);
-  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+  if (!rel || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
     return false;
   }
   if (fs.existsSync(candidate)) return true;
@@ -71,7 +71,8 @@ function extractAffirmativeConfigReferences(body) {
   const lines = body.split(/\r?\n/);
   let inCodeBlock = false;
   const negationLineRe = /\b(?:never|do\s+not|don't|avoid|instead\s+of|deprecated|obsolete|removed|replace)\b/i;
-  const filePattern = /(?:[a-zA-Z0-9_\-./]+\/)?(?:\.[a-zA-Z0-9_\-.]+|[a-zA-Z0-9_\-.]+)\.(?:json|ya?ml|toml|conf|config\.[a-z]+)\b/g;
+  // Linear token-based matcher avoids quadratic backtracking on slash/dot-heavy non-matching lines
+  const configTokenRe = /^(?:[a-zA-Z0-9_\-.]+\/)*[a-zA-Z0-9_\-.]+\.(?:json|ya?ml|toml|conf|config\.[a-z]+)$/i;
 
   for (const line of lines) {
     if (line.trim().startsWith('```')) {
@@ -85,11 +86,13 @@ function extractAffirmativeConfigReferences(body) {
       .replace(/https?:\/\/\S+/gi, ' ')
       .replace(/(?:^|[\s`('"])~\/\S+/g, ' ');
 
-    const matches = cleanLine.match(filePattern);
-    if (!matches) continue;
-    for (const cf of matches) {
-      const clean = cf.replace(/^\.\//, '');
-      if (clean.startsWith('/')) continue;
+    const tokens = cleanLine.split(/[\s`'"()[\]{}<>,;:!?]+/);
+    for (const rawTok of tokens) {
+      if (!rawTok || rawTok.length > 260) continue;
+      const stripped = rawTok.replace(/^\.+/, (m) => (m === '.' || m === '..' ? m : m)).replace(/\.+$/, '');
+      if (!stripped || stripped.startsWith('/')) continue;
+      if (!configTokenRe.test(stripped)) continue;
+      const clean = stripped.replace(/^\.\//, '');
       const base = path.basename(clean).toLowerCase();
       if (base.startsWith('.') || base.includes('config') || base.includes('docker') || base.includes('lint') || clean.includes('/')) {
         refs.add(clean);
@@ -100,8 +103,9 @@ function extractAffirmativeConfigReferences(body) {
 }
 
 function analyzeContradictionsAndDrifts(workspaceRoot, entryVectors, allKnownSlugs, shadowedSet, options = {}) {
-  const hasExplicitThreshold = typeof options.threshold === 'number' && Number.isFinite(options.threshold);
-  const threshold = hasExplicitThreshold ? options.threshold : 0.65;
+  const safeOpts = (options && typeof options === 'object') ? options : {};
+  const hasExplicitThreshold = typeof safeOpts.threshold === 'number' && Number.isFinite(safeOpts.threshold);
+  const threshold = hasExplicitThreshold ? safeOpts.threshold : 0.65;
   const contradictions = [];
   const ambiguousPairs = [];
   const drifts = [];
@@ -116,13 +120,16 @@ function analyzeContradictionsAndDrifts(workspaceRoot, entryVectors, allKnownSlu
       if (aOverrides.includes(b.entry.slug.toLowerCase()) || bOverrides.includes(a.entry.slug.toLowerCase())) {
         continue;
       }
-      const aKey = `${a.entry.layerKey}:${a.entry.teamSlug || ''}:${a.entry.slug.toLowerCase()}`;
-      const bKey = `${b.entry.layerKey}:${b.entry.teamSlug || ''}:${b.entry.slug.toLowerCase()}`;
+      const aKey = `${a.entry.layerKey}:${a.entry.teamSlug || ''}:${a.entry.file || ''}:${a.entry.slug.toLowerCase()}`;
+      const bKey = `${b.entry.layerKey}:${b.entry.teamSlug || ''}:${b.entry.file || ''}:${b.entry.slug.toLowerCase()}`;
       if (shadowedSet.has(aKey) || shadowedSet.has(bKey)) {
         continue;
       }
 
-      const triggerSim = computeDenseCosineSimilarity(a.multiVec.trigger_vector, b.multiVec.trigger_vector);
+      const hasBothTriggers = Boolean(a.rawTrigger && b.rawTrigger);
+      const triggerSim = hasBothTriggers
+        ? computeDenseCosineSimilarity(a.multiVec.trigger_vector, b.multiVec.trigger_vector)
+        : 0;
       const sameDomain = a.entry.domain && b.entry.domain && a.entry.domain === b.entry.domain;
 
       if (triggerSim >= threshold || (!hasExplicitThreshold && sameDomain && triggerSim >= 0.50)) {
@@ -333,20 +340,26 @@ function analyzeContradictionsAndDrifts(workspaceRoot, entryVectors, allKnownSlu
       const reqMatch = targetNodeEngine.match(/(?:>=?\s*|\^|~|^v?)([0-9]+)/);
       if (reqMatch) {
         const minRequired = parseInt(reqMatch[1], 10);
-        // Strip migration and negated expressions before scanning required Node.js versions
-        const sanitizedBody = body
+        // Strip fenced code blocks and only the source/negated side of migrations (keeping outdated target versions)
+        const bodyNoCode = body.replace(/```[\s\S]*?```/g, ' ');
+        const sanitizedBody = bodyNoCode
           .replace(
-            /\b(?:from|migrating\s+from|upgrading\s+from|dropped|legacy|never\s+use|do\s+not\s+use|don't\s+use|avoid|deprecated\s+in|prior\s+to)\s+Node(?:\.js)?\s+(?:v|version\s+)?[0-9]+(?:\s*(?:to|->|→)\s*Node(?:\.js)?\s+(?:v|version\s+)?[0-9]+)?/gi,
+            /\b(?:from|migrating\s+from|upgrading\s+from)\s+Node(?:\.js)?\s+(?:v|version\s+)?[0-9]+(?=\s*(?:to|->|→))/gi,
+            ' '
+          )
+          .replace(
+            /\b(?:dropped|legacy|never\s+use|do\s+not\s+use|don't\s+use|avoid|deprecated\s+in|prior\s+to)\s+Node(?:\.js)?\s+(?:v|version\s+)?[0-9]+/gi,
             ' '
           );
+        const nonRuntimePrefixRe = /\b(?:worker|cluster|graph|tree|dom|ast|k8s|kubernetes|mesh|replica|child|parent|leaf|root|peer|edge)\s+$/i;
         const versionRegex = /\bNode(\.js)?\s+(?:(v|version\s+))?([0-9]+)\b/gi;
         const flaggedVersions = new Set();
         let match;
         while ((match = versionRegex.exec(sanitizedBody)) !== null) {
           const hasExplicitJsOrPrefix = Boolean(match[1] || match[2]);
           const statedVersion = parseInt(match[3], 10);
-          // Avoid false positives on graph/k8s/AST "node 0/1/2" when neither ".js" nor "v/version" is present
-          if (!hasExplicitJsOrPrefix && statedVersion < 6) continue;
+          const preceding = sanitizedBody.slice(Math.max(0, match.index - 24), match.index);
+          if (!hasExplicitJsOrPrefix && (statedVersion < 6 || nonRuntimePrefixRe.test(preceding))) continue;
           if (statedVersion < minRequired && !flaggedVersions.has(statedVersion)) {
             flaggedVersions.add(statedVersion);
             drifts.push({
@@ -377,10 +390,12 @@ function analyzeContradictionsAndDrifts(workspaceRoot, entryVectors, allKnownSlu
 }
 
 function prepareEntriesForAudit(workspaceRoot, options = {}) {
-  const { activeEntries, shadowedEntries } = scanLayerEntries(workspaceRoot, 'all');
+  const safeOpts = (options && typeof options === 'object') ? options : {};
+  const resolvedRoot = path.resolve(workspaceRoot || process.cwd());
+  const { activeEntries, shadowedEntries } = scanLayerEntries(resolvedRoot, 'all');
   let targetEntries = activeEntries;
-  if (options.domain) {
-    const dLower = options.domain.toLowerCase();
+  if (typeof safeOpts.domain === 'string' && safeOpts.domain.trim()) {
+    const dLower = safeOpts.domain.trim().toLowerCase();
     targetEntries = activeEntries.filter(e => (e.domain || '').toLowerCase() === dLower);
   }
 
@@ -394,11 +409,11 @@ function prepareEntriesForAudit(workspaceRoot, options = {}) {
 
   const shadowedSet = new Set();
   for (const shadowed of shadowedEntries) {
-    shadowedSet.add(`${shadowed.layerKey}:${shadowed.teamSlug || ''}:${shadowed.slug.toLowerCase()}`);
+    shadowedSet.add(`${shadowed.layerKey}:${shadowed.teamSlug || ''}:${shadowed.file || ''}:${shadowed.slug.toLowerCase()}`);
   }
 
-  const cachedVectors = loadCachedVectorsMap(workspaceRoot);
-  return { targetEntries, allKnownSlugs, shadowedSet, cachedVectors };
+  const cachedVectors = loadCachedVectorsMap(resolvedRoot);
+  return { resolvedRoot, targetEntries, allKnownSlugs, shadowedSet, cachedVectors };
 }
 
 /**
@@ -406,7 +421,7 @@ function prepareEntriesForAudit(workspaceRoot, options = {}) {
  * Reuses cached SQLite vectors (including ONNX 384-d when indexed) or generates synchronous heuristic vectors.
  */
 export function detectContradictionsAndDrift(workspaceRoot = process.cwd(), options = {}) {
-  const { targetEntries, allKnownSlugs, shadowedSet, cachedVectors } = prepareEntriesForAudit(workspaceRoot, options);
+  const { resolvedRoot, targetEntries, allKnownSlugs, shadowedSet, cachedVectors } = prepareEntriesForAudit(workspaceRoot, options);
 
   const entryVectors = [];
   let hasUncached = false;
@@ -420,11 +435,12 @@ export function detectContradictionsAndDrift(workspaceRoot = process.cwd(), opti
       fm = parsed.frontmatter || {};
     } catch {}
 
+    const rawTrigger = typeof entry.rawTrigger === 'string' ? entry.rawTrigger : '';
     const cacheKey = `${entry.layerKey}:${entry.teamSlug || ''}:${entry.file}`;
     const cachedVec = cachedVectors.get(cacheKey);
     if (!cachedVec) hasUncached = true;
     const multiVec = cachedVec || generateMultiVector({
-      trigger: entry.trigger,
+      trigger: rawTrigger,
       body,
       slug: entry.slug,
       domain: entry.domain,
@@ -432,14 +448,14 @@ export function detectContradictionsAndDrift(workspaceRoot = process.cwd(), opti
       related: entry.related
     });
 
-    entryVectors.push({ entry, body, fm, multiVec });
+    entryVectors.push({ entry, body, fm, rawTrigger, multiVec });
   }
 
   if (hasUncached && entryVectors.some(ev => ev.multiVec.trigger_vector.length !== 128)) {
     for (const ev of entryVectors) {
       if (ev.multiVec.trigger_vector.length !== 128) {
         ev.multiVec = generateMultiVector({
-          trigger: ev.entry.trigger,
+          trigger: ev.rawTrigger,
           body: ev.body,
           slug: ev.entry.slug,
           domain: ev.entry.domain,
@@ -450,7 +466,7 @@ export function detectContradictionsAndDrift(workspaceRoot = process.cwd(), opti
     }
   }
 
-  return analyzeContradictionsAndDrifts(workspaceRoot, entryVectors, allKnownSlugs, shadowedSet, options);
+  return analyzeContradictionsAndDrifts(resolvedRoot, entryVectors, allKnownSlugs, shadowedSet, options);
 }
 
 /**
@@ -458,7 +474,7 @@ export function detectContradictionsAndDrift(workspaceRoot = process.cwd(), opti
  * Uses active ONNX / Heuristic embedding provider for uncached entries.
  */
 export async function detectContradictionsAndDriftAsync(workspaceRoot = process.cwd(), options = {}) {
-  const { targetEntries, allKnownSlugs, shadowedSet, cachedVectors } = prepareEntriesForAudit(workspaceRoot, options);
+  const { resolvedRoot, targetEntries, allKnownSlugs, shadowedSet, cachedVectors } = prepareEntriesForAudit(workspaceRoot, options);
   const initialConfig = getActiveEmbeddingConfig();
   const initialProvider = getEffectiveEmbeddingProviderId(initialConfig);
 
@@ -473,11 +489,12 @@ export async function detectContradictionsAndDriftAsync(workspaceRoot = process.
       fm = parsed.frontmatter || {};
     } catch {}
 
+    const rawTrigger = typeof entry.rawTrigger === 'string' ? entry.rawTrigger : '';
     const cacheKey = `${entry.layerKey}:${entry.teamSlug || ''}:${entry.file}`;
     let multiVec = cachedVectors.get(cacheKey);
     if (!multiVec) {
       const vecInput = {
-        trigger: entry.trigger,
+        trigger: rawTrigger,
         body,
         slug: entry.slug,
         domain: entry.domain,
@@ -489,7 +506,7 @@ export async function detectContradictionsAndDriftAsync(workspaceRoot = process.
         : generateMultiVector(vecInput);
     }
 
-    entryVectors.push({ entry, body, fm, multiVec });
+    entryVectors.push({ entry, body, fm, rawTrigger, multiVec });
   }
 
   const postConfig = getActiveEmbeddingConfig();
@@ -497,7 +514,7 @@ export async function detectContradictionsAndDriftAsync(workspaceRoot = process.
   if (postProvider !== initialProvider) {
     for (const ev of entryVectors) {
       const vecInput = {
-        trigger: ev.entry.trigger,
+        trigger: ev.rawTrigger,
         body: ev.body,
         slug: ev.entry.slug,
         domain: ev.entry.domain,
@@ -510,5 +527,5 @@ export async function detectContradictionsAndDriftAsync(workspaceRoot = process.
     }
   }
 
-  return analyzeContradictionsAndDrifts(workspaceRoot, entryVectors, allKnownSlugs, shadowedSet, options);
+  return analyzeContradictionsAndDrifts(resolvedRoot, entryVectors, allKnownSlugs, shadowedSet, options);
 }

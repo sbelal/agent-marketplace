@@ -40,7 +40,7 @@ export function generateKnowledgeGraphHtml(workspaceRoot = process.cwd(), option
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Knowledge Capture Graph Visualizer & Memory Studio</title>
-  <script src="https://d3js.org/d3.v7.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/d3@7.9.0/dist/d3.min.js" crossorigin="anonymous"></script>
   <style>
     :root {
       --bg: var(--background, #0f172a);
@@ -732,8 +732,14 @@ export function generateKnowledgeGraphHtml(workspaceRoot = process.cwd(), option
                   e.stopPropagation();
                   const d = el.__data__;
                   if (!d) return;
+                  const startX = e.clientX;
+                  const startY = e.clientY;
+                  let moved = false;
                   startCb(e, d);
                   const onMove = (me) => {
+                    if (!moved && Math.hypot(me.clientX - startX, me.clientY - startY) > 3) {
+                      moved = true;
+                    }
                     const svg = document.getElementById("canvas") || (el.closest ? el.closest("svg") : null);
                     const rect = svg ? svg.getBoundingClientRect() : { left: 0, top: 0 };
                     const z = (svg && svg.__zoomTransform) ? svg.__zoomTransform : { scale: 1, tx: 0, ty: 0 };
@@ -744,6 +750,14 @@ export function generateKnowledgeGraphHtml(workspaceRoot = process.cwd(), option
                   const onUp = (ue) => {
                     window.removeEventListener("mousemove", onMove);
                     window.removeEventListener("mouseup", onUp);
+                    if (moved) {
+                      const suppressClick = (ce) => {
+                        ce.stopImmediatePropagation();
+                        ce.preventDefault();
+                      };
+                      el.addEventListener("click", suppressClick, { capture: true, once: true });
+                      setTimeout(() => el.removeEventListener("click", suppressClick, { capture: true }), 50);
+                    }
                     endCb(ue, d);
                   };
                   window.addEventListener("mousemove", onMove);
@@ -764,6 +778,7 @@ export function generateKnowledgeGraphHtml(workspaceRoot = process.cwd(), option
     }
 
     const graphData = ${dataJson};
+    (function initMemoryStudio() {
     let activeNodes = [...graphData.nodes];
     let activeLinks = [...graphData.links];
     
@@ -830,7 +845,7 @@ export function generateKnowledgeGraphHtml(workspaceRoot = process.cwd(), option
       linkElements = linkElements.data(activeLinks, d => {
         const s = typeof d.source === 'object' ? (d.source.id || d.source.slug || '') : d.source;
         const t = typeof d.target === 'object' ? (d.target.id || d.target.slug || '') : d.target;
-        return s + "-" + t + "-" + d.type;
+        return s + "\\u0000" + t + "\\u0000" + (d.type || 'related');
       });
       linkElements.exit().remove();
       const linkEnter = linkElements.enter().append("line");
@@ -974,7 +989,7 @@ export function generateKnowledgeGraphHtml(workspaceRoot = process.cwd(), option
 
       document.getElementById('ins-slug').textContent = node.slug;
       document.getElementById('ins-layer').textContent = node.layer;
-      document.getElementById('edit-domain').value = node.domain;
+      document.getElementById('edit-domain').value = node.domain || 'general';
       document.getElementById('edit-type').value = validTypes.includes(node.type) ? node.type : "convention";
       document.getElementById('edit-trigger').value = node.description || "";
       document.getElementById('edit-verified').value = node.verified || "";
@@ -1111,12 +1126,16 @@ export function generateKnowledgeGraphHtml(workspaceRoot = process.cwd(), option
         return;
       }
       const nextDomain = document.getElementById('edit-domain').value.trim().toLowerCase() || 'general';
-      const nextVerified = document.getElementById('edit-verified').value.trim();
+      const nextTrigger = document.getElementById('edit-trigger').value.trim() || selectedNode.description || '';
+      const nextVerified = document.getElementById('edit-verified').value.trim() || selectedNode.verified || '';
       const parsedVer = nextVerified ? Date.parse(nextVerified) : NaN;
       selectedNode.domain = nextDomain;
       selectedNode.type = document.getElementById('edit-type').value;
-      selectedNode.description = document.getElementById('edit-trigger').value;
+      selectedNode.description = nextTrigger;
       selectedNode.verified = nextVerified;
+      document.getElementById('edit-domain').value = nextDomain;
+      document.getElementById('edit-trigger').value = nextTrigger;
+      document.getElementById('edit-verified').value = nextVerified;
       selectedNode.stale = !nextVerified || isNaN(parsedVer) || Math.floor((Date.now() - parsedVer) / 86400000) > 180;
 
       addDomainChip(nextDomain);
@@ -1303,8 +1322,10 @@ export function generateKnowledgeGraphHtml(workspaceRoot = process.cwd(), option
     function filterGraph() {
       const q = document.getElementById('search').value.toLowerCase();
       const activeChips = Array.from(document.querySelectorAll('.chip.active')).map(c => c.textContent);
+      const nodeMap = new Map(activeNodes.map(n => [n.id, n]));
 
       const matchesNode = (d) => {
+        if (!d) return false;
         const dSlug = d.slug || d.id || '';
         const matchesQuery = !q || dSlug.toLowerCase().includes(q) || (d.description && d.description.toLowerCase().includes(q));
         const matchesDomain = activeChips.length === 0 || activeChips.includes(d.domain);
@@ -1315,8 +1336,8 @@ export function generateKnowledgeGraphHtml(workspaceRoot = process.cwd(), option
       labelElements.style("opacity", d => matchesNode(d) ? 1.0 : 0.15);
 
       linkElements.style("opacity", d => {
-        const s = d.source;
-        const t = d.target;
+        const s = typeof d.source === 'object' ? d.source : (nodeMap.get(d.source) || d.source);
+        const t = typeof d.target === 'object' ? d.target : (nodeMap.get(d.target) || d.target);
         const sSlug = typeof s === 'object' ? (s.slug || s.id || '') : String(s || '');
         const sDesc = typeof s === 'object' ? (s.description || '') : '';
         const sDomain = typeof s === 'object' ? (s.domain || '') : '';
@@ -1330,6 +1351,7 @@ export function generateKnowledgeGraphHtml(workspaceRoot = process.cwd(), option
     }
 
     document.getElementById('search').oninput = filterGraph;
+    })();
   </script>
 </body>
 </html>`;

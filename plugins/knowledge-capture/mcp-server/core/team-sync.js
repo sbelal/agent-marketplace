@@ -53,18 +53,37 @@ function excludeSubdirInLegacyRootGit(teamBaseDir, rawSlug) {
   } catch {}
 }
 
+function isRelativeOutside(rel) {
+  return !rel || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel);
+}
+
+function resolveNearestExistingRealpath(targetPath) {
+  let cursor = path.resolve(targetPath);
+  const trailing = [];
+  while (!fs.existsSync(cursor)) {
+    const parent = path.dirname(cursor);
+    if (parent === cursor) break;
+    trailing.unshift(path.basename(cursor));
+    cursor = parent;
+  }
+  if (!fs.existsSync(cursor)) return path.resolve(targetPath);
+  return path.join(fs.realpathSync(cursor), ...trailing);
+}
+
 function assertContainment(targetPath, rootDir, label = 'path') {
   const resolvedRoot = path.resolve(rootDir);
   const resolvedTarget = path.resolve(targetPath);
   const rel = path.relative(resolvedRoot, resolvedTarget);
-  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+  if (isRelativeOutside(rel)) {
     throw new Error(`Security error: ${label} "${targetPath}" must resolve inside "${resolvedRoot}".`);
   }
-  if (fs.existsSync(resolvedRoot) && fs.existsSync(resolvedTarget)) {
+  if (fs.existsSync(resolvedRoot)) {
     const realRoot = fs.realpathSync(resolvedRoot);
-    const realTarget = fs.realpathSync(resolvedTarget);
+    const realTarget = fs.existsSync(resolvedTarget)
+      ? fs.realpathSync(resolvedTarget)
+      : resolveNearestExistingRealpath(resolvedTarget);
     const realRel = path.relative(realRoot, realTarget);
-    if (!realRel || realRel.startsWith('..') || path.isAbsolute(realRel)) {
+    if (isRelativeOutside(realRel)) {
       throw new Error(`Security error: ${label} symlink resolves outside "${realRoot}".`);
     }
   }
@@ -84,7 +103,10 @@ export function getTeamRepositories(workspaceRoot = process.cwd()) {
   for (const repo of settings.teamRepos) {
     const s = repo && typeof repo.slug === 'string' ? repo.slug.trim() : '';
     if (s && /^[a-z0-9_-]+$/i.test(s)) {
-      configuredSubDirs.push(path.resolve(teamBaseDir, s));
+      const { usesLegacyRoot } = resolveLegacyRootDir(teamBaseDir, repo);
+      if (!usesLegacyRoot) {
+        configuredSubDirs.push(path.resolve(teamBaseDir, s));
+      }
     }
   }
 
@@ -164,9 +186,9 @@ export function addTeamRepository(arg1 = process.cwd(), arg2 = undefined, arg3 =
 
   if (typeof arg1 === 'string' && typeof arg2 === 'object' && arg2 !== null) {
     workspaceRoot = arg1;
-    options = arg2;
+    options = { ...arg2 };
   } else if (typeof arg1 === 'object' && arg1 !== null) {
-    options = arg1;
+    options = { ...arg1 };
     if (typeof arg2 === 'string') workspaceRoot = arg2;
   } else if (typeof arg1 === 'string') {
     const trimmedArg1 = arg1.trim();
@@ -215,17 +237,24 @@ export function addTeamRepository(arg1 = process.cwd(), arg2 = undefined, arg3 =
   const paths = resolveStoragePaths(workspaceRoot);
   const settings = getSettings(paths.baseDir);
   const teamBaseDir = paths.teamDir;
-  const targetDir = assertContainment(path.join(teamBaseDir, rawSlug), teamBaseDir, 'team directory');
+  const existingIdx = settings.teamRepos.findIndex(r => r && r.slug && r.slug.toLowerCase() === rawSlug);
+  const existingRecord = existingIdx >= 0 ? settings.teamRepos[existingIdx] : null;
+  const legacyInfo = existingRecord ? resolveLegacyRootDir(teamBaseDir, existingRecord) : { usesLegacyRoot: false };
+  const targetDir = legacyInfo.usesLegacyRoot
+    ? path.resolve(teamBaseDir)
+    : assertContainment(path.join(teamBaseDir, rawSlug), teamBaseDir, 'team directory');
 
   if (!fs.existsSync(targetDir)) {
     fs.mkdirSync(targetDir, { recursive: true });
   }
-  excludeSubdirInLegacyRootGit(teamBaseDir, rawSlug);
+  if (!legacyInfo.usesLegacyRoot) {
+    excludeSubdirInLegacyRootGit(teamBaseDir, rawSlug);
+  }
 
-  const name = options.name || rawSlug;
+  const name = options.name || existingRecord?.name || rawSlug;
   const active = options.active !== false;
   const gitEnv = getGitExecEnv();
-  let cloned = true;
+  let cloned = false;
   let cloneWarning = null;
 
   // Clone or init git if url provided
@@ -239,6 +268,7 @@ export function addTeamRepository(arg1 = process.cwd(), arg2 = undefined, arg3 =
           env: gitEnv,
           stdio: ['ignore', 'ignore', 'pipe']
         });
+        cloned = true;
       } catch (err) {
         cloned = false;
         cloneWarning = err.stderr?.toString('utf8').trim() || err.message;
@@ -256,16 +286,45 @@ export function addTeamRepository(arg1 = process.cwd(), arg2 = undefined, arg3 =
           execFileSync('git', ['remote', 'add', '--', 'origin', url], { cwd: targetDir, env: gitEnv, stdio: 'ignore' });
         } catch {}
       }
+      let hasCommits = false;
+      try {
+        execFileSync('git', ['rev-parse', '--verify', '--quiet', 'HEAD'], { cwd: targetDir, env: gitEnv, stdio: 'ignore' });
+        hasCommits = true;
+      } catch {}
+      if (hasCommits) {
+        cloned = true;
+      } else {
+        try {
+          execFileSync('git', ['pull', '--ff-only', 'origin', 'main'], {
+            cwd: targetDir,
+            timeout: 10000,
+            env: gitEnv,
+            stdio: ['ignore', 'ignore', 'pipe']
+          });
+          cloned = true;
+        } catch (err) {
+          cloned = false;
+          cloneWarning = err.stderr?.toString('utf8').trim() || err.message;
+        }
+      }
     }
   }
 
   // Update settings.json
-  const existingIdx = settings.teamRepos.findIndex(r => r && r.slug && r.slug.toLowerCase() === rawSlug);
-  const record = { slug: rawSlug, name, url, active };
+  const record = {
+    slug: rawSlug,
+    name,
+    url,
+    active,
+    ...(legacyInfo.usesLegacyRoot ? { _legacyRoot: true } : {})
+  };
   if (existingIdx >= 0) {
     settings.teamRepos[existingIdx] = record;
   } else {
     settings.teamRepos.push(record);
+  }
+  if (legacyInfo.usesLegacyRoot) {
+    settings.teamRepoUrl = url;
   }
 
   saveSettings(settings, paths.baseDir);
@@ -456,6 +515,14 @@ export function syncTeamRepositories(arg1 = process.cwd(), arg2 = {}) {
         ok: false,
         success: false,
         error: `Team repository '${options.slug}' is not active.`,
+        synced: []
+      };
+    }
+    if (!matched.isGit || !matched.url) {
+      return {
+        ok: false,
+        success: false,
+        error: `Team repository '${options.slug}' is not configured with a Git remote.`,
         synced: []
       };
     }
@@ -683,12 +750,17 @@ export function resolveTeamConflict(workspaceRoot = process.cwd(), options = {})
 
   const isSafePrivateMemoryFile = (candidatePath) => {
     try {
-      const rel = path.relative(path.resolve(paths.privateDir), path.resolve(candidatePath));
+      const lstat = fs.lstatSync(candidatePath);
+      if (!lstat.isFile() || lstat.isSymbolicLink()) return false;
+      const realRoot = fs.realpathSync(paths.privateDir);
+      const realCandidate = fs.realpathSync(candidatePath);
+      const rel = path.relative(realRoot, realCandidate);
+      if (isRelativeOutside(rel)) return false;
       const segments = rel.split(/[\\/]/);
       if (segments.includes('.git')) return false;
-      if (!/\.md$/i.test(candidatePath)) return false;
-      if (stripMdExt(candidatePath).toUpperCase() === 'README') return false;
-      return fs.statSync(candidatePath).isFile();
+      if (!/\.md$/i.test(realCandidate)) return false;
+      if (stripMdExt(realCandidate).toUpperCase() === 'README') return false;
+      return true;
     } catch {
       return false;
     }
@@ -705,27 +777,29 @@ export function resolveTeamConflict(workspaceRoot = process.cwd(), options = {})
     return fallbackSlug;
   };
 
-  // 1. Explicit privatePath (always enforce containment + memory-file checks first)
+  // 1. Explicit privatePath (always enforce containment + memory-file checks; never silently fall through)
   if (options.privatePath) {
     const safePrivatePath = assertContainment(options.privatePath, paths.privateDir, 'privatePath');
-    if (fs.existsSync(safePrivatePath)) {
-      if (!isSafePrivateMemoryFile(safePrivatePath)) {
-        throw new Error(`Invalid privatePath: "${options.privatePath}" must be a regular markdown memory file inside private storage.`);
-      }
-      privateFile = safePrivatePath;
-      resolvedPrivateSlug = readResolvedSlugFromFile(privateFile, stripMdExt(privateFile));
+    if (!fs.existsSync(safePrivatePath)) {
+      throw new Error(`Explicit privatePath not found: ${safePrivatePath}`);
     }
+    if (!isSafePrivateMemoryFile(safePrivatePath)) {
+      throw new Error(`Invalid privatePath: "${options.privatePath}" must be a regular markdown memory file inside private storage.`);
+    }
+    privateFile = safePrivatePath;
+    resolvedPrivateSlug = readResolvedSlugFromFile(privateFile, stripMdExt(privateFile));
   }
 
-  // 2. Explicit privateSlug (supports subdirectories via LayerProvider)
+  // 2. Explicit privateSlug (supports subdirectories via LayerProvider; never silently fall through)
   if (!privateFile && options.privateSlug) {
     const cleanPriv = validateSafeSlug(options.privateSlug, 'privateSlug');
     const lp = createLayerProvider(workspaceRoot);
     const privMatch = lp.findMemoryFile(cleanPriv, 'private');
-    if (privMatch && fs.existsSync(privMatch.path) && isSafePrivateMemoryFile(privMatch.path)) {
-      privateFile = privMatch.path;
-      resolvedPrivateSlug = privMatch.slug || cleanPriv;
+    if (!privMatch || !fs.existsSync(privMatch.path) || !isSafePrivateMemoryFile(privMatch.path)) {
+      throw new Error(`Explicit privateSlug '${options.privateSlug}' was not found in private storage.`);
     }
+    privateFile = privMatch.path;
+    resolvedPrivateSlug = privMatch.slug || cleanPriv;
   }
 
   // 3. Direct flat private/<cleanSlug>.md
@@ -799,7 +873,10 @@ export function resolveTeamConflict(workspaceRoot = process.cwd(), options = {})
     fs.unlinkSync(privateFile);
     let cleanedReferences = 0;
     if (resolvedPrivateSlug.toLowerCase() !== cleanSlug.toLowerCase()) {
-      cleanedReferences = cleanDanglingReferences(workspaceRoot, resolvedPrivateSlug, { scopeLayer: 'private' });
+      const lp = createLayerProvider(workspaceRoot);
+      if (!lp.findMemoryFile(resolvedPrivateSlug, 'all')) {
+        cleanedReferences = cleanDanglingReferences(workspaceRoot, resolvedPrivateSlug, { scopeLayer: 'private' });
+      }
     }
     return {
       ok: true,
@@ -829,8 +906,8 @@ export function resolveTeamConflict(workspaceRoot = process.cwd(), options = {})
   }
 
   if (resolution === 'merge_both') {
-    if (!mergedContent) {
-      throw new Error('mergedContent is required when resolution is "merge_both".');
+    if (!mergedContent || typeof mergedContent !== 'string') {
+      throw new Error('mergedContent (non-empty string) is required when resolution is "merge_both".');
     }
     const raw = fs.readFileSync(privateFile, 'utf8');
     const parsed = parseYamlFrontmatter(raw);
@@ -848,10 +925,22 @@ export function resolveTeamConflict(workspaceRoot = process.cwd(), options = {})
     if (contentFm.description) delete contentFm.trigger;
     if (contentFm.name) delete contentFm.slug;
 
+    const safeMergedFm = (mergedFrontmatter && typeof mergedFrontmatter === 'object' && !Array.isArray(mergedFrontmatter))
+      ? { ...mergedFrontmatter }
+      : {};
+    if (safeMergedFm.trigger !== undefined && safeMergedFm.description === undefined) {
+      safeMergedFm.description = safeMergedFm.trigger;
+    }
+    if (safeMergedFm.slug !== undefined && safeMergedFm.name === undefined) {
+      safeMergedFm.name = safeMergedFm.slug;
+    }
+    delete safeMergedFm.trigger;
+    delete safeMergedFm.slug;
+
     const fm = {
       ...baseFm,
       ...contentFm,
-      ...(mergedFrontmatter || {}),
+      ...safeMergedFm,
       verified: new Date().toISOString().slice(0, 10)
     };
     if (typeof fm.domain === 'string' && fm.domain.trim()) {

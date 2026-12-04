@@ -94,7 +94,11 @@ export function setupEnvironment(options = {}) {
     }
   }
   if (options.embeddingEngine !== undefined) {
-    settings.embeddingEngine = options.embeddingEngine.toLowerCase().trim() === 'heuristic' ? 'heuristic' : 'onnx';
+    const rawEngine = String(options.embeddingEngine || '').toLowerCase().trim();
+    if (rawEngine !== 'onnx' && rawEngine !== 'heuristic') {
+      throw new Error(`Invalid embeddingEngine "${options.embeddingEngine}". Expected 'onnx' or 'heuristic'.`);
+    }
+    settings.embeddingEngine = rawEngine;
   }
 
   // Multi-Team Repositories by Slug (Explicit or Auto-Derived from URL)
@@ -134,21 +138,45 @@ export function setupEnvironment(options = {}) {
     }
   }
 
+  const ensureLegacyDefaultMaterialized = (slug) => {
+    if (slug === 'default' && settings.teamRepos.length === 0 && settings.teamRepoUrl) {
+      settings.teamRepos.push({
+        slug: 'default',
+        url: settings.teamRepoUrl,
+        active: true,
+        name: 'Default Team',
+        _legacyRoot: true
+      });
+    }
+  };
+
   if (options.activateTeamSlug) {
-    const slug = options.activateTeamSlug.trim().toLowerCase();
+    const slug = String(options.activateTeamSlug).trim().toLowerCase();
+    ensureLegacyDefaultMaterialized(slug);
     const r = settings.teamRepos.find(item => item && item.slug && item.slug.toLowerCase() === slug);
-    if (r) r.active = true;
+    if (!r) {
+      throw new Error(`Team repository '${options.activateTeamSlug}' was not found in settings.`);
+    }
+    r.active = true;
   }
 
   if (options.deactivateTeamSlug) {
-    const slug = options.deactivateTeamSlug.trim().toLowerCase();
+    const slug = String(options.deactivateTeamSlug).trim().toLowerCase();
+    ensureLegacyDefaultMaterialized(slug);
     const r = settings.teamRepos.find(item => item && item.slug && item.slug.toLowerCase() === slug);
-    if (r) r.active = false;
+    if (!r) {
+      throw new Error(`Team repository '${options.deactivateTeamSlug}' was not found in settings.`);
+    }
+    r.active = false;
   }
 
   if (options.removeTeamSlug) {
-    const slug = options.removeTeamSlug.trim().toLowerCase();
+    const slug = String(options.removeTeamSlug).trim().toLowerCase();
+    ensureLegacyDefaultMaterialized(slug);
     const removed = settings.teamRepos.find(item => item && item.slug && item.slug.toLowerCase() === slug);
+    if (!removed && !(slug === 'default' && settings.teamRepoUrl)) {
+      throw new Error(`Team repository '${options.removeTeamSlug}' was not found in settings.`);
+    }
     settings.teamRepos = settings.teamRepos.filter(item => !item || !item.slug || item.slug.toLowerCase() !== slug);
     if (
       slug === 'default' ||
@@ -173,7 +201,9 @@ export function setupEnvironment(options = {}) {
         }
         execFileSync('npm', ['install', '--no-audit', '--no-fund', '@xenova/transformers'], {
           cwd: mcpServerDir,
-          stdio: options.silent ? 'ignore' : 'inherit'
+          stdio: options.silent ? 'ignore' : 'inherit',
+          shell: process.platform === 'win32',
+          timeout: 120000
         });
       }
     } catch (err) {
@@ -245,7 +275,6 @@ export function setupEnvironment(options = {}) {
   // Initialize Team Git repositories if configured
   if (Array.isArray(settings.teamRepos) && settings.teamRepos.length > 0) {
     const resolvedTeamRoot = path.resolve(teamDir);
-    const hasLegacyRootGit = fs.existsSync(path.join(resolvedTeamRoot, '.git'));
     for (const repo of settings.teamRepos) {
       if (repo && repo.slug && repo.url && repo.active !== false) {
         const safeSlug = assertSafeSlug(repo.slug);
@@ -255,8 +284,8 @@ export function setupEnvironment(options = {}) {
           continue;
         }
         const rel = path.relative(resolvedTeamRoot, repoTargetDir);
-        if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
-          if (hasLegacyRootGit) {
+        if (rel && rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel)) {
+          if (fs.existsSync(path.join(resolvedTeamRoot, '.git'))) {
             try {
               const excludePath = path.join(resolvedTeamRoot, '.git', 'info', 'exclude');
               fs.mkdirSync(path.dirname(excludePath), { recursive: true });
@@ -343,6 +372,7 @@ async function runInteractiveWizard() {
       const url = (await promptQuestion(rl, '> ')).trim();
       if (!url) {
         console.log('\x1b[33mNo URL entered. Defaulting to Local Machine Only.\x1b[0m');
+        options.privateRepoUrl = '';
         break;
       }
 
@@ -359,11 +389,13 @@ async function runInteractiveWizard() {
         const retry = (await promptQuestion(rl, '  Retry entering URL? (y/n, default: y): ')).trim().toLowerCase();
         if (retry === 'n') {
           console.log('\x1b[33mContinuing with Local Machine Only.\x1b[0m');
+          options.privateRepoUrl = '';
           break;
         }
       }
     }
   } else {
+    options.privateRepoUrl = '';
     console.log('\x1b[90mPrivate memory configured for local storage only.\x1b[0m');
   }
 

@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
-import { resolveStoragePaths, getGitExecEnv } from '../mcp-server/core/storage-paths.js';
+import { resolveStoragePaths, getGitExecEnv, resolveLegacyRootDir } from '../mcp-server/core/storage-paths.js';
 import { parsePorcelainZ, filterDirtyEntriesForSubdirs } from '../mcp-server/core/memory-store.js';
 
 /**
@@ -60,10 +60,14 @@ export function pullSingleRepo(repoDir, label, repoUrl, options = {}) {
   const gitEnv = getGitExecEnv();
 
   if (!fs.existsSync(path.join(repoDir, '.git'))) {
+    if (fs.existsSync(repoDir) && fs.readdirSync(repoDir).length > 0) {
+      console.error(`Error pulling ${label}: '${repoDir}' already exists with local files and is not a Git repository. Move/back up existing files or run /kc-init first.`);
+      return 1;
+    }
     console.log(`${label} clone not found. Initializing clone from ${cleanUrl}...`);
     try {
       fs.mkdirSync(path.dirname(repoDir), { recursive: true });
-      execFileSync('git', ['clone', '--', cleanUrl, repoDir], { stdio: 'inherit', env: gitEnv });
+      execFileSync('git', ['clone', '--', cleanUrl, repoDir], { stdio: 'inherit', timeout: 30000, env: gitEnv });
       console.log(`${label} cloned successfully.`);
       return 0;
     } catch (err) {
@@ -129,20 +133,21 @@ export function pullSingleRepo(repoDir, label, repoUrl, options = {}) {
       });
       hasUpstream = true;
     } catch {}
-    if (!hasUpstream) {
-      try {
-        execFileSync('git', ['branch', `--set-upstream-to=origin/${branch}`, branch], { cwd: repoDir, stdio: 'ignore', env: gitEnv });
-      } catch {}
-    }
 
-    console.log(`Executing git pull --ff-only on branch '${branch}'...`);
-    const out = execFileSync('git', ['pull', '--ff-only'], {
+    const pullArgs = hasUpstream ? ['pull', '--ff-only'] : ['pull', '--ff-only', 'origin', branch];
+    console.log(`Executing git ${pullArgs.join(' ')} on branch '${branch}'...`);
+    const out = execFileSync('git', pullArgs, {
       cwd: repoDir,
       encoding: 'utf8',
       timeout: 15000,
       env: gitEnv,
       stdio: ['ignore', 'pipe', 'pipe']
     });
+    if (!hasUpstream) {
+      try {
+        execFileSync('git', ['branch', `--set-upstream-to=origin/${branch}`, branch], { cwd: repoDir, stdio: 'ignore', env: gitEnv });
+      } catch {}
+    }
     console.log(out.trim());
     return 0;
   } catch (err) {
@@ -157,10 +162,25 @@ function main() {
   const rawArgs = process.argv.slice(2);
   for (let i = 0; i < rawArgs.length; i++) {
     const a = rawArgs[i];
-    if ((a === '--workspace' || a === '-w') && i + 1 < rawArgs.length) {
+    if (a === '--help' || a === '-h') {
+      console.log('Usage: node bin/pull.js [team|private|all|<team-slug>] [--workspace <path>]');
+      process.exit(0);
+    } else if (a === '--workspace' || a === '-w') {
+      if (i + 1 >= rawArgs.length || !rawArgs[i + 1] || rawArgs[i + 1].startsWith('-')) {
+        console.error(`Error: Missing path value for ${a}.`);
+        process.exit(1);
+      }
       workspaceRoot = path.resolve(rawArgs[++i]);
-    } else if (a.startsWith('--workspace=')) {
-      workspaceRoot = path.resolve(a.slice('--workspace='.length));
+    } else if (a.startsWith('--workspace=') || a.startsWith('-w=')) {
+      const val = a.slice(a.indexOf('=') + 1);
+      if (!val) {
+        console.error(`Error: Missing path value for ${a}.`);
+        process.exit(1);
+      }
+      workspaceRoot = path.resolve(val);
+    } else if (a.startsWith('-')) {
+      console.error(`Error: Unknown flag '${a}'.`);
+      process.exit(1);
     } else {
       posArgs.push(a);
     }
@@ -182,29 +202,33 @@ function main() {
     if (specificSlug) {
       const targets = (paths.activeTeamDirs || []).filter(t => t.slug.toLowerCase() === specificSlug.toLowerCase());
       if (targets.length === 0) {
-        const inactiveRepo = (settings.teamRepos || []).find(r => r.slug.toLowerCase() === specificSlug.toLowerCase());
+        const inactiveRepo = (settings.teamRepos || []).find(
+          r => r && typeof r.slug === 'string' && r.slug.toLowerCase() === specificSlug.toLowerCase()
+        );
         if (inactiveRepo) {
-          if (inactiveRepo._legacyRoot && !fs.existsSync(path.join(paths.teamDir, inactiveRepo.slug))) {
-            const legacyExcludeDirs = (settings.teamRepos || [])
-              .filter(r => r && r.slug && !r._legacyRoot && r.slug.toLowerCase() !== 'default')
-              .map(r => path.join(paths.teamDir, r.slug));
-            console.log(`Notice: Team repository '${specificSlug}' is configured (legacy root) and currently inactive in settings. Pulling updates...`);
-            const res = pullSingleRepo(paths.teamDir, `Team Memory [${inactiveRepo.slug}]`, inactiveRepo.url, { excludeDirs: legacyExcludeDirs });
-            if (res !== 0) exitCode = res;
-          } else if (!/^[a-z0-9_-]+$/i.test(inactiveRepo.slug)) {
+          if (!/^[a-z0-9_-]+$/i.test(inactiveRepo.slug)) {
             console.error(`Error: Invalid team repository slug '${inactiveRepo.slug}'.`);
             exitCode = 1;
           } else {
-            const resolvedTeamRoot = path.resolve(paths.teamDir);
-            const inactiveDir = path.resolve(resolvedTeamRoot, inactiveRepo.slug);
-            const rel = path.relative(resolvedTeamRoot, inactiveDir);
-            if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
-              console.error(`Error: Team repository path '${inactiveDir}' escapes team directory.`);
-              exitCode = 1;
-            } else {
-              console.log(`Notice: Team repository '${specificSlug}' is configured but currently inactive in settings. Pulling updates...`);
-              const res = pullSingleRepo(inactiveDir, `Team Memory [${inactiveRepo.slug}]`, inactiveRepo.url);
+            const { dir: inactiveDir, usesLegacyRoot } = resolveLegacyRootDir(paths.teamDir, inactiveRepo);
+            if (usesLegacyRoot) {
+              const legacyExcludeDirs = (settings.teamRepos || [])
+                .filter(r => r && typeof r.slug === 'string' && !resolveLegacyRootDir(paths.teamDir, r).usesLegacyRoot)
+                .map(r => path.join(paths.teamDir, r.slug));
+              console.log(`Notice: Team repository '${specificSlug}' is configured (legacy root) and currently inactive in settings. Pulling updates...`);
+              const res = pullSingleRepo(paths.teamDir, `Team Memory [${inactiveRepo.slug}]`, inactiveRepo.url, { excludeDirs: legacyExcludeDirs });
               if (res !== 0) exitCode = res;
+            } else {
+              const resolvedTeamRoot = path.resolve(paths.teamDir);
+              const rel = path.relative(resolvedTeamRoot, path.resolve(inactiveDir));
+              if (!rel || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
+                console.error(`Error: Team repository path '${inactiveDir}' escapes team directory.`);
+                exitCode = 1;
+              } else {
+                console.log(`Notice: Team repository '${specificSlug}' is configured but currently inactive in settings. Pulling updates...`);
+                const res = pullSingleRepo(inactiveDir, `Team Memory [${inactiveRepo.slug}]`, inactiveRepo.url);
+                if (res !== 0) exitCode = res;
+              }
             }
           }
         } else {

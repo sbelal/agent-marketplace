@@ -6,27 +6,66 @@ import { parseYamlFrontmatter, serializeYamlFrontmatter } from '../core/yaml-par
 import { findMarkdownFiles } from '../retrieval/shadow-resolver.js';
 import { atomicWriteFileSync, parsePorcelainZ, filterDirtyEntriesForSubdirs } from '../core/memory-store.js';
 
+const MAX_ADR_BYTES = 2 * 1024 * 1024;
+const ALLOWED_ADR_EXTENSIONS = new Set(['.md', '.markdown', '.txt']);
+
+function extractHeadingTitle(markdown, fallback) {
+  if (!markdown || typeof markdown !== 'string') return fallback;
+  const withoutFences = markdown.replace(/```[\s\S]*?```/g, '');
+  const titleMatch = withoutFences.match(/^\s*#\s+(.+)$/m);
+  return titleMatch ? titleMatch[1].trim() : fallback;
+}
+
 /**
  * Ingests an Architectural Decision Record (ADR) file cleanly into memory.
  */
 export function ingestTeamAdr(workspaceRoot, adrFilePath, options = {}) {
+  const safeOpts = (options && typeof options === 'object') ? options : {};
   if (!adrFilePath || typeof adrFilePath !== 'string' || !adrFilePath.trim()) {
     throw new Error('A valid ADR file path is required.');
   }
+  const resolvedWorkspace = path.resolve(workspaceRoot || process.cwd());
   const resolvedAdrPath = path.isAbsolute(adrFilePath)
-    ? adrFilePath
-    : path.resolve(workspaceRoot || process.cwd(), adrFilePath);
+    ? path.resolve(adrFilePath)
+    : path.resolve(resolvedWorkspace, adrFilePath);
+
+  if (safeOpts.allowExternalPath !== true) {
+    const rel = path.relative(resolvedWorkspace, resolvedAdrPath);
+    if (!rel || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
+      throw new Error(`Security error: ADR path "${adrFilePath}" must resolve inside workspace "${resolvedWorkspace}".`);
+    }
+  }
+
   if (!fs.existsSync(resolvedAdrPath)) {
     throw new Error(`ADR file not found at ${resolvedAdrPath}`);
   }
-  if (!fs.statSync(resolvedAdrPath).isFile()) {
+  const stat = fs.statSync(resolvedAdrPath);
+  if (!stat.isFile()) {
     throw new Error(`ADR path is not a regular file: ${resolvedAdrPath}`);
   }
+  if (safeOpts.allowExternalPath !== true && fs.existsSync(resolvedWorkspace)) {
+    const realWs = fs.realpathSync(resolvedWorkspace);
+    const realAdr = fs.realpathSync(resolvedAdrPath);
+    const realRel = path.relative(realWs, realAdr);
+    if (!realRel || realRel === '..' || realRel.startsWith('..' + path.sep) || path.isAbsolute(realRel)) {
+      throw new Error(`Security error: ADR symlink resolves outside workspace "${realWs}".`);
+    }
+  }
+  const ext = path.extname(resolvedAdrPath).toLowerCase();
+  if (!ALLOWED_ADR_EXTENSIONS.has(ext)) {
+    throw new Error(`Unsupported ADR file extension "${ext || '(none)'}". Expected .md, .markdown, or .txt.`);
+  }
+  if (stat.size > MAX_ADR_BYTES) {
+    throw new Error(`ADR file exceeds maximum allowed size of ${MAX_ADR_BYTES} bytes.`);
+  }
 
-  const targetLayer = String(options.targetLayer || 'workspace').trim().toLowerCase();
+  const targetLayer = String(safeOpts.targetLayer || 'workspace').trim().toLowerCase();
+  if (targetLayer === 'team/') {
+    throw new Error('Invalid targetLayer "team/". Specify a team repository slug after "team/".');
+  }
   const isTeamLayer = targetLayer === 'team' || targetLayer.startsWith('team/');
   if (targetLayer !== 'workspace' && targetLayer !== 'private' && !isTeamLayer) {
-    throw new Error(`Invalid targetLayer "${options.targetLayer}". Expected 'workspace', 'private', 'team', or 'team/<slug>'.`);
+    throw new Error(`Invalid targetLayer "${safeOpts.targetLayer}". Expected 'workspace', 'private', 'team', or 'team/<slug>'.`);
   }
   const rawContent = fs.readFileSync(resolvedAdrPath, 'utf8');
   const parsedAdr = rawContent.trimStart().startsWith('---')
@@ -37,13 +76,16 @@ export function ingestTeamAdr(workspaceRoot, adrFilePath, options = {}) {
   let slug = `adr-${baseName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`.replace(/--+/g, '-').replace(/^-|-$/g, '') || 'adr-entry';
   if (slug === 'adr') slug = 'adr-entry';
 
-  const paths = resolveStoragePaths(workspaceRoot);
+  const paths = resolveStoragePaths(resolvedWorkspace);
   let targetDir = paths.workspaceDir;
   let matchedRepo = null;
   if (targetLayer === 'private') {
     targetDir = paths.privateDir;
   } else if (isTeamLayer) {
-    const specifiedSlug = options.teamSlug || (targetLayer.startsWith('team/') ? targetLayer.slice(5) : null);
+    const specifiedSlug = safeOpts.teamSlug || (targetLayer.startsWith('team/') ? targetLayer.slice(5).trim() : null);
+    if (targetLayer.startsWith('team/') && !specifiedSlug) {
+      throw new Error('Invalid targetLayer: team repository slug cannot be empty.');
+    }
     if (paths.activeTeamDirs && paths.activeTeamDirs.length > 0) {
       matchedRepo = specifiedSlug
         ? paths.activeTeamDirs.find(r => r.slug.toLowerCase() === specifiedSlug.toLowerCase())
@@ -61,12 +103,15 @@ export function ingestTeamAdr(workspaceRoot, adrFilePath, options = {}) {
     }
   }
 
+  if (isTeamLayer && !fs.existsSync(path.join(targetDir, '.git'))) {
+    throw new Error(`Team repository at '${targetDir}' is not initialized with Git. Run /kc-init first.`);
+  }
+
   if (!fs.existsSync(targetDir)) {
     fs.mkdirSync(targetDir, { recursive: true });
   }
 
-  const titleMatch = content.match(/^#\s+(.+)$/m);
-  const title = titleMatch ? titleMatch[1].trim() : `ADR: ${baseName}`;
+  const title = extractHeadingTitle(content, `ADR: ${baseName}`);
 
   const frontmatter = {
     name: slug,
@@ -81,7 +126,7 @@ export function ingestTeamAdr(workspaceRoot, adrFilePath, options = {}) {
   const targetFile = path.join(targetDir, `${slug}.md`);
 
   let branchName = null;
-  if ((targetLayer === 'team' || targetLayer.startsWith('team/')) && fs.existsSync(path.join(targetDir, '.git'))) {
+  if (isTeamLayer) {
     const gitEnv = getGitExecEnv();
     const dirtyRaw = execFileSync('git', ['status', '--porcelain', '-z'], {
       cwd: targetDir,
@@ -141,6 +186,25 @@ export function ingestTeamAdr(workspaceRoot, adrFilePath, options = {}) {
         }
       } catch {}
     }
+    if (!baseBranch && hasCommits) {
+      try {
+        const localBranches = execFileSync('git', ['for-each-ref', '--format=%(refname:short)', 'refs/heads'], {
+          cwd: targetDir,
+          env: gitEnv,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore']
+        })
+          .split(/\r?\n/)
+          .map(b => b.trim())
+          .filter(b => b && !b.startsWith('promote/') && !b.startsWith('adr/'));
+        if (localBranches.length > 0) {
+          baseBranch = localBranches[0];
+        }
+      } catch {}
+    }
+    if (hasCommits && !baseBranch) {
+      throw new Error(`Could not determine a non-promotion base branch for team repository at '${targetDir}'. Checkout the default branch before ingesting ADR.`);
+    }
 
     if (hasCommits && baseBranch) {
       execFileSync('git', ['checkout', baseBranch], { cwd: targetDir, env: gitEnv, stdio: 'ignore' });
@@ -195,10 +259,15 @@ export function bootstrapRepoMemories(workspaceRoot = process.cwd()) {
         if (base.toUpperCase() === 'README' || base.startsWith('template')) continue;
         try {
           const content = fs.readFileSync(f, 'utf8');
-          const titleMatch = content.match(/^#\s+(.+)$/m);
-          const title = titleMatch ? titleMatch[1].trim() : `ADR: ${base}`;
-          const slug = `adr-${base.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`.replace(/--+/g, '-').replace(/^-|-$/g, '') || 'adr-entry';
-          const normalizedSlug = slug === 'adr' ? 'adr-entry' : slug;
+          const title = extractHeadingTitle(content, `ADR: ${base}`);
+          const rawSlug = `adr-${base.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`.replace(/--+/g, '-').replace(/^-|-$/g, '') || 'adr-entry';
+          let normalizedSlug = rawSlug === 'adr' ? 'adr-entry' : rawSlug;
+          if (seenSlugs.has(normalizedSlug)) {
+            const relParent = path.relative(fullDir, path.dirname(f)).replace(/[\\/]+/g, '-').toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-|-$/g, '');
+            if (relParent) {
+              normalizedSlug = `adr-${relParent}-${base.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`.replace(/--+/g, '-').replace(/^-|-$/g, '');
+            }
+          }
           addCandidate({
             slug: normalizedSlug,
             title,

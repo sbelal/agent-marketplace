@@ -259,7 +259,7 @@ description: Lower tier private rule that should be shadowed
 
   const htmlCanvas = generateKnowledgeGraphHtml(ws1Root);
   assert.ok(htmlCanvas.includes('<!DOCTYPE html>'), 'Graph HTML generator must output valid document');
-  assert.ok(htmlCanvas.includes('d3.v7.min.js'), 'Must embed D3 script reference');
+  assert.ok(htmlCanvas.includes('d3@7.9.0/dist/d3.min.js'), 'Must embed pinned D3 v7 script reference');
   assert.ok(htmlCanvas.includes('Memory Studio'), 'HTML canvas must include Memory Studio');
   assert.ok(htmlCanvas.includes('btn-connect-mode'), 'Must include Connect Mode button');
   assert.ok(htmlCanvas.includes('btn-export-patch'), 'Must include Export Patch button');
@@ -2195,7 +2195,9 @@ Only exists in hidden team repo.
   const syncDeactivated = syncMemoryLayer(isoWs, { layer: 'team' });
   assert.equal(syncDeactivated.team.status, 'no-active-team-repos', 'syncMemoryLayer must not fall back to root teamDir when all teamRepos are inactive');
 
-  const adrTmpFile = path.join(tempRoot, 'adr-test.md');
+  const adrTmpDir = path.join(isoWs, 'docs');
+  fs.mkdirSync(adrTmpDir, { recursive: true });
+  const adrTmpFile = path.join(adrTmpDir, 'adr-test.md');
   fs.writeFileSync(adrTmpFile, '# ADR 999: Test Decision\nUse strict boundaries.\n', 'utf8');
   assert.throws(
     () => ingestTeamAdr(isoWs, adrTmpFile, { targetLayer: 'team' }),
@@ -4322,7 +4324,9 @@ related: [keep-target-53]
       assert.ok(prefCand55, 'Sentinel must extract Claude Code content block array preference');
       assert.equal(prefCand55.suggested_body.includes('"}]'), false, 'Extracted content block text must not leak JSON syntax');
 
-      const adrWithFm55 = path.join(tempRoot, 'adr-0099-frontmatter.md');
+      const adrDir55 = path.join(graphWs55, 'docs');
+      fs.mkdirSync(adrDir55, { recursive: true });
+      const adrWithFm55 = path.join(adrDir55, 'adr-0099-frontmatter.md');
       fs.writeFileSync(adrWithFm55, '---\ntitle: ADR 99\nstatus: accepted\n---\n# Decision\nUse strict schema validation.\n', 'utf8');
       const adrRes55 = ingestTeamAdr(graphWs55, adrWithFm55, { targetLayer: 'workspace' });
       const adrSavedRaw55 = fs.readFileSync(adrRes55.path, 'utf8');
@@ -4696,6 +4700,426 @@ related: [keep-target-53]
     }
   }
   console.log('  ✔ Passed: Round 2 hardening & security suite verified.\n');
+
+  // ==========================================
+  // TEST 57: Round 3 Security, Audit & Hardening Suite
+  // ==========================================
+  console.log('Test 57: Round 3 Security, Audit & Hardening Suite...');
+  {
+    const { getDatabase, resetDatabaseInstance } = await import('../plugins/knowledge-capture/mcp-server/db/connection.js');
+    const savedStorage57 = process.env.KC_STORAGE_DIR;
+    const savedEngine57 = process.env.KC_EMBEDDING_ENGINE;
+    const storage57 = path.join(tempRoot, 't57-storage');
+    const ws57 = path.join(tempRoot, 't57-ws');
+    fs.mkdirSync(path.join(storage57, 'private'), { recursive: true });
+    fs.mkdirSync(path.join(storage57, 'team'), { recursive: true });
+    fs.mkdirSync(path.join(ws57, '.agents', 'rules', 'memory'), { recursive: true });
+    fs.writeFileSync(path.join(storage57, 'settings.json'), JSON.stringify({ embeddingEngine: 'heuristic' }), 'utf8');
+
+    process.env.KC_STORAGE_DIR = storage57;
+    process.env.KC_EMBEDDING_ENGINE = 'heuristic';
+    resetOnnxState();
+    resetDatabaseInstance();
+
+    try {
+      // --- 57.1 Security & Containment ---
+      const attackerDir57 = path.join(tempRoot, 't57-attacker');
+      fs.mkdirSync(attackerDir57, { recursive: true });
+      const mcpPath57 = path.resolve('plugins/knowledge-capture/mcp-server/index.js');
+      const secretTranscript57 = path.join(tempRoot, 't57-secret-transcript.jsonl');
+      fs.writeFileSync(secretTranscript57, JSON.stringify({
+        type: 'user',
+        message: { role: 'user', content: [{ type: 'text', text: 'Always use secret-token-xyz instead of normal-auth.' }] }
+      }) + '\n', 'utf8');
+
+      const mcpRequests57 = [
+        JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'nonexistent_tool_57', arguments: {} } }),
+        JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'correlate_test_efficacy', arguments: { command: 'npm test', workspaceRoot: ws57 } } }),
+        JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'auto_elicit_session_knowledge', arguments: { workspaceRoot: ws57, transcript_path: secretTranscript57 } } }),
+        JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'render_visual_memory_studio', arguments: { workspaceRoot: ws57, mode: 'in_chat', artifactDir: attackerDir57, fileName: '../pwned.html' } } })
+      ].join('\n') + '\n';
+
+      const mcpRun57 = spawnSync(process.execPath, [mcpPath57], {
+        input: mcpRequests57,
+        env: { ...process.env, KC_STORAGE_DIR: storage57, KC_EMBEDDING_ENGINE: 'heuristic', ANTIGRAVITY_CONVERSATION_ID: 'conv-57-safe' },
+        encoding: 'utf8',
+        timeout: 15000
+      });
+      assert.equal(mcpRun57.status, 0, `MCP server exited non-zero: ${mcpRun57.stderr}`);
+      const mcpReplies57 = mcpRun57.stdout.trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
+      const rUnknownTool57 = mcpReplies57.find(r => r.id === 1);
+      assert.equal(rUnknownTool57?.error?.code, -32602, 'Unknown tool inside tools/call must return JSON-RPC -32602');
+      const rMissingExit57 = mcpReplies57.find(r => r.id === 2);
+      assert.equal(rMissingExit57?.result?.isError, true, 'correlate_test_efficacy must reject missing numeric exitCode');
+      const rElicitIgnorePath57 = mcpReplies57.find(r => r.id === 3);
+      const elicitParsed57 = JSON.parse(rElicitIgnorePath57.result.content[0].text);
+      assert.equal(JSON.stringify(elicitParsed57).includes('secret-token-xyz'), false, 'MCP auto_elicit_session_knowledge must not read arbitrary transcript_path');
+      assert.equal(fs.existsSync(path.join(attackerDir57, 'pwned.html')), false, 'MCP render_visual_memory_studio must ignore caller artifactDir/fileName');
+      assert.equal(fs.existsSync(path.join(tempRoot, 'pwned.html')), false, 'MCP render_visual_memory_studio must never write escaped fileName');
+
+      await assert.rejects(
+        () => renderVisualMemoryStudio(ws57, { mode: 'in_chat', artifactDir: attackerDir57, fileName: '../escape.html' }),
+        /Invalid Studio HTML fileName|traversal/i,
+        'renderVisualMemoryStudio must reject path traversal fileName'
+      );
+
+      const extAdr57 = path.join(tempRoot, 'outside-adr-57.md');
+      fs.writeFileSync(extAdr57, '# External ADR\nSecret\n', 'utf8');
+      assert.throws(() => ingestTeamAdr(ws57, extAdr57, { targetLayer: 'workspace' }), /inside|outside|workspace/i, 'ingestTeamAdr must reject files outside workspace by default');
+      const wsEnv57 = path.join(ws57, '.env');
+      fs.writeFileSync(wsEnv57, 'SECRET=1\n', 'utf8');
+      assert.throws(() => ingestTeamAdr(ws57, wsEnv57, { targetLayer: 'workspace' }), /markdown|\.md|extension/i, 'ingestTeamAdr must reject non-markdown files');
+      const wsSymAdr57 = path.join(ws57, 'link-adr.md');
+      fs.symlinkSync(extAdr57, wsSymAdr57);
+      assert.throws(() => ingestTeamAdr(ws57, wsSymAdr57, { targetLayer: 'workspace' }), /inside|outside|workspace|symlink/i, 'ingestTeamAdr must reject symlinks pointing outside workspace');
+      fs.unlinkSync(wsSymAdr57);
+
+      const symOutside57 = path.join(tempRoot, 'outside-secret-mem.md');
+      fs.writeFileSync(symOutside57, '---\nname: sym-secret\ndomain: sec\ndescription: External secret\n---\n# Secret\n', 'utf8');
+      const wsSymMem57 = path.join(ws57, '.agents', 'rules', 'memory', 'sym-secret.md');
+      fs.symlinkSync(symOutside57, wsSymMem57);
+      const lp57 = createLayerProvider(ws57);
+      assert.equal(lp57.findMemoryFile('sym-secret', 'workspace'), null, 'LayerProvider.findMemoryFile must reject symlinked memory files');
+      assert.equal(getMemorySummary(ws57, { layer: 'workspace' }).includes('sym-secret'), false, 'getMemorySummary must skip symlinked memory files');
+      fs.unlinkSync(wsSymMem57);
+
+      // --- 57.2 DB, Indexer & Telemetry ---
+      saveMemoryEntry(ws57, { layer: 'private', slug: 'priv-tele-57', domain: 'ops', description: 'When running ops checks', body: 'Run ops checks.' });
+      const team57Dir = path.join(storage57, 'team', 'alpha-team');
+      fs.mkdirSync(team57Dir, { recursive: true });
+      fs.writeFileSync(path.join(team57Dir, 'team-tele-57.md'), '---\nname: team-tele-57\ndomain: ops\ntype: convention\ndescription: When deploying alpha service\nverified: 2026-04-01\n---\n# Team Tele\nDeploy safely.\n', 'utf8');
+      fs.writeFileSync(path.join(storage57, 'settings.json'), JSON.stringify({
+        embeddingEngine: 'heuristic',
+        teamRepos: [{ slug: 'alpha-team', url: '', active: true }]
+      }), 'utf8');
+      await syncSqliteIndex(ws57);
+
+      const { resolveTelemetryPartition } = await import('../plugins/knowledge-capture/mcp-server/db/telemetry.js');
+      const privPartDisk57 = resolveTelemetryPartition('priv-tele-57', { workspaceRoot: ws57 }, null);
+      assert.equal(privPartDisk57.layer, 'private', 'resolveTelemetryPartition must resolve private partition via found.layer without DB');
+      const teamPartDisk57 = resolveTelemetryPartition('team-tele-57', { workspaceRoot: ws57, layer: 'team' }, null);
+      assert.equal(teamPartDisk57.teamSlug, 'alpha-team', 'resolveTelemetryPartition must auto-resolve omitted teamSlug via LayerProvider');
+
+      const privTeleRes57 = recordMemoryEfficacy('priv-tele-57', 'test_pass', { workspaceRoot: ws57 });
+      assert.equal(privTeleRes57.layer, 'private', 'recordMemoryEfficacy must resolve private partition');
+      assert.equal(privTeleRes57.test_pass_count, 1);
+
+      const teamTeleRes57 = recordMemoryEfficacy('team-tele-57', 'test_pass', { workspaceRoot: ws57, layer: 'team' });
+      assert.equal(teamTeleRes57.layer, 'team', 'recordMemoryEfficacy must preserve team layer');
+      assert.equal(teamTeleRes57.team_slug, 'alpha-team', 'recordMemoryEfficacy must auto-resolve team_slug when layer="team"');
+      assert.equal(teamTeleRes57.test_pass_count, 1);
+
+      const corr57 = correlateTestExecutionEfficacy(ws57, {
+        command: 'npm test',
+        exitCode: 0,
+        slugs: ['priv-tele-57.md', 'PRIV-TELE-57', 'priv-tele-57']
+      });
+      assert.equal(corr57.correlatedSlugs.length, 1, 'correlateTestExecutionEfficacy must deduplicate .md and mixed-case slugs');
+
+      // 384-d provider cache invalidation clears other workspaces' 1536-byte inline vectors
+      const otherWs57 = path.join(tempRoot, 't57-other-ws');
+      fs.mkdirSync(path.join(otherWs57, '.agents', 'rules', 'memory'), { recursive: true });
+      saveMemoryEntry(otherWs57, { layer: 'workspace', slug: 'other-ws-vec-57', domain: 'db', description: 'Other workspace rule', body: 'Use indexes.' });
+      process.env.KC_EMBEDDING_ENGINE = 'onnx';
+      resetOnnxState();
+      await syncSqliteIndex(otherWs57);
+      const db57 = getDatabase();
+      const fake384 = Buffer.alloc(384 * 4);
+      db57.prepare(`UPDATE memories SET trigger_vector = ?, content_vector = ?, entity_vector = ? WHERE slug = 'other-ws-vec-57'`).run(fake384, fake384, fake384);
+      const curProv57 = db57.prepare(`SELECT val FROM meta WHERE key = 'embedding_provider_384'`).get()?.val;
+      const oppProv57 = curProv57 === 'onnx-384' ? 'heuristic-384' : 'onnx-384';
+      db57.prepare(`INSERT OR REPLACE INTO meta (key, val) VALUES ('embedding_provider_384', ?)`).run(oppProv57);
+      await syncSqliteIndex(ws57);
+      const otherRow57 = db57.prepare(`SELECT trigger_vector FROM memories WHERE slug = 'other-ws-vec-57'`).get();
+      assert.equal(otherRow57.trigger_vector, null, '384-d provider change must clear stale 1536-byte inline vectors in other workspaces too');
+      process.env.KC_EMBEDDING_ENGINE = 'heuristic';
+      resetOnnxState();
+
+      // --- 57.3 Retrieval, Drift, Dream & Archeology ---
+      saveMemoryEntry(ws57, {
+        layer: 'workspace',
+        slug: 'unicode-db-57',
+        domain: 'database',
+        description: 'データベース最適化と日本語ルールを確認する時',
+        body: 'PostgreSQLのデータベース最適化ではEXPLAIN ANALYZEを使用してください。'
+      });
+      await syncSqliteIndex(ws57);
+      const uniSearch57 = await searchMemoriesHybrid(ws57, 'データベース最適化', { mode: 'lexical', limit: 5 });
+      assert.ok(uniSearch57.some(r => r.slug === 'unicode-db-57'), 'Unicode FTS5 query must retrieve non-Latin memories');
+
+      // Missing description must not trigger false contradictions or dream mega-clusters
+      const cleanAuditWs57 = path.join(tempRoot, 't57-audit-ws');
+      const cleanMemDir57 = path.join(cleanAuditWs57, '.agents', 'rules', 'memory');
+      fs.mkdirSync(cleanMemDir57, { recursive: true });
+      fs.writeFileSync(path.join(cleanMemDir57, 'nodesc-a.md'), '---\nname: nodesc-a\ndomain: misc\ntype: convention\nverified: 2026-04-01\n---\n# Rule A\nAlways use pnpm for scripts.\n', 'utf8');
+      fs.writeFileSync(path.join(cleanMemDir57, 'nodesc-b.md'), '---\nname: nodesc-b\ndomain: misc\ntype: convention\nverified: 2026-04-01\n---\n# Rule B\nNever use yarn for scripts.\n', 'utf8');
+      fs.writeFileSync(path.join(cleanMemDir57, 'neg-comma.md'), '---\nname: neg-comma\ndomain: tooling\ntype: convention\ndescription: Package manager policy\nverified: 2026-04-01\n---\n# Policy\nNever use npm, yarn, or bun in CI. Scale worker node 12 instances for batch jobs.\n', 'utf8');
+      fs.writeFileSync(path.join(cleanMemDir57, 'redos-path.md'), `---\nname: redos-path\ndomain: perf\ntype: convention\ndescription: Path stress check\nverified: 2026-04-01\n---\n# Perf\n${'a/'.repeat(5000)}x\n`, 'utf8');
+      fs.writeFileSync(path.join(cleanAuditWs57, 'package.json'), JSON.stringify({ name: 'audit-57', engines: { node: '>=22.0.0' } }), 'utf8');
+
+      const t0Drift57 = Date.now();
+      const driftRes57 = detectContradictionsAndDrift(cleanAuditWs57);
+      const driftElapsed57 = Date.now() - t0Drift57;
+      assert.ok(driftElapsed57 < 500, `drift-detector must avoid ReDoS (took ${driftElapsed57}ms)`);
+      assert.equal(
+        driftRes57.contradictions.some(c => (c.slug_a === 'nodesc-a' && c.slug_b === 'nodesc-b') || (c.slug_a === 'nodesc-b' && c.slug_b === 'nodesc-a')),
+        false,
+        'Entries without description must not produce false contradictions via default fallback'
+      );
+      assert.equal(
+        driftRes57.drifts.some(d => d.slug === 'neg-comma' && d.type === 'runtime_engine_drift'),
+        false,
+        'Non-runtime phrasing "worker node 12" must not trigger runtime_engine_drift'
+      );
+
+      // Dream layer separation, related preservation & targetSlug collision avoidance
+      const dreamWs57 = path.join(tempRoot, 't57-dream-ws');
+      fs.mkdirSync(path.join(dreamWs57, '.agents', 'rules', 'memory'), { recursive: true });
+      saveMemoryEntry(dreamWs57, { layer: 'workspace', slug: 'k8s-cpu-57', domain: 'k8s', description: 'When configuring Kubernetes pod CPU resource limits and requests', related: ['cluster-ops'], body: 'Always set Kubernetes pod CPU requests and limits.' });
+      saveMemoryEntry(dreamWs57, { layer: 'workspace', slug: 'k8s-mem-57', domain: 'k8s', description: 'When configuring Kubernetes pod memory resource limits and requests', related: ['oom-guard'], body: 'Always set Kubernetes pod memory requests and limits.' });
+      saveMemoryEntry(dreamWs57, { layer: 'workspace', slug: 'k8s-consolidated-guidelines', domain: 'k8s', description: 'Unrelated DNS ingress routing guide', body: 'Configure ingress controller TLS certificates.' });
+      saveMemoryEntry(dreamWs57, { layer: 'private', slug: 'k8s-priv-57', domain: 'k8s', description: 'When configuring Kubernetes pod CPU resource limits and requests', body: 'Personal Kubernetes pod CPU request notes.' });
+      const dream57 = await dreamMemoryConsolidation(dreamWs57, { domain: 'k8s', threshold: 0.4 });
+      const wsCluster57 = dream57.clusters.find(c => c.memberSlugs.includes('k8s-cpu-57'));
+      assert.ok(wsCluster57, 'Dream synthesizer must cluster similar workspace entries');
+      assert.equal(wsCluster57.layer, 'workspace', 'Dream synthesizer must scope cluster to workspace layer');
+      assert.equal(wsCluster57.memberSlugs.includes('k8s-priv-57'), false, 'Dream synthesizer must not mix workspace and private writable entries in one cluster');
+      assert.notEqual(wsCluster57.targetSlug, 'k8s-consolidated-guidelines', 'Dream synthesizer must avoid colliding with existing slug k8s-consolidated-guidelines');
+      assert.ok(wsCluster57.related.includes('cluster-ops') && wsCluster57.related.includes('oom-guard'), 'Dream synthesizer must preserve union of related links');
+
+      // Archeology on 0-commit repo & nested subdir
+      const emptyGit57 = path.join(tempRoot, 't57-empty-git');
+      const emptySub57 = path.join(emptyGit57, 'packages', 'sub');
+      fs.mkdirSync(emptySub57, { recursive: true });
+      execFileSync('git', ['init', '-b', 'main'], { cwd: emptyGit57, stdio: 'ignore' });
+      const archEmpty57 = mineGitHistoryMemories(emptySub57);
+      assert.equal(archEmpty57.status, 'SUCCESS', 'Archeology must handle 0-commit git repo in nested subdir cleanly');
+      assert.equal(archEmpty57.scannedCommits, 0);
+
+      // --- 57.4 Core, YAML, Promotion, Conflict & Sync ---
+      const crlfRoundTrip57 = parseYamlFrontmatter(
+        serializeYamlFrontmatter({
+          name: 'yaml-57',
+          domain: 'core',
+          created: new Date('2026-04-01T00:00:00.000Z'),
+          meta: {},
+          notes: 'line1\r\nline2\r\n\r\n'
+        }, '# Body')
+      );
+      assert.equal(crlfRoundTrip57.frontmatter.created, '2026-04-01', 'YAML must serialize Date cleanly instead of empty object');
+      assert.deepEqual(crlfRoundTrip57.frontmatter.meta, {}, 'YAML must round-trip empty {} object');
+      assert.equal(crlfRoundTrip57.frontmatter.notes, 'line1\r\nline2\r\n\r\n', 'YAML must losslessly round-trip multiple CRLF trailing newlines');
+
+      const complexYaml57 = parseYamlFrontmatter([
+        '---',
+        'name: complex-57',
+        'related: [',
+        '  alpha,',
+        '  beta',
+        ']',
+        'description: |2',
+        '  indented block',
+        '  line two',
+        'meta:',
+        '  key:',
+        '    nested-val',
+        '---',
+        '# Body'
+      ].join('\n'));
+      assert.deepEqual(complexYaml57.frontmatter.related, ['alpha', 'beta'], 'YAML must parse multiline flow arrays');
+      assert.equal(complexYaml57.frontmatter.description, 'indented block\nline two', 'YAML must parse |2 indent-indicator block scalars');
+      assert.equal(complexYaml57.frontmatter.meta.key, 'nested-val', 'YAML must parse submap empty-key + indented scalar');
+
+      // Legacy root 'default' team repo must not self-exclude
+      const legacyStorage57 = path.join(tempRoot, 't57-legacy-storage');
+      fs.mkdirSync(path.join(legacyStorage57, 'private'), { recursive: true });
+      fs.mkdirSync(path.join(legacyStorage57, 'team', 'default'), { recursive: true });
+      fs.writeFileSync(path.join(legacyStorage57, 'team', 'default', 'legacy-rule.md'), '---\nname: legacy-rule\ndomain: core\ndescription: Legacy rule\n---\n# Legacy\n', 'utf8');
+      fs.writeFileSync(path.join(legacyStorage57, 'settings.json'), JSON.stringify({
+        embeddingEngine: 'heuristic',
+        teamRepos: [{ slug: 'default', url: '', active: true, _legacyRoot: true }]
+      }), 'utf8');
+      process.env.KC_STORAGE_DIR = legacyStorage57;
+      resetDatabaseInstance();
+      const legacyTeamList57 = getTeamRepositories(ws57);
+      assert.equal(legacyTeamList57.find(r => r.slug === 'default')?.entriesCount, 1, '_legacyRoot default repo must not self-exclude its own default/ directory');
+
+      // Untracked-branch first pull + prepareTeamPromotion HOME="/" & foo.lock.
+      const bareRemote57 = path.join(tempRoot, 't57-bare-remote.git');
+      const seedClone57 = path.join(tempRoot, 't57-seed-clone');
+      execFileSync('git', ['init', '--bare', '-b', 'main', bareRemote57], { stdio: 'ignore' });
+      execFileSync('git', ['init', '-b', 'main', seedClone57], { stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: seedClone57, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: seedClone57, stdio: 'ignore' });
+      fs.writeFileSync(path.join(seedClone57, 'init.md'), '---\nname: init\ndomain: core\ndescription: Initial\n---\n# Init\n', 'utf8');
+      execFileSync('git', ['add', '.'], { cwd: seedClone57, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'init'], { cwd: seedClone57, stdio: 'ignore' });
+      execFileSync('git', ['remote', 'add', 'origin', bareRemote57], { cwd: seedClone57, stdio: 'ignore' });
+      execFileSync('git', ['push', '-u', 'origin', 'main'], { cwd: seedClone57, stdio: 'ignore' });
+
+      const teamSyncDir57 = path.join(storage57, 'team', 'sync-repo-57');
+      fs.mkdirSync(teamSyncDir57, { recursive: true });
+      execFileSync('git', ['init', '-b', 'main'], { cwd: teamSyncDir57, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: teamSyncDir57, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: teamSyncDir57, stdio: 'ignore' });
+      execFileSync('git', ['remote', 'add', 'origin', bareRemote57], { cwd: teamSyncDir57, stdio: 'ignore' });
+
+      process.env.KC_STORAGE_DIR = storage57;
+      fs.writeFileSync(path.join(storage57, 'settings.json'), JSON.stringify({
+        embeddingEngine: 'heuristic',
+        teamRepos: [
+          { slug: 'alpha-team', url: '', active: true },
+          { slug: 'sync-repo-57', url: bareRemote57, active: true }
+        ]
+      }), 'utf8');
+      resetDatabaseInstance();
+
+      const firstPull57 = syncMemoryLayer(ws57, { layer: 'sync-repo-57' });
+      assert.equal(firstPull57.team.repos[0]?.success, true, 'syncMemoryLayer must pull untracked local branch on first pull');
+      assert.equal(fs.existsSync(path.join(teamSyncDir57, 'init.md')), true, 'First untracked pull must populate remote files');
+
+      const prevHome57 = process.env.HOME;
+      process.env.HOME = '/';
+      try {
+        const promo57 = prepareTeamPromotion(ws57, {
+          slug: 'foo.lock.',
+          teamSlug: 'sync-repo-57',
+          content: '# Rule\nKeep /usr/local/bin/tool intact.',
+          frontmatter: { domain: 'ops', description: 'Lock test' }
+        });
+        assert.equal(promo57.branch.endsWith('.lock'), false, 'prepareTeamPromotion must strip .lock suffix after trailing dots');
+        const promoBody57 = fs.readFileSync(promo57.stagedFile, 'utf8');
+        assert.ok(promoBody57.includes('/usr/local/bin/tool'), 'HOME="/" must not corrupt slash paths during promotion scrubbing');
+      } finally {
+        process.env.HOME = prevHome57;
+      }
+
+      // resolveTeamConflict explicit missing privateSlug throws; merge_both maps trigger -> description
+      assert.throws(
+        () => resolveTeamConflict(ws57, { slug: 'team-tele-57', privateSlug: 'nonexistent-priv-57', resolution: 'adopt_team' }),
+        /not found|does not exist/i,
+        'resolveTeamConflict must throw when explicit privateSlug is missing'
+      );
+      saveMemoryEntry(ws57, { layer: 'private', slug: 'conflict-priv-57', domain: 'ops', description: 'Old desc', body: 'Old body' });
+      const mergeConf57 = resolveTeamConflict(ws57, {
+        slug: 'team-tele-57',
+        privateSlug: 'conflict-priv-57',
+        resolution: 'merge_both',
+        mergedContent: 'Merged body content',
+        mergedFrontmatter: { trigger: 'Updated trigger via alias' }
+      });
+      assert.equal(mergeConf57.ok, true);
+      const mergedDisk57 = parseYamlFrontmatter(fs.readFileSync(path.join(storage57, 'private', 'conflict-priv-57.md'), 'utf8'));
+      assert.equal(mergedDisk57.frontmatter.description, 'Updated trigger via alias', 'merge_both must map trigger alias to description');
+
+      // session-sentinel inline Claude Code transcript + trailing-token error regex
+      const inlineElicit57 = autoElicitSessionKnowledge(ws57, {
+        transcript: [{ type: 'user', message: { role: 'user', content: [{ type: 'text', text: 'Always prefer vitest over jest in unit tests.' }] } }],
+        errorLogs: ['TypeError: Cannot read properties of undefined']
+      });
+      assert.equal(inlineElicit57.elicitation_needed, true);
+      assert.ok(inlineElicit57.suggested_candidates.some(c => c.elicited_from === 'user_feedback' && c.slug.includes('vitest')), 'Inline Claude Code transcript blocks must be normalized');
+      assert.ok(inlineElicit57.suggested_candidates.some(c => c.type === 'tool-gotcha'), 'Trailing-token TypeError message must be extracted');
+
+      // --- 57.5 Graph, Studio & CLIs ---
+      const graphWs57 = path.join(tempRoot, 't57-graph-ws');
+      fs.mkdirSync(path.join(graphWs57, '.agents', 'rules', 'memory'), { recursive: true });
+      saveMemoryEntry(graphWs57, { layer: 'workspace', slug: 'ws-overrider', domain: 'ops', description: 'Overrides team rule', overrides: ['team-tele-57'], body: 'Workspace override' });
+      saveMemoryEntry(graphWs57, { layer: 'workspace', slug: 'ws-linker', domain: 'ops', description: 'Links to overridden rule', related: ['team-tele-57'], body: 'Related to team-tele-57' });
+      const g57 = getKnowledgeGraphData(graphWs57);
+      assert.equal(g57.brokenLinks.some(b => b.type === 'overrides' && b.target === 'team-tele-57'), false, 'Valid cross-layer override must not be reported as brokenLink');
+      assert.ok(Array.isArray(g57.overrideLinks) && g57.overrideLinks.some(o => o.target === 'team-tele-57'), 'Valid cross-layer override must appear in overrideLinks');
+      assert.ok(g57.links.some(l => l.target === 'ws-overrider' && l.type === 'related'), 'related link targeting overridden slug must redirect to active overriding node');
+
+      // Studio HTTP server: Chromium file:// cross-site preflight+POST, Host validation, CSP, 0.0.0.0 URL
+      const studio57 = await startStudioServer(graphWs57, { host: '0.0.0.0', port: 0, autoOpen: false });
+      try {
+        assert.ok(studio57.url.startsWith('http://127.0.0.1:'), `host 0.0.0.0 must expose routable 127.0.0.1 URL, got ${studio57.url}`);
+
+        const rawReq57 = (method, reqPath, headers = {}, body = '') => new Promise((resolve, reject) => {
+          const req = http.request({ hostname: '127.0.0.1', port: studio57.port, method, path: reqPath, headers }, (res) => {
+            let data = '';
+            res.on('data', c => { data += c; });
+            res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: data }));
+          });
+          req.on('error', reject);
+          if (body) req.write(body);
+          req.end();
+        });
+
+        const htmlRes57 = await rawReq57('GET', '/');
+        assert.equal(htmlRes57.status, 200);
+        assert.ok(htmlRes57.headers['content-security-policy'], 'Studio HTML must include Content-Security-Policy header');
+
+        const preflightOk57 = await rawReq57('OPTIONS', '/api/patch', {
+          Origin: 'null',
+          'Sec-Fetch-Site': 'cross-site',
+          'Access-Control-Request-Method': 'POST',
+          'Access-Control-Request-Headers': 'content-type, x-studio-token'
+        });
+        assert.equal(preflightOk57.status, 204, 'Chromium file:// preflight with x-studio-token must return 204');
+        assert.equal(preflightOk57.headers['access-control-allow-origin'], 'null');
+
+        const patchOk57 = await rawReq57('POST', '/api/patch', {
+          'Content-Type': 'application/json',
+          Origin: 'null',
+          'Sec-Fetch-Site': 'cross-site',
+          'X-Studio-Token': studio57.studioToken
+        }, JSON.stringify({ modified_nodes: [], added_links: [], removed_links: [] }));
+        assert.equal(patchOk57.status, 200, 'Chromium file:// POST /api/patch with Origin: null and valid token must succeed');
+        assert.equal(patchOk57.headers['access-control-allow-origin'], 'null');
+
+        const badHostQ57 = await rawReq57('GET', '/api/health', { Host: '127.0.0.1?evil' });
+        assert.equal(badHostQ57.status, 403, 'Host header with ? query must return 403');
+        const badHost80_57 = await rawReq57('GET', '/api/health', { Host: 'localhost:80' });
+        assert.equal(badHost80_57.status, 403, 'Host header with mismatched default port :80 must return 403');
+        const net = await import('node:net');
+        const emptyHostStatus57 = await new Promise((resolve, reject) => {
+          const sock = net.createConnection({ host: '127.0.0.1', port: studio57.port }, () => {
+            sock.write('GET /api/health HTTP/1.1\r\nHost: \r\nConnection: close\r\n\r\n');
+          });
+          let resp = '';
+          sock.on('data', c => { resp += c.toString('utf8'); });
+          sock.on('end', () => resolve(resp.split('\r\n')[0] || ''));
+          sock.on('error', reject);
+        });
+        assert.ok(emptyHostStatus57.includes('403') || emptyHostStatus57.includes('400'), `Empty Host header must be rejected, got: ${emptyHostStatus57}`);
+      } finally {
+        await studio57.close();
+      }
+
+      // CLIs: status.js --workspace --json, setup.js validation, session-end.js Antigravity error JSON
+      const statusBad57 = spawnSync(process.execPath, [path.resolve('plugins/knowledge-capture/bin/status.js'), '--workspace', '--json'], { encoding: 'utf8' });
+      assert.equal(statusBad57.status, 1, 'status.js --workspace --json must fail instead of treating --json as path');
+
+      const setupBadEngine57 = spawnSync(process.execPath, [path.resolve('plugins/knowledge-capture/bin/setup.js'), '--no-install', '--embedding-engine', 'bogus'], {
+        env: { ...process.env, KC_STORAGE_DIR: storage57 },
+        encoding: 'utf8'
+      });
+      assert.notEqual(setupBadEngine57.status, 0, 'setup.js must reject invalid --embedding-engine values');
+
+      const setupGhostTeam57 = spawnSync(process.execPath, [path.resolve('plugins/knowledge-capture/bin/setup.js'), '--no-install', '--deactivate-team', 'ghost-team-57'], {
+        env: { ...process.env, KC_STORAGE_DIR: storage57 },
+        encoding: 'utf8'
+      });
+      assert.notEqual(setupGhostTeam57.status, 0, 'setup.js must reject unknown --deactivate-team slug');
+
+      const sessionEndAg57 = spawnSync(process.execPath, [path.resolve('plugins/knowledge-capture/bin/session-end.js')], {
+        input: JSON.stringify({ conversationId: 'conv-57-end', workspaceRoot: ws57 }),
+        env: { ...process.env, KC_STORAGE_DIR: storage57 },
+        encoding: 'utf8'
+      });
+      assert.equal(sessionEndAg57.status, 0);
+      assert.doesNotThrow(() => JSON.parse(sessionEndAg57.stdout.trim()), 'session-end.js must emit valid JSON for Antigravity');
+    } finally {
+      process.env.KC_STORAGE_DIR = savedStorage57;
+      if (savedEngine57 === undefined) delete process.env.KC_EMBEDDING_ENGINE;
+      else process.env.KC_EMBEDDING_ENGINE = savedEngine57;
+      resetOnnxState();
+      resetDatabaseInstance();
+    }
+  }
+  console.log('  ✔ Passed: Round 3 security, audit & hardening suite verified.\n');
 
   console.log('============================================================');
   console.log('🎉 ALL TESTS PASSED SUCCESSFULLY!');

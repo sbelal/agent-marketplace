@@ -56,6 +56,6 @@ Ask the user:
 > *"Do you approve consolidating these memory clusters into master guidelines?"*
 
 Upon user approval:
-1. Save each synthesized master rule using `save_memory_entry` with `layer="workspace"` or `layer="private"`.
-2. Clean up or deprecate superseded member slugs using `delete_memory_entry` or by adding `overrides:` frontmatter.
+1. For clusters of same-layer writable entries (`workspace` or `private`), consolidate atomically via `merge_memory_entries` (`layer`, `targetSlug`, `sourceSlugs`, `description`, `body`, etc.) so incoming `related:`/`overrides:` references are re-wired automatically.
+2. When superseding read-only `team` entries (or consolidating across mixed layers where read-only team sources cannot be deleted), save the synthesized master rule via `save_memory_entry` (`layer="workspace"` or `"private"`) with `overrides:` listing the superseded slugs, and delete any redundant writable member slugs with `delete_memory_entry`.
 3. Verify SQLite index synchronization via `search_memories`.

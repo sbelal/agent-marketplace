@@ -19,11 +19,12 @@ import {
  * 4. Outputs injectSteps system message (Antigravity) or plaintext (Claude Code)
  */
 
-async function main() {
+async function main(state) {
   let payload = {};
   try {
     payload = await getStdinPayload();
   } catch {}
+  state.payload = payload;
   const workspaceRoot = resolveHookWorkspace(payload);
 
   const { isAntigravity } = detectHookPlatform(payload);
@@ -64,7 +65,12 @@ async function main() {
   emitHookMessage(report, { isAntigravity });
 }
 
-main()
+const hookState = { payload: {} };
+main(hookState)
   .then(() => flushAndExit(0))
-  .catch(() => flushAndExit(0)); // Fail-safe: never block session exit
+  .catch(() => {
+    const { isAntigravity } = detectHookPlatform(hookState.payload);
+    emitHookMessage('', { isAntigravity });
+    flushAndExit(0);
+  }); // Fail-safe: never block session exit
 

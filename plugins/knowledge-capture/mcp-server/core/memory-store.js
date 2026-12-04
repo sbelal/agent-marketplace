@@ -50,9 +50,14 @@ export function filterDirtyEntriesForSubdirs(repoDir, entries, excludeDirs = [])
     .map(d => path.relative(resolvedRoot, path.resolve(d)).replace(/\\/g, '/').replace(/\/+$/, ''))
     .filter(rel => rel && !rel.startsWith('..') && !path.isAbsolute(rel));
   if (relPrefixes.length === 0) return entries;
+  const isExcludedPath = (p) => {
+    const f = String(p || '').replace(/\\/g, '/').replace(/\/+$/, '');
+    return relPrefixes.some(pref => f === pref || f.startsWith(`${pref}/`));
+  };
   return entries.filter(e => {
-    const f = String(e.file || '').replace(/\\/g, '/').replace(/\/+$/, '');
-    return !relPrefixes.some(p => f === p || f.startsWith(`${p}/`));
+    if (!isExcludedPath(e.file)) return true;
+    if (e.origFile && !isExcludedPath(e.origFile)) return true;
+    return false;
   });
 }
 
@@ -65,11 +70,14 @@ export function parsePorcelainZ(raw) {
     if (!token) continue;
     const status = token.slice(0, 2);
     const file = token.slice(3);
-    entries.push({ status, file, raw: `${status.trim()} ${file}`.trim() });
     // Renames/copies emit an extra NUL-terminated original path
+    let origFile = null;
     if (status[0] === 'R' || status[0] === 'C') {
+      origFile = tokens[i + 1] || null;
       i++;
     }
+    const rawStr = origFile ? `${status.trim()} ${origFile} -> ${file}`.trim() : `${status.trim()} ${file}`.trim();
+    entries.push({ status, file, ...(origFile ? { origFile } : {}), raw: rawStr });
   }
   return entries;
 }
@@ -280,10 +288,11 @@ export function getMemorySummary(workspaceRoot, targetLayer = 'all', filterOptio
     output += `### Domain: ${dom}\n\n`;
     output += `| Slug | Layer | Type | Overrides | Related Slugs | Trigger (WHEN to apply) |\n`;
     output += `| :--- | :---: | :---: | :---: | :--- | :--- |\n`;
+    const escapeMdCell = (val) => String(val ?? '').replace(/\r?\n+/g, ' ').replace(/\|/g, '\\|').trim();
     for (const row of domainGroups.get(dom)) {
-      const relatedStr = (row.related && row.related.length > 0) ? `\`[${row.related.join(', ')}]\`` : '-';
-      const overridesStr = row.overrides ? `\`${row.overrides}\`` : '-';
-      output += `| \`${row.slug}\` | **${row.layerKey}** | \`${row.type}\` | ${overridesStr} | ${relatedStr} | ${row.trigger} |\n`;
+      const relatedStr = (row.related && row.related.length > 0) ? `\`[${row.related.map(escapeMdCell).join(', ')}]\`` : '-';
+      const overridesStr = row.overrides ? `\`${escapeMdCell(row.overrides)}\`` : '-';
+      output += `| \`${escapeMdCell(row.slug)}\` | **${escapeMdCell(row.layerKey)}** | \`${escapeMdCell(row.type)}\` | ${overridesStr} | ${relatedStr} | ${escapeMdCell(row.trigger)} |\n`;
     }
     output += '\n';
   }
@@ -495,7 +504,10 @@ export function resolveSingleMemoryContent(workspaceRoot, layer, slug, activeInd
 
   const rawContent = fs.readFileSync(filePath, 'utf8');
   const parsed = parseYamlFrontmatter(rawContent);
-  const resolvedSlug = (active?.slug || parsed.frontmatter.name || match?.slug || cleanSlug).replace(/\.md$/i, '');
+  const rawFmName = typeof parsed.frontmatter.name === 'string' && parsed.frontmatter.name.trim()
+    ? parsed.frontmatter.name.trim()
+    : '';
+  const resolvedSlug = String(active?.slug || rawFmName || match?.slug || cleanSlug).replace(/\.md$/i, '');
   const resolvedSlugKey = resolvedSlug.toLowerCase();
 
   // Asynchronous non-blocking telemetry emitter (preserves CQS while recording recall metrics)
@@ -757,9 +769,9 @@ export function cleanDanglingReferences(workspaceRoot, deletedSlug, options = {}
 
 function isSameInode(pathA, pathB) {
   try {
-    const statA = fs.statSync(pathA);
-    const statB = fs.statSync(pathB);
-    return statA.dev === statB.dev && statA.ino === statB.ino;
+    const statA = fs.statSync(pathA, { bigint: true });
+    const statB = fs.statSync(pathB, { bigint: true });
+    return statA.ino !== 0n && statA.dev === statB.dev && statA.ino === statB.ino;
   } catch {
     return false;
   }
@@ -831,28 +843,25 @@ export function saveMemoryEntry(workspaceRoot, params = {}) {
 
   const lp = createLayerProvider(workspaceRoot);
   const isSameSlugUpdate = !cleanOldSlug || cleanOldSlug.toLowerCase() === cleanSlug.toLowerCase();
-  let existingMatch = null;
+  const existingMatch = lp.findMemoryFile(cleanSlug, normLayer);
   let targetFile = path.join(targetDir, `${cleanSlug}.md`);
 
-  if (isSameSlugUpdate) {
-    existingMatch = lp.findMemoryFile(cleanSlug, normLayer);
-    if (
-      existingMatch &&
-      path.dirname(path.resolve(existingMatch.path)) !== path.resolve(targetDir) &&
-      stripMdExt(existingMatch.path).toLowerCase() === cleanSlug.toLowerCase()
-    ) {
-      if (stripMdExt(existingMatch.path) === cleanSlug) {
-        targetFile = existingMatch.path;
-      } else {
-        targetFile = path.join(path.dirname(existingMatch.path), `${cleanSlug}.md`);
-      }
+  if (
+    existingMatch &&
+    path.dirname(path.resolve(existingMatch.path)) !== path.resolve(targetDir) &&
+    stripMdExt(existingMatch.path).toLowerCase() === cleanSlug.toLowerCase()
+  ) {
+    if (stripMdExt(existingMatch.path) === cleanSlug) {
+      targetFile = existingMatch.path;
+    } else {
+      targetFile = path.join(path.dirname(existingMatch.path), `${cleanSlug}.md`);
     }
   }
 
   const fileContent = serializeYamlFrontmatter(frontmatter, markdownBody);
   atomicWriteFileSync(targetFile, fileContent, 'utf8');
 
-  if (isSameSlugUpdate && existingMatch && existingMatch.path !== targetFile && fs.existsSync(existingMatch.path)) {
+  if (existingMatch && existingMatch.path !== targetFile && fs.existsSync(existingMatch.path)) {
     if (!isSameInode(existingMatch.path, targetFile)) {
       fs.unlinkSync(existingMatch.path);
     } else if (path.basename(existingMatch.path) !== path.basename(targetFile)) {
@@ -1070,6 +1079,14 @@ export function syncMemoryLayer(workspaceRoot, params = {}) {
         });
         hasUpstream = true;
       } catch {}
+      const pullArgs = hasUpstream ? ['pull', '--ff-only'] : ['pull', '--ff-only', 'origin', branch];
+      const pullOut = execFileSync('git', pullArgs, {
+        cwd: dir,
+        encoding: 'utf8',
+        timeout: 5000,
+        env: gitEnv,
+        stdio: ['ignore', 'pipe', 'pipe']
+      }).trim();
       if (!hasUpstream) {
         try {
           execFileSync('git', ['branch', `--set-upstream-to=origin/${branch}`, branch], {
@@ -1079,13 +1096,6 @@ export function syncMemoryLayer(workspaceRoot, params = {}) {
           });
         } catch {}
       }
-      const pullOut = execFileSync('git', ['pull', '--ff-only'], {
-        cwd: dir,
-        encoding: 'utf8',
-        timeout: 5000,
-        env: gitEnv,
-        stdio: ['ignore', 'pipe', 'pipe']
-      }).trim();
       return { success: true, status: 'synchronized', branch, output: pullOut };
     } catch (err) {
       return { success: false, status: 'error', error: err.message };
@@ -1100,10 +1110,18 @@ export function syncMemoryLayer(workspaceRoot, params = {}) {
     results.private = { attempted: true, ...syncRepo(paths.privateDir) };
   }
   const hasConfiguredTeamRepos = Array.isArray(paths.settings?.teamRepos) && paths.settings.teamRepos.length > 0;
-  const specificTeam = (wantsSpecificTeam && paths.activeTeamDirs)
+  const specificTeam = (wantsSpecificTeam && teamTargetSlug && paths.activeTeamDirs)
     ? paths.activeTeamDirs.find(t => t.slug.toLowerCase() === teamTargetSlug)
     : null;
-  if (normLayer === 'all' || normLayer === 'team' || specificTeam) {
+  if (wantsSpecificTeam && !specificTeam) {
+    results.team = {
+      attempted: true,
+      success: false,
+      status: 'not-found',
+      error: `Team repository '${teamTargetSlug || normLayer}' was not found or is not active.`,
+      repos: []
+    };
+  } else if (normLayer === 'all' || normLayer === 'team' || specificTeam) {
     if (specificTeam) {
       const res = syncRepo(specificTeam.dir, specificTeam.excludeDirs || []);
       results.team = {
@@ -1166,10 +1184,24 @@ function detectTeamDefaultBranch(targetTeamDir) {
     if (headBranch && headBranch !== 'HEAD' && !headBranch.startsWith('promote/') && !headBranch.startsWith('adr/')) {
       return headBranch;
     }
-    return 'main';
-  } catch {
-    return 'main';
-  }
+  } catch {}
+
+  try {
+    const localBranches = execFileSync('git', ['for-each-ref', '--format=%(refname:short)', 'refs/heads'], {
+      cwd: targetTeamDir,
+      env: gitEnv,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore']
+    })
+      .split(/\r?\n/)
+      .map(b => b.trim())
+      .filter(b => b && !b.startsWith('promote/') && !b.startsWith('adr/'));
+    if (localBranches.length > 0) {
+      return localBranches[0];
+    }
+  } catch {}
+
+  return 'main';
 }
 
 export function prepareTeamPromotion(workspaceRoot, params = {}) {
@@ -1296,6 +1328,13 @@ export function prepareTeamPromotion(workspaceRoot, params = {}) {
           });
           hasUpstream = true;
         } catch {}
+        const pullArgs = hasUpstream ? ['pull', '--ff-only'] : ['pull', '--ff-only', 'origin', defaultBranch];
+        execFileSync('git', pullArgs, {
+          cwd: targetTeamDir,
+          env: gitEnv,
+          timeout: 10000,
+          stdio: ['ignore', 'pipe', 'pipe']
+        });
         if (!hasUpstream) {
           try {
             execFileSync('git', ['branch', `--set-upstream-to=origin/${defaultBranch}`, defaultBranch], {
@@ -1305,18 +1344,16 @@ export function prepareTeamPromotion(workspaceRoot, params = {}) {
             });
           } catch {}
         }
-        execFileSync('git', ['pull', '--ff-only'], {
-          cwd: targetTeamDir,
-          env: gitEnv,
-          timeout: 10000,
-          stdio: ['ignore', 'pipe', 'pipe']
-        });
       }
     }
   }
 
   const dateStr = new Date().toISOString().slice(0, 10);
-  const safeBranchSlug = cleanSlug.replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/\.lock$/i, '-lock').replace(/^\.+|\.+$/g, '') || 'entry';
+  const safeBranchSlug = cleanSlug
+    .replace(/[^a-zA-Z0-9._-]+/g, '-')
+    .replace(/^\.+|\.+$/g, '')
+    .replace(/\.lock$/i, '-lock')
+    .replace(/^\.+|\.+$/g, '') || 'entry';
   const branchName = `promote/${dateStr}-${safeBranchSlug}`;
   if (hasCommits) {
     execFileSync('git', ['checkout', '-B', branchName], { cwd: targetTeamDir, env: gitEnv, stdio: 'ignore' });
@@ -1353,7 +1390,9 @@ export function prepareTeamPromotion(workspaceRoot, params = {}) {
     const rawContent = fs.readFileSync(privateFile, 'utf8');
     const parsed = parseYamlFrontmatter(rawContent);
 
-    const homes = Array.from(new Set([os.homedir(), getHomeDir()].filter(Boolean)));
+    const homes = Array.from(new Set([os.homedir(), getHomeDir()]
+      .map(h => (typeof h === 'string' ? h.trim() : ''))
+      .filter(h => h.length > 1 && h !== '/' && h !== '\\')));
     const COMMON_USERNAMES = new Set([
       'root', 'admin', 'administrator', 'user', 'users', 'test', 'dev', 'node',
       'app', 'web', 'www', 'www-data', 'nobody', 'daemon', 'system', 'guest',
@@ -1399,13 +1438,24 @@ export function prepareTeamPromotion(workspaceRoot, params = {}) {
     excludeNestedGitRepos: Boolean(matchedRepo?.excludeNestedGitRepos)
   }).filter(f => stripMdExt(f).toUpperCase() !== 'README');
   let targetFile = path.join(targetTeamDir, `${cleanSlug}.md`);
+  let existingMatchedFile = null;
   for (const f of existingTeamFiles) {
     if (stripMdExt(f).toLowerCase() === cleanSlug.toLowerCase()) {
+      existingMatchedFile = f;
       targetFile = path.join(path.dirname(f), `${cleanSlug}.md`);
       break;
     }
   }
   atomicWriteFileSync(targetFile, teamContent, 'utf8');
+  if (existingMatchedFile && existingMatchedFile !== targetFile && fs.existsSync(existingMatchedFile)) {
+    if (!isSameInode(existingMatchedFile, targetFile)) {
+      fs.unlinkSync(existingMatchedFile);
+    } else if (path.basename(existingMatchedFile) !== path.basename(targetFile)) {
+      try {
+        fs.renameSync(existingMatchedFile, targetFile);
+      } catch {}
+    }
+  }
 
   return {
     success: true,

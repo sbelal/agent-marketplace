@@ -30,11 +30,12 @@ const CLAUDE_HOOK_OUTPUT_LIMIT = 10000;
 const __filename = fileURLToPath(import.meta.url);
 const pluginRoot = path.dirname(path.dirname(__filename));
 
-async function main() {
+async function main(state) {
   let payload = {};
   try {
     payload = await getStdinPayload();
   } catch {}
+  state.payload = payload;
 
   const { isAntigravity } = detectHookPlatform(payload);
 
@@ -58,7 +59,12 @@ async function main() {
   }
 }
 
-main()
+const hookState = { payload: {} };
+main(hookState)
   .then(() => flushAndExit(0))
-  .catch(() => flushAndExit(0));
+  .catch(() => {
+    const { isAntigravity } = detectHookPlatform(hookState.payload);
+    emitHookMessage('', { isAntigravity });
+    flushAndExit(0);
+  });
 

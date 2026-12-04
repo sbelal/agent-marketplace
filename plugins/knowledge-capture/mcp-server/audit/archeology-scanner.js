@@ -9,9 +9,22 @@ import { scanLayerEntries } from '../retrieval/shadow-resolver.js';
  * Scans git commit log for past bugs, hotfixes, reverts, and workarounds to extract tacit knowledge candidates.
  */
 export function mineGitHistoryMemories(workspaceRoot = process.cwd(), options = {}) {
-  const maxCommits = Math.max(1, Math.min(500, parseInt(options.maxCommits, 10) || 100));
-  const gitDir = path.join(workspaceRoot, '.git');
-  if (!fs.existsSync(gitDir)) {
+  const safeOpts = (options && typeof options === 'object') ? options : {};
+  const maxCommits = Math.max(1, Math.min(500, parseInt(safeOpts.maxCommits, 10) || 100));
+  const gitEnv = getGitExecEnv();
+
+  let insideWorkTree = false;
+  try {
+    const out = execFileSync('git', ['rev-parse', '--is-inside-work-tree'], {
+      cwd: workspaceRoot,
+      encoding: 'utf8',
+      timeout: 3000,
+      env: gitEnv,
+      stdio: ['ignore', 'pipe', 'ignore']
+    }).trim();
+    insideWorkTree = out === 'true';
+  } catch {}
+  if (!insideWorkTree) {
     return {
       status: 'NOT_A_GIT_REPO',
       message: 'Workspace is not a Git repository.',
@@ -29,11 +42,20 @@ export function mineGitHistoryMemories(workspaceRoot = process.cwd(), options = 
         encoding: 'utf8',
         timeout: 5000,
         maxBuffer: 10 * 1024 * 1024,
-        env: getGitExecEnv(),
+        env: gitEnv,
         stdio: ['ignore', 'pipe', 'pipe']
       }
     );
   } catch (err) {
+    const stderrText = err?.stderr ? String(err.stderr) : String(err?.message || '');
+    if (/does not have any commits yet|unknown revision|bad default revision/i.test(stderrText)) {
+      return {
+        status: 'SUCCESS',
+        scannedCommits: 0,
+        candidatesDiscovered: 0,
+        candidates: []
+      };
+    }
     return {
       status: 'GIT_ERROR',
       message: err.message,
@@ -56,7 +78,7 @@ export function mineGitHistoryMemories(workspaceRoot = process.cwd(), options = 
     /\b(deprecat(?:ed|ion)|breaking change)\b/i
   ];
 
-  const maxResults = Math.max(1, Math.min(50, parseInt(options.limit, 10) || 10));
+  const maxResults = Math.max(1, Math.min(50, parseInt(safeOpts.limit, 10) || 10));
   let orderIdx = 0;
 
   for (const block of commitBlocks) {
@@ -84,8 +106,8 @@ export function mineGitHistoryMemories(workspaceRoot = process.cwd(), options = 
     else if (/\b(?:db|database|postgres|postgresql|sqlite|mysql|sql|mongo|mongodb)\b/i.test(fullMessage)) domain = 'database';
     else if (/\b(?:test|tests|testing|jest|vitest|mocha|pytest)\b/i.test(fullMessage)) domain = 'testing';
     else if (/\b(?:node|nodejs|node\.js|npm|pnpm|yarn|typescript|javascript|js|ts|esm)\b/i.test(fullMessage)) domain = 'javascript';
-    else if (/\b(?:python|pip|pytest|py|venv|uv)\b/i.test(fullMessage)) domain = 'python';
-    else if (/\b(?:go|golang)\b/i.test(fullMessage)) domain = 'go';
+    else if (/\b(?:python|pip|py|venv|uv)\b/i.test(fullMessage)) domain = 'python';
+    else if (/\b(?:golang|go\.mod|goroutine|gopath|go\s+(?:test|build|run|vet|fmt))\b/i.test(fullMessage)) domain = 'go';
 
     const type = (/\b(revert|workaround|gotcha)\b/i.test(lowerMsg))
       ? 'tool-gotcha'

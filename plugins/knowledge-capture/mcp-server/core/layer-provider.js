@@ -9,19 +9,32 @@ import { atomicWriteFileSync } from './memory-store.js';
  * Unified Layer Provider Pattern (Decoupling Filesystem & Multi-Team Routing from Memory Operations).
  * Provides a uniform interface across Workspace, Private, and multi-team repositories.
  */
+function isRegularFileContainedInDir(dir, filePath) {
+  try {
+    const lstat = fs.lstatSync(filePath);
+    if (!lstat.isFile() || lstat.isSymbolicLink()) return false;
+    const realDir = fs.realpathSync(dir);
+    const realFile = fs.realpathSync(filePath);
+    const rel = path.relative(realDir, realFile);
+    return Boolean(rel && rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel));
+  } catch {
+    return false;
+  }
+}
+
 function findFileCaseInsensitive(dir, fileName) {
   if (!fs.existsSync(dir)) return null;
   const directPath = path.join(dir, fileName);
-  try {
-    if (fs.existsSync(directPath) && fs.statSync(directPath).isFile()) {
-      return directPath;
-    }
-  } catch {}
+  if (isRegularFileContainedInDir(dir, directPath)) {
+    return directPath;
+  }
   try {
     const target = fileName.toLowerCase();
     const entries = fs.readdirSync(dir, { withFileTypes: true });
-    const match = entries.find(e => e.isFile() && e.name.toLowerCase() === target);
-    return match ? path.join(dir, match.name) : null;
+    const match = entries.find(e => e.isFile() && !e.isSymbolicLink() && e.name.toLowerCase() === target);
+    if (!match) return null;
+    const candidate = path.join(dir, match.name);
+    return isRegularFileContainedInDir(dir, candidate) ? candidate : null;
   } catch {
     return null;
   }
@@ -42,23 +55,20 @@ function readCanonicalSlugFromFile(filePath, fallbackBase) {
 function findFileInLayerDir(dir, cleanSlug, scanOpts = {}) {
   if (!cleanSlug || cleanSlug.toUpperCase() === 'README') return null;
 
+  const lowerTarget = cleanSlug.toLowerCase();
+  let flatFallback = null;
   const flatMatch = findFileCaseInsensitive(dir, `${cleanSlug}.md`);
   if (flatMatch) {
     const base = stripMdExt(flatMatch);
     if (base.toUpperCase() === 'README') return null;
-    return { path: flatMatch, slug: readCanonicalSlugFromFile(flatMatch, base) };
-  }
-
-  const lowerTarget = cleanSlug.toLowerCase();
-  const allMd = findMarkdownFiles(dir, scanOpts);
-  for (const filePath of allMd) {
-    const base = stripMdExt(filePath);
-    if (base.toUpperCase() === 'README') continue;
-    if (base.toLowerCase() === lowerTarget) {
-      return { path: filePath, slug: readCanonicalSlugFromFile(filePath, base) };
+    const canonical = readCanonicalSlugFromFile(flatMatch, base);
+    if (canonical.toLowerCase() === lowerTarget) {
+      return { path: flatMatch, slug: canonical };
     }
+    flatFallback = { path: flatMatch, slug: canonical };
   }
 
+  const allMd = findMarkdownFiles(dir, scanOpts);
   for (const filePath of allMd) {
     const base = stripMdExt(filePath);
     if (base.toUpperCase() === 'README') continue;
@@ -71,6 +81,18 @@ function findFileInLayerDir(dir, cleanSlug, scanOpts = {}) {
         return { path: filePath, slug: fmSlug };
       }
     } catch {}
+  }
+
+  if (flatFallback) {
+    return flatFallback;
+  }
+
+  for (const filePath of allMd) {
+    const base = stripMdExt(filePath);
+    if (base.toUpperCase() === 'README') continue;
+    if (base.toLowerCase() === lowerTarget) {
+      return { path: filePath, slug: readCanonicalSlugFromFile(filePath, base) };
+    }
   }
 
   return null;
