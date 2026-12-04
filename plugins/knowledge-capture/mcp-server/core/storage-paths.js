@@ -3,10 +3,29 @@ import path from 'node:path';
 import os from 'node:os';
 
 export function getGitExecEnv(connectTimeoutSeconds = 3) {
+  const existingSsh = typeof process.env.GIT_SSH_COMMAND === 'string' && process.env.GIT_SSH_COMMAND.trim();
   return {
     ...process.env,
     GIT_TERMINAL_PROMPT: '0',
-    GIT_SSH_COMMAND: `ssh -o BatchMode=yes -o ConnectTimeout=${connectTimeoutSeconds}`
+    GIT_SSH_COMMAND: existingSsh || `ssh -o BatchMode=yes -o ConnectTimeout=${connectTimeoutSeconds}`
+  };
+}
+
+export function stripMdExt(filePath) {
+  return path.basename(String(filePath || '').trim()).replace(/\.md$/i, '');
+}
+
+export function resolveLegacyRootDir(teamBaseDir, repo) {
+  const slug = repo && typeof repo.slug === 'string' ? repo.slug.trim() : '';
+  const defaultSubDir = slug ? path.join(teamBaseDir, slug) : teamBaseDir;
+  const usesLegacyRoot = Boolean(
+    repo?._legacyRoot &&
+    !fs.existsSync(path.join(defaultSubDir, '.git')) &&
+    (fs.existsSync(path.join(teamBaseDir, '.git')) || !fs.existsSync(defaultSubDir))
+  );
+  return {
+    dir: usesLegacyRoot ? teamBaseDir : defaultSubDir,
+    usesLegacyRoot
   };
 }
 
@@ -152,9 +171,7 @@ export function resolveStoragePaths(workspaceRoot = process.cwd()) {
     for (const repo of settings.teamRepos) {
       const slug = repo && typeof repo.slug === 'string' ? repo.slug.trim() : '';
       if (repo && slug && /^[a-z0-9_-]+$/i.test(slug) && repo.active !== false) {
-        const defaultSubDir = path.join(teamBaseDir, slug);
-        const usesLegacyRoot = Boolean(repo._legacyRoot && !fs.existsSync(defaultSubDir));
-        const dir = usesLegacyRoot ? teamBaseDir : defaultSubDir;
+        const { dir, usesLegacyRoot } = resolveLegacyRootDir(teamBaseDir, repo);
         const entry = {
           slug,
           name: repo.name || slug,
@@ -178,6 +195,7 @@ export function resolveStoragePaths(workspaceRoot = process.cwd()) {
       name: 'Default Team Memory',
       dir: teamBaseDir,
       url: settings.teamRepoUrl || '',
+      excludeNestedGitRepos: true,
       _unconfiguredFallback: !Boolean(settings.teamRepoUrl)
     });
   }

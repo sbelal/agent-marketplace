@@ -19,8 +19,8 @@ Fast-forward the local memory repositories with the latest changes from their up
 3. Report the outcome cleanly:
    - If changes were pulled, confirm that memory is now up to date.
    - If the pull fails due to uncommitted local changes, guide the user to stash, commit, or resolve them before pulling.
-   - If a team clone (`<team-repo-dir>` from `manage_team_repositories({ action: 'list' })`) is currently on a promotion branch (`promote/*`), remind the user to check out `main` before pulling:
+   - If a team clone (`<team-repo-dir>` from `manage_team_repositories({ action: 'list' })`) is currently on a promotion branch (`promote/*`), remind the user to check out the repository's default branch (`<default-branch>`, e.g. `main` or `master`) before pulling:
      ```bash
-     git -C "<team-repo-dir>" checkout main
+     git -C "<team-repo-dir>" checkout <default-branch>
      node "<plugin-root>/bin/pull.js" team
      ```

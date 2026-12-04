@@ -1,5 +1,5 @@
 import { generateDenseEmbedding, computeDenseCosineSimilarity } from './heuristic-provider.js';
-import { generateEmbedding } from './onnx-provider.js';
+import { generateEmbedding, getActiveEmbeddingConfig, getEffectiveEmbeddingProviderId } from './onnx-provider.js';
 
 /**
  * Generates synchronous multi-vector representation (128-d heuristic fallback).
@@ -25,11 +25,20 @@ export async function generateMultiVectorAsync(entry) {
   const contentText = typeof entry.body === 'string' ? entry.body : (entry.content || '');
   const entityText = `${entry.slug || ''} ${entry.domain || ''} ${entry.type || ''} ${(entry.related || []).join(' ')}`;
 
-  const [tVec, cVec, eVec] = await Promise.all([
+  const providerBefore = getEffectiveEmbeddingProviderId(getActiveEmbeddingConfig());
+  let [tVec, cVec, eVec] = await Promise.all([
     generateEmbedding(triggerText),
     generateEmbedding(contentText),
     generateEmbedding(entityText)
   ]);
+  const configAfter = getActiveEmbeddingConfig();
+  const providerAfter = getEffectiveEmbeddingProviderId(configAfter);
+  if (providerAfter !== providerBefore || tVec.length !== cVec.length || tVec.length !== eVec.length) {
+    const dim = configAfter.dimensions || tVec.length || 384;
+    tVec = generateDenseEmbedding(triggerText, dim);
+    cVec = generateDenseEmbedding(contentText, dim);
+    eVec = generateDenseEmbedding(entityText, dim);
+  }
 
   return {
     trigger_vector: tVec,

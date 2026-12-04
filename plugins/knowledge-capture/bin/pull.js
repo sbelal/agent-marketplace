@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { resolveStoragePaths, getGitExecEnv } from '../mcp-server/core/storage-paths.js';
-import { parsePorcelainZ } from '../mcp-server/core/memory-store.js';
+import { parsePorcelainZ, filterDirtyEntriesForSubdirs } from '../mcp-server/core/memory-store.js';
 
 /**
  * CLI Utility: Pull latest memory updates from Git upstream (Cross-platform, Multi-Team Support)
@@ -42,7 +42,7 @@ function detectDefaultBranch(repoDir) {
   return 'main';
 }
 
-export function pullSingleRepo(repoDir, label, repoUrl) {
+export function pullSingleRepo(repoDir, label, repoUrl, options = {}) {
   console.log(`=== Pulling ${label} (${repoDir}) ===`);
   if (!repoUrl) {
     console.log(`Notice: Repository URL is not configured for ${label}.`);
@@ -56,6 +56,7 @@ export function pullSingleRepo(repoDir, label, repoUrl) {
     return 1;
   }
 
+  const excludeDirs = options?.excludeDirs || [];
   const gitEnv = getGitExecEnv();
 
   if (!fs.existsSync(path.join(repoDir, '.git'))) {
@@ -75,12 +76,13 @@ export function pullSingleRepo(repoDir, label, repoUrl) {
     const dirtyRaw = execFileSync('git', ['status', '--porcelain', '-z'], {
       cwd: repoDir,
       encoding: 'utf8',
-      env: gitEnv
+      env: gitEnv,
+      stdio: ['ignore', 'pipe', 'pipe']
     });
-    const dirtyEntries = parsePorcelainZ(dirtyRaw);
+    const dirtyEntries = filterDirtyEntriesForSubdirs(repoDir, parsePorcelainZ(dirtyRaw), excludeDirs);
     if (dirtyEntries.length > 0) {
       console.error(`Error: ${label} working copy has uncommitted changes. Stash or commit before pulling:`);
-      console.error(dirtyEntries.join('\n'));
+      console.error(dirtyEntries.map(e => e.raw).join('\n'));
       return 1;
     }
 
@@ -117,12 +119,30 @@ export function pullSingleRepo(repoDir, label, repoUrl) {
       return 1;
     }
 
+    let hasUpstream = false;
     try {
-      execFileSync('git', ['branch', `--set-upstream-to=origin/${branch}`, branch], { cwd: repoDir, stdio: 'ignore', env: gitEnv });
+      execFileSync('git', ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'], {
+        cwd: repoDir,
+        env: gitEnv,
+        timeout: 3000,
+        stdio: ['ignore', 'pipe', 'ignore']
+      });
+      hasUpstream = true;
     } catch {}
+    if (!hasUpstream) {
+      try {
+        execFileSync('git', ['branch', `--set-upstream-to=origin/${branch}`, branch], { cwd: repoDir, stdio: 'ignore', env: gitEnv });
+      } catch {}
+    }
 
     console.log(`Executing git pull --ff-only on branch '${branch}'...`);
-    const out = execFileSync('git', ['pull', '--ff-only'], { cwd: repoDir, encoding: 'utf8', env: gitEnv });
+    const out = execFileSync('git', ['pull', '--ff-only'], {
+      cwd: repoDir,
+      encoding: 'utf8',
+      timeout: 15000,
+      env: gitEnv,
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
     console.log(out.trim());
     return 0;
   } catch (err) {
@@ -132,14 +152,26 @@ export function pullSingleRepo(repoDir, label, repoUrl) {
 }
 
 function main() {
-  const workspaceRoot = process.cwd();
+  let workspaceRoot = process.cwd();
+  const posArgs = [];
+  const rawArgs = process.argv.slice(2);
+  for (let i = 0; i < rawArgs.length; i++) {
+    const a = rawArgs[i];
+    if ((a === '--workspace' || a === '-w') && i + 1 < rawArgs.length) {
+      workspaceRoot = path.resolve(rawArgs[++i]);
+    } else if (a.startsWith('--workspace=')) {
+      workspaceRoot = path.resolve(a.slice('--workspace='.length));
+    } else {
+      posArgs.push(a);
+    }
+  }
+
   const paths = resolveStoragePaths(workspaceRoot);
   const settings = paths.settings || {};
 
-  const args = process.argv.slice(2);
-  const target = args[0] || 'team'; // 'team', 'private', 'all', or specific team slug
+  const target = posArgs[0] || 'team'; // 'team', 'private', 'all', or specific team slug
   const specificSlug = target === 'team'
-    ? (args[1] || null)
+    ? (posArgs[1] || null)
     : (target !== 'private' && target !== 'all' ? target : null);
 
   let exitCode = 0;
@@ -153,8 +185,11 @@ function main() {
         const inactiveRepo = (settings.teamRepos || []).find(r => r.slug.toLowerCase() === specificSlug.toLowerCase());
         if (inactiveRepo) {
           if (inactiveRepo._legacyRoot && !fs.existsSync(path.join(paths.teamDir, inactiveRepo.slug))) {
+            const legacyExcludeDirs = (settings.teamRepos || [])
+              .filter(r => r && r.slug && !r._legacyRoot && r.slug.toLowerCase() !== 'default')
+              .map(r => path.join(paths.teamDir, r.slug));
             console.log(`Notice: Team repository '${specificSlug}' is configured (legacy root) and currently inactive in settings. Pulling updates...`);
-            const res = pullSingleRepo(paths.teamDir, `Team Memory [${inactiveRepo.slug}]`, inactiveRepo.url);
+            const res = pullSingleRepo(paths.teamDir, `Team Memory [${inactiveRepo.slug}]`, inactiveRepo.url, { excludeDirs: legacyExcludeDirs });
             if (res !== 0) exitCode = res;
           } else if (!/^[a-z0-9_-]+$/i.test(inactiveRepo.slug)) {
             console.error(`Error: Invalid team repository slug '${inactiveRepo.slug}'.`);
@@ -178,18 +213,20 @@ function main() {
         }
       } else {
         for (const tRepo of targets) {
-          const res = pullSingleRepo(tRepo.dir, `Team Memory [${tRepo.slug}]`, tRepo.url);
+          const res = pullSingleRepo(tRepo.dir, `Team Memory [${tRepo.slug}]`, tRepo.url, { excludeDirs: tRepo.excludeDirs || [] });
           if (res !== 0) exitCode = res;
           console.log('');
         }
       }
     } else if (paths.activeTeamDirs && paths.activeTeamDirs.length > 0) {
       for (const tRepo of paths.activeTeamDirs) {
-        const res = pullSingleRepo(tRepo.dir, `Team Memory [${tRepo.slug}]`, tRepo.url);
+        const res = pullSingleRepo(tRepo.dir, `Team Memory [${tRepo.slug}]`, tRepo.url, { excludeDirs: tRepo.excludeDirs || [] });
         if (res !== 0) exitCode = res;
         console.log('');
       }
-    } else if ((!settings.teamRepos || settings.teamRepos.length === 0) && settings.teamRepoUrl) {
+    } else if (settings.teamRepos && settings.teamRepos.length > 0) {
+      console.log('=== Team Memory Layer ===\nNotice: All configured team repositories are currently inactive in settings.json.\n');
+    } else if (settings.teamRepoUrl) {
       const res = pullSingleRepo(paths.teamDir, 'Team Memory Layer', settings.teamRepoUrl);
       if (res !== 0) exitCode = res;
       console.log('');

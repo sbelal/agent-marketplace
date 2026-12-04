@@ -21,7 +21,8 @@ import { fileURLToPath } from 'node:url';
 import {
   getStdinPayload,
   detectHookPlatform,
-  emitHookMessage
+  emitHookMessage,
+  flushAndExit
 } from './hook-runtime.js';
 
 const CLAUDE_HOOK_OUTPUT_LIMIT = 10000;
@@ -58,6 +59,6 @@ async function main() {
 }
 
 main()
-  .then(() => process.exit(0))
-  .catch(() => process.exit(0));
+  .then(() => flushAndExit(0))
+  .catch(() => flushAndExit(0));
 

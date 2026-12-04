@@ -6,13 +6,14 @@ import { fileURLToPath } from 'node:url';
 import { execFileSync, execFile } from 'node:child_process';
 import { getLayerStatistics } from '../mcp-server/memory-service.js';
 import { resolveStoragePaths, getHomeDir, getGitExecEnv } from '../mcp-server/core/storage-paths.js';
-import { parsePorcelainZ } from '../mcp-server/core/memory-store.js';
+import { parsePorcelainZ, filterDirtyEntriesForSubdirs } from '../mcp-server/core/memory-store.js';
 import { findMarkdownFiles } from '../mcp-server/retrieval/shadow-resolver.js';
 import {
   getStdinPayload,
   resolveHookWorkspace,
   detectHookPlatform,
-  emitHookMessage
+  emitHookMessage,
+  flushAndExit
 } from './hook-runtime.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -30,7 +31,7 @@ const pluginRoot = path.dirname(__dirname);
  * 5. Output injectSteps system message via stdout complying with the Antigravity hook schema
  */
 
-function safeGitPullAsync(repoDir) {
+function safeGitPullAsync(repoDir, excludeDirs = []) {
   return new Promise((resolve) => {
     if (!fs.existsSync(path.join(repoDir, '.git'))) {
       return resolve(false);
@@ -73,16 +74,12 @@ function safeGitPullAsync(repoDir) {
         env: gitEnv
       }, (err2, dirtyOut) => {
         if (err2) return resolve('failed');
-        const dirty = parsePorcelainZ(dirtyOut || '');
+        const dirty = filterDirtyEntriesForSubdirs(repoDir, parsePorcelainZ(dirtyOut || ''), excludeDirs);
         if (dirty.length > 0) {
           return resolve('dirty');
         }
 
-        execFile('git', ['branch', `--set-upstream-to=origin/${branch}`, branch], {
-          cwd: repoDir,
-          timeout: 2000,
-          env: gitEnv
-        }, () => {
+        const doPull = () => {
           execFile('git', ['pull', '--ff-only'], {
             cwd: repoDir,
             encoding: 'utf8',
@@ -92,6 +89,21 @@ function safeGitPullAsync(repoDir) {
             if (err3) return resolve('failed');
             resolve('success');
           });
+        };
+
+        execFile('git', ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'], {
+          cwd: repoDir,
+          timeout: 2000,
+          env: gitEnv
+        }, (errUp) => {
+          if (!errUp) {
+            return doPull();
+          }
+          execFile('git', ['branch', `--set-upstream-to=origin/${branch}`, branch], {
+            cwd: repoDir,
+            timeout: 2000,
+            env: gitEnv
+          }, doPull);
         });
       });
     });
@@ -196,7 +208,7 @@ function checkPluginUpdateNotice(pluginRoot, pluginName, homeDir) {
       if (fs.existsSync(manifestPath)) {
         try {
           const currentVersion = JSON.parse(fs.readFileSync(manifestPath, 'utf8')).version || '1.0.0';
-          const permManifest = path.join(homeDir, '.gemini', 'sources', 'agent-marketplace', 'plugins', pluginName, 'plugin.json');
+          const permManifest = path.join(geminiBase, 'sources', 'agent-marketplace', 'plugins', pluginName, 'plugin.json');
           if (fs.existsSync(permManifest)) {
             const availVersion = JSON.parse(fs.readFileSync(permManifest, 'utf8')).version || currentVersion;
             if (compareSemver(currentVersion, availVersion) > 0) {
@@ -258,7 +270,7 @@ async function main(hookState = {}) {
     for (const tRepo of paths.activeTeamDirs) {
       if (tRepo.url) {
         pullTasks.push(
-          safeGitPullAsync(tRepo.dir).then((res) => {
+          safeGitPullAsync(tRepo.dir, tRepo.excludeDirs || []).then((res) => {
             let status = 'Offline / Remote unavailable';
             if (res === 'success') status = 'Synchronized (Git pull successful)';
             else if (res === 'on-promote-branch') status = 'On promotion branch (manual pull required)';
@@ -365,11 +377,11 @@ async function main(hookState = {}) {
 const hookState = { payload: {} };
 main(hookState)
   .then(() => {
-    process.exit(0);
+    flushAndExit(0);
   })
   .catch(() => {
     // Ensure hook never crashes the agent startup
     const { isAntigravity } = detectHookPlatform(hookState.payload);
     emitHookMessage(isAntigravity ? '' : '[knowledge-capture] Startup check completed.', { isAntigravity });
-    process.exit(0);
+    flushAndExit(0);
   });

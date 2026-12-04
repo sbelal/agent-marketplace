@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import path from 'node:path';
 import { getLayerStatistics } from '../mcp-server/memory-service.js';
 
 /**
@@ -7,8 +8,25 @@ import { getLayerStatistics } from '../mcp-server/memory-service.js';
  */
 
 function main() {
-  const workspaceRoot = process.cwd();
+  let workspaceRoot = process.cwd();
+  let jsonOutput = false;
+  const args = process.argv.slice(2);
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if ((a === '--workspace' || a === '-w') && i + 1 < args.length) {
+      workspaceRoot = path.resolve(args[++i]);
+    } else if (a.startsWith('--workspace=')) {
+      workspaceRoot = path.resolve(a.slice('--workspace='.length));
+    } else if (a === '--json') {
+      jsonOutput = true;
+    }
+  }
+
   const stats = getLayerStatistics(workspaceRoot);
+  if (jsonOutput) {
+    console.log(JSON.stringify(stats, null, 2));
+    return;
+  }
 
   console.log('=== Knowledge Capture Memory Status ===\n');
 

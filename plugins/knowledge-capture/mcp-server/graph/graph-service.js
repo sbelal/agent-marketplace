@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { getDatabase } from '../db/connection.js';
-import { normalizeWorkspaceId } from '../core/storage-paths.js';
+import { normalizeWorkspaceId, stripMdExt } from '../core/storage-paths.js';
 import { scanLayerEntries } from '../retrieval/shadow-resolver.js';
 import { isIndexDirty } from '../retrieval/hybrid-search.js';
 import { loadScopedTelemetryMap, pickTelemetryEntry } from '../db/telemetry.js';
@@ -20,15 +20,16 @@ export function syncSqliteMetadata(workspaceRoot = process.cwd()) {
  * Pure read query adhering to CQS (does not mutate SQLite metadata).
  */
 export function getKnowledgeGraphData(workspaceRoot) {
+  const resolvedRoot = path.resolve(workspaceRoot || process.cwd());
   const db = getDatabase();
-  const currentWsId = normalizeWorkspaceId(workspaceRoot);
-  const teleLookup = loadScopedTelemetryMap(workspaceRoot, db);
+  const currentWsId = normalizeWorkspaceId(resolvedRoot);
+  const teleLookup = loadScopedTelemetryMap(resolvedRoot, db);
 
   let rawNodes = [];
   let rawLinks = [];
 
-  if (db && !isIndexDirty(workspaceRoot)) {
-    const { layerDirs } = getIndexLayerDirs(workspaceRoot);
+  if (db && !isIndexDirty(resolvedRoot)) {
+    const { layerDirs } = getIndexLayerDirs(resolvedRoot);
     const partitionOrderMap = new Map();
     layerDirs.forEach((ld, idx) => {
       const pKey = `${ld.wsId}:${ld.layer}:${ld.teamSlug || ''}`;
@@ -44,7 +45,7 @@ export function getKnowledgeGraphData(workspaceRoot) {
     `).all(currentWsId);
 
     rawLinks = db.prepare(`
-      SELECT DISTINCT source_layer, source_team_slug, source_slug as source, target_slug as target, rel_type as type
+      SELECT DISTINCT source_layer, source_team_slug, source_path, source_slug as source, target_slug as target, rel_type as type
       FROM memories_graph
       WHERE workspace_id = ? OR workspace_id = 'global'
     `).all(currentWsId);
@@ -52,7 +53,7 @@ export function getKnowledgeGraphData(workspaceRoot) {
     const overrideMap = new Map();
     for (const l of rawLinks) {
       if (l.type === 'overrides') {
-        const ovKey = `${l.source_layer}:${l.source_team_slug || ''}:${String(l.source || '').toLowerCase()}`;
+        const ovKey = `${l.source_layer}:${l.source_team_slug || ''}:${l.source_path || ''}:${String(l.source || '').toLowerCase()}`;
         if (!overrideMap.has(ovKey)) overrideMap.set(ovKey, []);
         overrideMap.get(ovKey).push(String(l.target || '').toLowerCase());
       }
@@ -79,7 +80,7 @@ export function getKnowledgeGraphData(workspaceRoot) {
         continue;
       }
       seenSlugs.add(slugLower);
-      const ovKey = `${r.layer}:${r.team_slug || ''}:${slugLower}`;
+      const ovKey = `${r.layer}:${r.team_slug || ''}:${r.path || ''}:${slugLower}`;
       const targets = overrideMap.get(ovKey) || [];
       for (const t of targets) {
         if (t) overriddenSlugs.add(t);
@@ -102,11 +103,12 @@ export function getKnowledgeGraphData(workspaceRoot) {
         recalled_count: tEntry?.recalled_count || 0,
         test_pass_count: tEntry?.test_pass_count || 0,
         test_fail_count: tEntry?.test_fail_count || 0,
-        efficacy_score: typeof tEntry?.efficacy_score === 'number' ? tEntry.efficacy_score : 1.0
+        efficacy_score: typeof tEntry?.efficacy_score === 'number' ? tEntry.efficacy_score : 1.0,
+        _path: r.path || ''
       };
     });
   } else {
-    const { activeEntries } = scanLayerEntries(workspaceRoot, 'all');
+    const { activeEntries } = scanLayerEntries(resolvedRoot, 'all');
 
     rawNodes = activeEntries.map(e => {
       const entryWsId = e.layerKey === 'workspace' ? currentWsId : 'global';
@@ -124,7 +126,8 @@ export function getKnowledgeGraphData(workspaceRoot) {
         recalled_count: tEntry?.recalled_count || 0,
         test_pass_count: tEntry?.test_pass_count || 0,
         test_fail_count: tEntry?.test_fail_count || 0,
-        efficacy_score: typeof tEntry?.efficacy_score === 'number' ? tEntry.efficacy_score : 1.0
+        efficacy_score: typeof tEntry?.efficacy_score === 'number' ? tEntry.efficacy_score : 1.0,
+        _path: e.file || ''
       };
     });
 
@@ -132,12 +135,13 @@ export function getKnowledgeGraphData(workspaceRoot) {
     for (const entry of activeEntries) {
       if (Array.isArray(entry.related)) {
         for (const rel of entry.related) {
-          const key = `${entry.slug}->${rel}:related`;
+          const key = `${entry.file || entry.slug}->${rel}:related`;
           if (rel && !seenFallbackLinks.has(key)) {
             seenFallbackLinks.add(key);
             rawLinks.push({
               source_layer: entry.layerKey,
               source_team_slug: entry.teamSlug || '',
+              source_path: entry.file || '',
               source: entry.slug,
               target: rel,
               type: 'related'
@@ -147,12 +151,13 @@ export function getKnowledgeGraphData(workspaceRoot) {
       }
       if (entry.overridesList) {
         for (const ov of entry.overridesList) {
-          const key = `${entry.slug}->${ov}:overrides`;
+          const key = `${entry.file || entry.slug}->${ov}:overrides`;
           if (ov && !seenFallbackLinks.has(key)) {
             seenFallbackLinks.add(key);
             rawLinks.push({
               source_layer: entry.layerKey,
               source_team_slug: entry.teamSlug || '',
+              source_path: entry.file || '',
               source: entry.slug,
               target: ov,
               type: 'overrides'
@@ -176,6 +181,7 @@ export function getKnowledgeGraphData(workspaceRoot) {
   const nodes = Array.from(nodeMap.values());
   const validNodeIdLookup = new Map(nodes.map(n => [n.id.toLowerCase(), n.id]));
   const activeNodeKeys = new Set(nodes.map(n => `${n.layer}:${n.team_slug || ''}:${n.slug.toLowerCase()}`));
+  const activeNodePathKeys = new Set(nodes.map(n => `${n.layer}:${n.team_slug || ''}:${n._path || ''}:${n.slug.toLowerCase()}`));
 
   const now = Date.now();
   for (const node of nodes) {
@@ -187,11 +193,16 @@ export function getKnowledgeGraphData(workspaceRoot) {
   const seenValidLinks = new Set();
 
   for (const l of rawLinks) {
-    // Exclude links originating from shadowed lower-tier memories
-    if (l.source_layer && !activeNodeKeys.has(`${l.source_layer}:${l.source_team_slug || ''}:${l.source.toLowerCase()}`)) {
+    // Exclude links originating from shadowed lower-tier or shadowed sibling memories
+    const sourceSlugLower = String(l.source || '').toLowerCase();
+    if (l.source_path) {
+      if (!activeNodePathKeys.has(`${l.source_layer}:${l.source_team_slug || ''}:${l.source_path}:${sourceSlugLower}`)) {
+        continue;
+      }
+    } else if (l.source_layer && !activeNodeKeys.has(`${l.source_layer}:${l.source_team_slug || ''}:${sourceSlugLower}`)) {
       continue;
     }
-    const canonicalSource = validNodeIdLookup.get(String(l.source || '').toLowerCase());
+    const canonicalSource = validNodeIdLookup.get(sourceSlugLower);
     const canonicalTarget = validNodeIdLookup.get(String(l.target || '').toLowerCase());
     if (canonicalSource && canonicalTarget) {
       const linkKey = `${canonicalSource.toLowerCase()}->${canonicalTarget.toLowerCase()}:${l.type}`;
@@ -225,6 +236,7 @@ export function getKnowledgeGraphData(workspaceRoot) {
     node.forwardlinks = outgoingMap.get(node.id) || [];
     node.incomingCount = node.backlinks.length;
     node.outgoingCount = node.forwardlinks.length;
+    delete node._path;
   }
 
   const avgEfficacy = nodes.length
@@ -252,7 +264,7 @@ export function getKnowledgeGraphData(workspaceRoot) {
  */
 export function getMemoryGraphNeighbors(workspaceRoot, slug, options = {}) {
   if (!slug) return { slug: '', outgoing: [], incoming: [] };
-  const cleanSlug = path.basename(slug.trim()).replace(/\.md$/i, '');
+  const cleanSlug = stripMdExt(slug);
   const cleanKey = cleanSlug.toLowerCase();
   const depth = typeof options === 'number' ? options : (options.depth || 1);
 
@@ -293,7 +305,7 @@ export function getMemorySpanningTree(workspaceRoot, rootSlug, options = {}) {
     return { rootSlug: '', depth: maxDepth, totalDiscovered: 0, nodes: [], links: [], contextEnvelope: '' };
   }
 
-  const cleanRoot = path.basename(rootSlug.trim()).replace(/\.md$/i, '').toLowerCase();
+  const cleanRoot = stripMdExt(rootSlug).toLowerCase();
   const graph = getKnowledgeGraphData(workspaceRoot);
   const nodeLookup = new Map(graph.nodes.map(n => [n.id.toLowerCase(), n]));
 

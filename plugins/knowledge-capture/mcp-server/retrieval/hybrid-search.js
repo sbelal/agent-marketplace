@@ -1,11 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { getDatabase } from '../db/connection.js';
-import { normalizeWorkspaceId } from '../core/storage-paths.js';
-import { parseYamlFrontmatter } from '../core/yaml-parser.js';
+import { normalizeWorkspaceId, stripMdExt } from '../core/storage-paths.js';
+import { parseYamlFrontmatter, parseInlineArrayOrList } from '../core/yaml-parser.js';
 import { findMarkdownFiles, scanLayerEntries } from './shadow-resolver.js';
 import { tokenizeText, computeCosineSimilarity } from '../embeddings/heuristic-provider.js';
-import { getActiveEmbeddingConfig, generateEmbedding } from '../embeddings/onnx-provider.js';
+import { getActiveEmbeddingConfig, getEffectiveEmbeddingProviderId, generateEmbedding } from '../embeddings/onnx-provider.js';
 import { generateMultiVector, generateMultiVectorAsync, computeMultiVectorSimilarity } from '../embeddings/multi-vector.js';
 import { emitTelemetryEvent, loadScopedTelemetryMap, pickTelemetryEntry } from '../db/telemetry.js';
 import { syncSqliteCore, getIndexLayerDirs, bufferOrJsonToArray, has384ProviderMismatch } from '../db/indexer.js';
@@ -63,7 +63,7 @@ export function isIndexDirty(workspaceRoot = process.cwd()) {
   for (const { dir, wsId, layer, teamSlug, excludeDirs, excludeNestedGitRepos } of layerDirs) {
     const files = findMarkdownFiles(dir, { excludeDirs, excludeNestedGitRepos });
     for (const f of files) {
-      const base = path.basename(f, '.md');
+      const base = stripMdExt(f);
       if (base.toUpperCase() === 'README') continue;
       diskCount++;
       try {
@@ -120,7 +120,7 @@ export function searchMemoriesFileBasedFallback(workspaceRoot, queryText, option
   const tokens = tokenizeText(queryText);
   if (!tokens.length) return [];
 
-  const currentWsId = normalizeWorkspaceId(workspaceRoot);
+  const currentWsId = normalizeWorkspaceId(path.resolve(workspaceRoot || process.cwd()));
   const teleLookup = loadScopedTelemetryMap(workspaceRoot, null);
 
   const scored = [];
@@ -171,7 +171,7 @@ export function searchMemoriesFileBasedFallback(workspaceRoot, queryText, option
     return b.precedenceTier - a.precedenceTier;
   });
 
-  const limit = options.limit || 5;
+  const limit = Math.max(1, Number(options.limit) || 5);
   const topResults = scored.slice(0, limit).map(({ _filePath, ...cand }) => {
     if (options.format === 'full' && _filePath && fs.existsSync(_filePath)) {
       try {
@@ -220,8 +220,9 @@ export async function searchMemoriesHybrid(workspaceRoot, queryText, options = {
   if (queryTokens.length === 0) return [];
 
   const activeConfig = getActiveEmbeddingConfig();
-  const queryVec = await generateEmbedding(cleanQuery, activeConfig.dimensions);
-  const effectiveConfig = getActiveEmbeddingConfig();
+  let queryVec = await generateEmbedding(cleanQuery, activeConfig.dimensions);
+  let effectiveConfig = getActiveEmbeddingConfig();
+  let effectiveProviderId = getEffectiveEmbeddingProviderId(effectiveConfig);
   const { layerDirs, currentWsId } = getIndexLayerDirs(workspaceRoot);
   const teleLookup = loadScopedTelemetryMap(workspaceRoot, db);
 
@@ -235,18 +236,18 @@ export async function searchMemoriesHybrid(workspaceRoot, queryText, options = {
   });
 
   const rawMemRows = db.prepare(`
-    SELECT m.slug, m.layer, m.team_slug, m.workspace_id, m.domain, m.type, m.trigger, m.path, m.mtime,
+    SELECT m.slug, m.layer, m.team_slug, m.workspace_id, m.domain, m.type, m.trigger, m.path, m.mtime, m.size,
            m.trigger_vector, m.content_vector, m.entity_vector
     FROM memories m
     WHERE (m.workspace_id = ? OR m.workspace_id = 'global')
   `).all(currentWsId);
 
-  const provider384Mismatch = has384ProviderMismatch(db, effectiveConfig);
+  let provider384Mismatch = has384ProviderMismatch(db, effectiveConfig);
   const dimVecMap = new Map();
   if (!provider384Mismatch) {
     try {
       const dimRows = db.prepare(`
-        SELECT workspace_id, layer, team_slug, path, mtime, trigger_vector, content_vector, entity_vector
+        SELECT workspace_id, layer, team_slug, path, mtime, size, trigger_vector, content_vector, entity_vector
         FROM memory_vectors
         WHERE (workspace_id = ? OR workspace_id = 'global') AND dimensions = ?
       `).all(currentWsId, effectiveConfig.dimensions);
@@ -259,12 +260,12 @@ export async function searchMemoriesHybrid(workspaceRoot, queryText, options = {
   const overrideMap = new Map();
   try {
     const overrideRows = db.prepare(`
-      SELECT source_layer, source_team_slug, source_slug, target_slug
+      SELECT source_layer, source_team_slug, source_path, source_slug, target_slug
       FROM memories_graph
       WHERE (workspace_id = ? OR workspace_id = 'global') AND rel_type = 'overrides'
     `).all(currentWsId);
     for (const ov of overrideRows) {
-      const ovKey = `${ov.source_layer}:${ov.source_team_slug || ''}:${String(ov.source_slug || '').toLowerCase()}`;
+      const ovKey = `${ov.source_layer}:${ov.source_team_slug || ''}:${ov.source_path || ''}:${String(ov.source_slug || '').toLowerCase()}`;
       if (!overrideMap.has(ovKey)) overrideMap.set(ovKey, []);
       overrideMap.get(ovKey).push(String(ov.target_slug || '').toLowerCase());
     }
@@ -299,7 +300,7 @@ export async function searchMemoriesHybrid(workspaceRoot, queryText, options = {
       continue;
     }
     seenSlugs.add(slugLower);
-    const ovKey = `${r.layer}:${r.team_slug || ''}:${slugLower}`;
+    const ovKey = `${r.layer}:${r.team_slug || ''}:${r.path || ''}:${slugLower}`;
     const targets = overrideMap.get(ovKey) || [];
     for (const t of targets) {
       if (t) overriddenSlugs.add(t);
@@ -308,16 +309,41 @@ export async function searchMemoriesHybrid(workspaceRoot, queryText, options = {
     allRowsMap.set(slugLower, r);
   }
 
-  const vecCandidates = [];
+  const parsedContentCache = new Map();
+  const loadFallbackFields = (row) => {
+    if (!row.path) return { body: '', related: [] };
+    if (parsedContentCache.has(row.path)) return parsedContentCache.get(row.path);
+    let body = '';
+    let related = [];
+    try {
+      if (fs.existsSync(row.path)) {
+        const parsed = parseYamlFrontmatter(fs.readFileSync(row.path, 'utf8'));
+        body = parsed.body || '';
+        related = parseInlineArrayOrList(parsed.frontmatter?.related);
+      }
+    } catch {}
+    const info = { body, related };
+    parsedContentCache.set(row.path, info);
+    return info;
+  };
+
+  let rowVectors = [];
   for (const row of activeRows) {
     let multiVec = null;
     if (!provider384Mismatch) {
       try {
         const dimKey = `${row.workspace_id}:${row.layer}:${row.team_slug || ''}:${row.path}`;
         const dimRow = dimVecMap.get(dimKey);
+        const dimSizeMatches = dimRow && (
+          dimRow.size === null ||
+          dimRow.size === undefined ||
+          row.size === null ||
+          row.size === undefined ||
+          dimRow.size === row.size
+        );
         const tRaw = isVectorTupleValidForDim(row.trigger_vector, row.content_vector, row.entity_vector, effectiveConfig.dimensions)
           ? row
-          : (dimRow && dimRow.mtime === row.mtime ? dimRow : null);
+          : (dimRow && dimRow.mtime === row.mtime && dimSizeMatches ? dimRow : null);
         if (tRaw && tRaw.trigger_vector && tRaw.content_vector && tRaw.entity_vector) {
           const tVec = bufferOrJsonToArray(tRaw.trigger_vector);
           const cVec = bufferOrJsonToArray(tRaw.content_vector);
@@ -334,28 +360,71 @@ export async function searchMemoriesHybrid(workspaceRoot, queryText, options = {
     }
 
     if (!multiVec) {
+      const fb = loadFallbackFields(row);
       if (effectiveConfig.engine === 'onnx') {
         multiVec = await generateMultiVectorAsync({
           trigger: row.trigger,
-          body: '',
+          body: fb.body,
           slug: row.slug,
           domain: row.domain,
-          type: row.type
+          type: row.type,
+          related: fb.related
         });
       } else {
         multiVec = generateMultiVector({
           trigger: row.trigger,
-          body: '',
+          body: fb.body,
           slug: row.slug,
           domain: row.domain,
-          type: row.type
+          type: row.type,
+          related: fb.related
         });
       }
     }
 
-    const multiVecSim = computeMultiVectorSimilarity(queryVec, multiVec);
-    vecCandidates.push({ slugLower: row.slug.toLowerCase(), slug: row.slug, layer: row.layer, row, multiVecSim });
+    rowVectors.push({ row, multiVec });
   }
+
+  // If ONNX failed mid-loop during fallback recomputation, re-align query & all candidates cleanly under fallback provider
+  const postLoopConfig = getActiveEmbeddingConfig();
+  const postLoopProvider = getEffectiveEmbeddingProviderId(postLoopConfig);
+  if (postLoopProvider !== effectiveProviderId) {
+    effectiveConfig = postLoopConfig;
+    effectiveProviderId = postLoopProvider;
+    provider384Mismatch = true;
+    queryVec = await generateEmbedding(cleanQuery, effectiveConfig.dimensions);
+    const recomputed = [];
+    for (const { row } of rowVectors) {
+      const fb = loadFallbackFields(row);
+      const multiVec = effectiveConfig.engine === 'onnx'
+        ? await generateMultiVectorAsync({
+            trigger: row.trigger,
+            body: fb.body,
+            slug: row.slug,
+            domain: row.domain,
+            type: row.type,
+            related: fb.related
+          })
+        : generateMultiVector({
+            trigger: row.trigger,
+            body: fb.body,
+            slug: row.slug,
+            domain: row.domain,
+            type: row.type,
+            related: fb.related
+          });
+      recomputed.push({ row, multiVec });
+    }
+    rowVectors = recomputed;
+  }
+
+  const vecCandidates = rowVectors.map(({ row, multiVec }) => ({
+    slugLower: row.slug.toLowerCase(),
+    slug: row.slug,
+    layer: row.layer,
+    row,
+    multiVecSim: computeMultiVectorSimilarity(queryVec, multiVec)
+  }));
 
   vecCandidates.sort((a, b) => b.multiVecSim - a.multiVecSim);
   const vecRankMap = new Map();
@@ -371,12 +440,12 @@ export async function searchMemoriesHybrid(workspaceRoot, queryText, options = {
     const ftsQuery = ftsTokens.map(tok => `"${tok}"*`).join(' OR ');
     try {
       const stmt = db.prepare(`
-        SELECT f.slug, f.layer, f.team_slug, f.workspace_id, f.domain, f.type, f.trigger, f.content, bm25(memories_fts) as bm25_score
+        SELECT f.slug, f.layer, f.team_slug, f.workspace_id, f.domain, f.type, f.trigger, f.content, f.path, bm25(memories_fts) as bm25_score
         FROM memories_fts f
         WHERE memories_fts MATCH ?
           AND (f.workspace_id = ? OR f.workspace_id = 'global')
         ORDER BY bm25_score ASC
-        LIMIT 50
+        LIMIT 200
       `);
       ftsMatches = stmt.all(ftsQuery, currentWsId);
     } catch {
@@ -390,7 +459,11 @@ export async function searchMemoriesHybrid(workspaceRoot, queryText, options = {
     const slugLower = row.slug.toLowerCase();
     const teamSlug = row.team_slug || '';
     const activeRow = allRowsMap.get(slugLower);
-    const isActiveMatch = activeRow && activeRow.layer === row.layer && (activeRow.team_slug || '') === teamSlug;
+    const isActiveMatch =
+      activeRow &&
+      activeRow.layer === row.layer &&
+      (activeRow.team_slug || '') === teamSlug &&
+      (!row.path || activeRow.path === row.path);
     if (isActiveMatch && !ftsRankMap.has(slugLower)) {
       activeFtsRank++;
       ftsRankMap.set(slugLower, { rank: activeFtsRank, bm25_score: row.bm25_score, row });
@@ -406,7 +479,7 @@ export async function searchMemoriesHybrid(workspaceRoot, queryText, options = {
   const graphStmt = db.prepare(`
     SELECT target_slug, rel_type FROM memories_graph
     WHERE (workspace_id = ? OR workspace_id = 'global')
-      AND source_layer = ? AND source_team_slug = ? AND LOWER(source_slug) = ?
+      AND source_layer = ? AND source_team_slug = ? AND source_path = ? AND LOWER(source_slug) = ?
       AND rel_type = 'related'
   `);
 
@@ -432,15 +505,25 @@ export async function searchMemoriesHybrid(workspaceRoot, queryText, options = {
     const maxTheoreticalRrf = 1.0 / 61.0;
     let confidenceDecimal = Math.min(1.0, Math.max(0.01, rrfScore / maxTheoreticalRrf));
 
-    // Calibrate pure-semantic matches in hybrid mode by true vector cosine strength
-    if (mode === 'hybrid' && !ftsItem && vecItem) {
-      const rankDecay = 61.0 / (k + vecItem.rank);
-      const simNormalized = Math.min(1.0, Math.max(0, (vecItem.sim - 0.12) / 0.33));
-      const semanticConf = (0.20 + 0.65 * simNormalized) * rankDecay;
-      confidenceDecimal = Math.min(1.0, Math.max(0.01, semanticConf));
+    const computeCalibratedSemantic = (item) => {
+      const rankDecay = 61.0 / (k + item.rank);
+      const simNormalized = Math.min(1.0, Math.max(0, (item.sim - 0.12) / 0.33));
+      return Math.min(1.0, Math.max(0.01, (0.20 + 0.65 * simNormalized) * rankDecay));
+    };
+
+    if (mode === 'multi_vector' && vecItem) {
+      confidenceDecimal = computeCalibratedSemantic(vecItem);
+    } else if (mode === 'hybrid' && vecItem) {
+      const semanticConf = computeCalibratedSemantic(vecItem);
+      if (!ftsItem) {
+        confidenceDecimal = semanticConf;
+      } else {
+        const ftsContribution = 0.45 * (61.0 / (k + ftsItem.rank));
+        confidenceDecimal = Math.min(1.0, Math.max(confidenceDecimal, semanticConf + 0.15 * ftsContribution));
+      }
     }
 
-    const graphRows = graphStmt.all(currentWsId, baseRow.layer, baseRow.team_slug || '', slugLower);
+    const graphRows = graphStmt.all(currentWsId, baseRow.layer, baseRow.team_slug || '', baseRow.path || '', slugLower);
 
     const tEntry = pickTelemetryEntry(
       teleLookup,
@@ -493,7 +576,7 @@ export async function searchMemoriesHybrid(workspaceRoot, queryText, options = {
     return b.precedenceTier - a.precedenceTier;
   });
 
-  const limit = options.limit || 5;
+  const limit = Math.max(1, Number(options.limit) || 5);
   const topResults = results.slice(0, limit);
 
   // Asynchronous non-blocking telemetry emitter (preserves CQS while recording recall metrics)

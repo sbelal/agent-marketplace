@@ -57,6 +57,9 @@ export function setupEnvironment(options = {}) {
     }
   }
 
+  const preExistingLegacyUrl = typeof settings.teamRepoUrl === 'string' ? settings.teamRepoUrl.trim() : '';
+  const RESERVED_TEAM_SLUGS = new Set(['all', 'team', 'private', 'workspace']);
+
   function validateSafeGitUrl(url) {
     if (url && String(url).trim().startsWith('-')) {
       throw new Error('Invalid repository URL: must not start with "-".');
@@ -64,26 +67,29 @@ export function setupEnvironment(options = {}) {
   }
 
   function assertSafeSlug(slug) {
-    const clean = String(slug || '').trim();
+    const clean = String(slug || '').trim().toLowerCase();
     if (!clean || !/^[a-z0-9_-]+$/i.test(clean)) {
       throw new Error(`Invalid team repository slug "${slug}". Only alphanumeric, "-", and "_" characters are permitted.`);
     }
-    return clean.toLowerCase();
+    if (RESERVED_TEAM_SLUGS.has(clean)) {
+      throw new Error(`Team repository slug "${slug}" is reserved and cannot be used.`);
+    }
+    return clean;
   }
 
   if (options.privateRepoUrl !== undefined) {
-    const cleanPriv = options.privateRepoUrl.trim();
+    const cleanPriv = String(options.privateRepoUrl || '').trim();
     validateSafeGitUrl(cleanPriv);
     settings.privateRepoUrl = cleanPriv;
   }
-  if (options.teamRepoUrl !== undefined && !options.teamRepoSlug) {
-    const cleanTeam = options.teamRepoUrl.trim();
+  const rawTeamUrlOpt = options.teamRepoUrl !== undefined ? options.teamRepoUrl : options.teamUrl;
+  if (rawTeamUrlOpt !== undefined && !options.teamRepoSlug) {
+    const cleanTeam = String(rawTeamUrlOpt || '').trim();
     validateSafeGitUrl(cleanTeam);
-    const previousLegacyUrl = settings.teamRepoUrl;
     settings.teamRepoUrl = cleanTeam;
     if (!cleanTeam) {
       settings.teamRepos = settings.teamRepos.filter(
-        r => r && !r._legacyRoot && !(r.slug && r.slug.toLowerCase() === 'default' && (!previousLegacyUrl || r.url === previousLegacyUrl))
+        r => r && !r._legacyRoot && !(r.slug && r.slug.toLowerCase() === 'default' && (!preExistingLegacyUrl || r.url === preExistingLegacyUrl))
       );
     }
   }
@@ -95,11 +101,16 @@ export function setupEnvironment(options = {}) {
   const teamUrl = (options.teamRepoUrl || options.teamUrl || '').trim();
   if (teamUrl) {
     validateSafeGitUrl(teamUrl);
-    const slug = options.teamRepoSlug ? assertSafeSlug(options.teamRepoSlug) : deriveTeamRepoSlug(teamUrl);
-    if (slug.toLowerCase() !== 'default' && settings.teamRepoUrl && settings.teamRepos.length === 0) {
+    const slug = assertSafeSlug(options.teamRepoSlug || deriveTeamRepoSlug(teamUrl));
+    if (
+      slug.toLowerCase() !== 'default' &&
+      preExistingLegacyUrl &&
+      preExistingLegacyUrl !== teamUrl &&
+      settings.teamRepos.length === 0
+    ) {
       settings.teamRepos.push({
         slug: 'default',
-        url: settings.teamRepoUrl,
+        url: preExistingLegacyUrl,
         active: true,
         name: 'Default Team',
         _legacyRoot: true
@@ -233,10 +244,11 @@ export function setupEnvironment(options = {}) {
 
   // Initialize Team Git repositories if configured
   if (Array.isArray(settings.teamRepos) && settings.teamRepos.length > 0) {
+    const resolvedTeamRoot = path.resolve(teamDir);
+    const hasLegacyRootGit = fs.existsSync(path.join(resolvedTeamRoot, '.git'));
     for (const repo of settings.teamRepos) {
       if (repo && repo.slug && repo.url && repo.active !== false) {
         const safeSlug = assertSafeSlug(repo.slug);
-        const resolvedTeamRoot = path.resolve(teamDir);
         const repoTargetDir = path.resolve(resolvedTeamRoot, safeSlug);
         if (repo._legacyRoot && !fs.existsSync(repoTargetDir)) {
           ensureRepoInitialized(resolvedTeamRoot, repo.url);
@@ -244,6 +256,18 @@ export function setupEnvironment(options = {}) {
         }
         const rel = path.relative(resolvedTeamRoot, repoTargetDir);
         if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+          if (hasLegacyRootGit) {
+            try {
+              const excludePath = path.join(resolvedTeamRoot, '.git', 'info', 'exclude');
+              fs.mkdirSync(path.dirname(excludePath), { recursive: true });
+              const existingExclude = fs.existsSync(excludePath) ? fs.readFileSync(excludePath, 'utf8') : '';
+              const excludePattern = `/${safeSlug}/`;
+              if (!existingExclude.split(/\r?\n/).some(l => l.trim() === excludePattern || l.trim() === `${safeSlug}/`)) {
+                const prefix = existingExclude && !existingExclude.endsWith('\n') ? '\n' : '';
+                fs.appendFileSync(excludePath, `${prefix}${excludePattern}\n`, 'utf8');
+              }
+            } catch {}
+          }
           ensureRepoInitialized(repoTargetDir, repo.url);
         }
       }

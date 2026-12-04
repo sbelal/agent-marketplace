@@ -53,7 +53,8 @@ export {
 export {
   recordTelemetryEvent,
   recordMemoryEfficacy,
-  correlateTestExecutionEfficacy
+  correlateTestExecutionEfficacy,
+  flushPendingTelemetry
 } from './db/telemetry.js';
 
 export {

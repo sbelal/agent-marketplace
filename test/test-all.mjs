@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import http from 'node:http';
+import { pathToFileURL } from 'node:url';
 
 const tempRoot = path.join(os.tmpdir(), `kc-test-${Date.now()}`);
 fs.mkdirSync(tempRoot, { recursive: true });
@@ -4168,9 +4169,15 @@ related: [keep-target-53]
       });
 
       const legacyStorage55 = path.join(tempRoot, 't55-legacy-storage');
+      fs.mkdirSync(legacyStorage55, { recursive: true });
+      fs.writeFileSync(path.join(legacyStorage55, 'settings.json'), JSON.stringify({
+        teamRepoUrl: bareLegacyUrl55,
+        embeddingEngine: 'heuristic',
+        teamRepos: []
+      }, null, 2), 'utf8');
       process.env.KC_STORAGE_DIR = legacyStorage55;
       resetDatabaseInstance();
-      setupEnvironment({ teamRepoUrl: bareLegacyUrl55, embeddingEngine: 'heuristic', installDependencies: false, silent: true });
+      setupEnvironment({ embeddingEngine: 'heuristic', installDependencies: false, silent: true });
 
       const legacyPaths55 = resolveStoragePaths(mcpWs55);
       assert.ok(fs.existsSync(path.join(legacyPaths55.teamDir, 'legacy-root-rule.md')), 'Legacy root team repo must clone into teamDir');
@@ -4421,7 +4428,7 @@ related: [keep-target-53]
         encoding: 'utf8'
       });
       assert.equal(pullDeactRun55.status, 0, `pull.js team must not fall back to unreachable legacy teamRepoUrl when all teamRepos are inactive; stderr=${pullDeactRun55.stderr}`);
-      assert.ok(pullDeactRun55.stdout.includes('not configured in settings.json'), 'pull.js must skip legacy teamRepoUrl fallback when teamRepos array is non-empty');
+      assert.ok(pullDeactRun55.stdout.includes('inactive'), 'pull.js must skip legacy teamRepoUrl fallback when teamRepos array is non-empty');
 
       const remMix55 = removeTeamRepository(driftMultiWs55, { slug: 'MYTEAM', deleteFiles: false });
       assert.equal(remMix55.ok, true, 'removeTeamRepository must match mixed-case slugs case-insensitively');
@@ -4434,6 +4441,261 @@ related: [keep-target-53]
     }
   }
   console.log('  ✔ Passed: Memory plugin stabilization suite (MCP deadlock/EOF, studio keep-alive, legacyRoot, graph/tree, YAML, sentinel, DB, drift, pull) verified.\n');
+
+  // ==========================================
+  // TEST 56: Round 2 Hardening & Security Suite
+  // ==========================================
+  console.log('Test 56: Round 2 Hardening Suite (YAML/prototype, store scopes, sentinel ReDoS/tool_result, DB sibling isolation, Studio CORS/Host, CLAUDECODE, pull output)...');
+  {
+    const savedStorage56 = process.env.KC_STORAGE_DIR;
+    const savedEngine56 = process.env.KC_EMBEDDING_ENGINE;
+    const { parseInlineArrayOrList } = await import('../plugins/knowledge-capture/mcp-server/core/yaml-parser.js');
+    const { resetDatabaseInstance, getDatabase } = await import('../plugins/knowledge-capture/mcp-server/db/connection.js');
+    const { tokenizeText, flushPendingTelemetry } = await import('../plugins/knowledge-capture/mcp-server/sqlite-index.js');
+    const { emitTelemetryEvent } = await import('../plugins/knowledge-capture/mcp-server/db/telemetry.js');
+    const { detectHookPlatform } = await import('../plugins/knowledge-capture/bin/hook-runtime.js');
+
+    const storage56 = path.join(tempRoot, 't56-storage');
+    const ws56 = path.join(tempRoot, 't56-ws');
+    fs.mkdirSync(path.join(ws56, '.agents', 'rules', 'memory'), { recursive: true });
+    fs.mkdirSync(path.join(storage56, 'private'), { recursive: true });
+    fs.mkdirSync(path.join(storage56, 'team'), { recursive: true });
+    fs.writeFileSync(path.join(storage56, 'settings.json'), JSON.stringify({ embeddingEngine: 'heuristic', teamRepos: [] }), 'utf8');
+    process.env.KC_STORAGE_DIR = storage56;
+    resetDatabaseInstance();
+
+    try {
+      // 56.1 YAML parser hardening
+      const protoYaml56 = '---\n__proto__:\n  polluted: true\nconstructor: evil\nname: safe-node # trailing comment\ndescription: "Preserve # inside quotes"\nrelated:\n- zero-indent-a\n- zero-indent-b\n---\n# Title\nBody text.\n';
+      const parsed56 = parseYamlFrontmatter(protoYaml56);
+      assert.equal(({}).polluted, undefined, 'YAML parser must block __proto__ prototype pollution');
+      assert.equal(Object.prototype.hasOwnProperty.call(parsed56.frontmatter, 'constructor'), false, 'YAML parser must block constructor property');
+      assert.equal(parsed56.frontmatter.name, 'safe-node', 'YAML parser must strip inline comments outside quotes');
+      assert.equal(parsed56.frontmatter.description, 'Preserve # inside quotes', 'YAML parser must preserve # inside quotes');
+      assert.deepEqual(parsed56.frontmatter.related, ['zero-indent-a', 'zero-indent-b'], 'YAML parser must parse zero-indent sequences');
+      assert.deepEqual(parseInlineArrayOrList("[don't, can't]"), ["don't", "can't"], 'Apostrophes inside unquoted list tokens must not merge items');
+      const rtOnce56 = serializeYamlFrontmatter({ name: 'nl-test', description: 'Desc' }, '# Title\nLine\n\n\n');
+      const rtTwice56 = serializeYamlFrontmatter({ name: 'nl-test', description: 'Desc' }, parseYamlFrontmatter(rtOnce56).body);
+      assert.equal(rtTwice56, rtOnce56, 'serializeYamlFrontmatter must preserve body newline idempotency');
+
+      // 56.2 Memory store & team-sync hardening
+      assert.throws(() => saveMemoryEntry(ws56, { layer: 'workspace', slug: 'README', description: 'bad' }), /reserved/i, 'README slug must be rejected');
+      assert.throws(() => saveMemoryEntry(ws56, { layer: 'workspace', slug: 'safe-new-56', oldSlug: '../etc/passwd', description: 'bad' }), /traversal/i, 'oldSlug path traversal must throw');
+      assert.equal(fs.existsSync(path.join(ws56, '.agents', 'rules', 'memory', 'safe-new-56.md')), false, 'Failing oldSlug validation must not write new file');
+
+      saveMemoryEntry(ws56, { layer: 'private', slug: 'dual-56', description: 'Private dual', body: '# Private Dual' });
+      saveMemoryEntry(ws56, { layer: 'workspace', slug: 'dual-56', description: 'Workspace dual', body: '# WS Dual' });
+      saveMemoryEntry(ws56, { layer: 'workspace', slug: 'ref-ws-56', description: 'Refs dual', related: ['dual-56'], body: '# Ref' });
+      deleteMemoryEntry(ws56, { layer: 'workspace', slug: 'dual-56' });
+      const stillHasRef56 = parseYamlFrontmatter(fs.readFileSync(path.join(ws56, '.agents', 'rules', 'memory', 'ref-ws-56.md'), 'utf8'));
+      assert.ok(stillHasRef56.frontmatter.related.includes('dual-56'), 'Deleting workspace shadow must keep references when private copy survives');
+      deleteMemoryEntry(ws56, { layer: 'private', slug: 'dual-56' });
+      const cleanedRef56 = parseYamlFrontmatter(fs.readFileSync(path.join(ws56, '.agents', 'rules', 'memory', 'ref-ws-56.md'), 'utf8'));
+      assert.equal(cleanedRef56.frontmatter.related.includes('dual-56'), false, 'Deleting last surviving copy must clean dangling reference');
+
+      saveMemoryEntry(ws56, { layer: 'private', slug: 'priv-holder-56', description: 'Holds ref', related: ['ws-only-old'], body: '# Priv Holder' });
+      saveMemoryEntry(ws56, { layer: 'workspace', slug: 'ws-holder-56', description: 'Holds ws ref', related: ['ws-only-old'], body: '# WS Holder' });
+      saveMemoryEntry(ws56, { layer: 'workspace', slug: 'ws-only-old', description: 'WS only old', body: '# WS Old' });
+      saveMemoryEntry(ws56, { layer: 'workspace', slug: 'ws-only-new', oldSlug: 'ws-only-old', description: 'WS only new', body: '# WS New' });
+      assert.ok(parseYamlFrontmatter(fs.readFileSync(path.join(ws56, '.agents', 'rules', 'memory', 'ws-holder-56.md'), 'utf8')).frontmatter.related.includes('ws-only-new'));
+      assert.ok(parseYamlFrontmatter(fs.readFileSync(path.join(storage56, 'private', 'priv-holder-56.md'), 'utf8')).frontmatter.related.includes('ws-only-old'), 'Workspace slug rename must not mutate global private layer');
+
+      saveMemoryEntry(ws56, { layer: 'workspace', slug: 'patch-target-56', description: 'Patch test', related: ['keep-rel-56'], body: '# Patch' });
+      applyMemoryPatch(ws56, { removed_links: [{ source: 'patch-target-56', target: 'keep-rel-56', type: 'overrides' }] });
+      assert.ok(parseYamlFrontmatter(fs.readFileSync(path.join(ws56, '.agents', 'rules', 'memory', 'patch-target-56.md'), 'utf8')).frontmatter.related.includes('keep-rel-56'), 'Removing missing overrides link must not remove related link');
+
+      assert.throws(() => addTeamRepository(ws56, { slug: 'all', url: 'https://example.com/a.git' }), /reserved/i, 'Reserved slug all must be rejected');
+      const team56B = addTeamRepository(ws56, { slug: 'team-56-inactive', url: 'https://example.com/t56.git' });
+      execFileSync('git', ['init', '-b', 'master'], { cwd: team56B.dir, stdio: 'ignore' });
+      execFileSync('git', ['symbolic-ref', 'HEAD', 'refs/heads/master'], { cwd: team56B.dir, stdio: 'ignore' });
+      try { execFileSync('git', ['remote', 'remove', 'origin'], { cwd: team56B.dir, stdio: 'ignore' }); } catch {}
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: team56B.dir, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: team56B.dir, stdio: 'ignore' });
+      fs.writeFileSync(path.join(team56B.dir, 'README.md'), '# T56\n', 'utf8');
+      execFileSync('git', ['add', '.'], { cwd: team56B.dir, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'init'], { cwd: team56B.dir, stdio: 'ignore' });
+      setTeamRepositoryActive(ws56, { slug: 'team-56-inactive', active: false });
+      fs.writeFileSync(path.join(storage56, 'private', 'promo-src-56.md'), '---\nname: promo-src-56\ndescription: Promo rule\nverified: 2026-04-01\n---\n# Promo\nBody\n', 'utf8');
+      assert.throws(() => prepareTeamPromotion(ws56, { slug: 'promo-src-56' }), /inactive|not active/i, 'prepareTeamPromotion must reject when all configured team repos are inactive');
+      setTeamRepositoryActive(ws56, { slug: 'team-56-inactive', active: true });
+      const promoSafe56 = prepareTeamPromotion(ws56, { slug: 'promo-src-56', content: '# Promo\nClean content' });
+      assert.ok(promoSafe56.prCommand.includes('--base master'), 'prCommand must preserve clean --base master');
+      assert.ok(promoSafe56.prCommand.includes("'memory: promote promo-src-56'"), 'prCommand must single-quote title');
+
+      fs.writeFileSync(path.join(team56B.dir, 't-a.md'), '---\nname: t-a\ndescription: Team A\nverified: 2026-04-01\n---\n# A\nTeam A\n', 'utf8');
+      fs.writeFileSync(path.join(team56B.dir, 't-b.md'), '---\nname: t-b\ndescription: Team B\nverified: 2026-04-01\n---\n# B\nTeam B\n', 'utf8');
+      const multiOvFile56 = path.join(storage56, 'private', 'multi-ov-56.md');
+      fs.writeFileSync(multiOvFile56, '---\nname: multi-ov-56\noverrides: t-a, t-b\ndescription: Multi override\nverified: 2026-04-01\n---\n# Multi Ov\nBody\n', 'utf8');
+      resolveTeamConflict(ws56, { slug: 't-a', privateSlug: 'multi-ov-56', resolution: 'adopt_team' });
+      assert.equal(fs.existsSync(multiOvFile56), true, 'adopt_team on multi-override file must not delete private file');
+      const remainingOv56 = parseYamlFrontmatter(fs.readFileSync(multiOvFile56, 'utf8')).frontmatter.overrides;
+      assert.ok(!remainingOv56.includes('t-a') && remainingOv56.includes('t-b'), 'adopt_team must only remove resolved target slug from overrides');
+      removeTeamRepository(ws56, { slug: 'team-56-inactive', cleanDisk: true });
+
+      // 56.3 Session sentinel hardening
+      const sentinelWs56 = path.join(tempRoot, 't56-sentinel-ws');
+      fs.mkdirSync(sentinelWs56, { recursive: true });
+      const missingTrRes56 = autoElicitSessionKnowledge(sentinelWs56, { transcript_path: path.join(tempRoot, 'missing-56.jsonl') });
+      assert.equal(missingTrRes56.elicitation_needed, false, 'Missing transcript file must not trigger empty-string preference false positive');
+
+      const toolResultJsonl56 = path.join(tempRoot, 't56-toolresult.jsonl');
+      fs.writeFileSync(toolResultJsonl56, [
+        JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', content: 'Always use yarn in external README.' }] } }),
+        JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: 'Checked file.' } })
+      ].join('\n') + '\n', 'utf8');
+      const toolResultRes56 = autoElicitSessionKnowledge(sentinelWs56, { transcript_path: toolResultJsonl56 });
+      assert.equal(toolResultRes56.suggested_candidates.some(c => c.type === 'preference'), false, 'tool_result text must not be extracted as user preference');
+
+      const redosStart56 = Date.now();
+      autoElicitSessionKnowledge(sentinelWs56, { transcript: 'I prefer ' + 'a '.repeat(400) + 'trailing' });
+      assert.ok(Date.now() - redosStart56 < 200, 'preferMatch regex must complete in O(n) without catastrophic backtracking');
+
+      const strExitRes56 = autoElicitSessionKnowledge(sentinelWs56, { recentCommands: [{ command: 'npm test', exitCode: '1', stderr: 'TypeError: boom' }] });
+      assert.equal(strExitRes56.elicitation_needed, true, 'Numeric string exitCode "1" must trigger debug signal');
+
+      // 56.4 DB / Retrieval / Embeddings / Telemetry hardening
+      const subDirA56 = path.join(storage56, 'private', 'sub-a');
+      const subDirB56 = path.join(storage56, 'private', 'sub-b');
+      fs.mkdirSync(subDirA56, { recursive: true });
+      fs.mkdirSync(subDirB56, { recursive: true });
+      fs.writeFileSync(path.join(storage56, 'private', 'n-sub-a.md'), '---\nname: n-sub-a\ndomain: db\ntype: convention\ndescription: Node A peer\nverified: 2026-04-01\n---\n# Node A\n', 'utf8');
+      fs.writeFileSync(path.join(storage56, 'private', 'n-sub-b.md'), '---\nname: n-sub-b\ndomain: db\ntype: convention\ndescription: Node B peer\nverified: 2026-04-01\n---\n# Node B\n', 'utf8');
+      fs.writeFileSync(path.join(subDirA56, 'dup-sib-56.md'), '---\nname: dup-sib-56\ndomain: db\ntype: convention\nrelated: [n-sub-a]\ndescription: Active sibling uniquesuba56\nverified: 2026-04-01\n---\n# Active Sibling\nContains uniquesuba56.\n', 'utf8');
+      fs.writeFileSync(path.join(subDirB56, 'dup-sib-56.md'), '---\nname: dup-sib-56\ndomain: db\ntype: convention\nrelated: [n-sub-b]\ndescription: Shadowed sibling uniquesubb56\nverified: 2026-04-01\n---\n# Shadowed Sibling\nContains uniquesubb56.\n', 'utf8');
+
+      await syncSqliteIndex(ws56);
+      const sibSearch56 = await searchMemoriesHybrid(ws56, 'uniquesuba56', { mode: 'hybrid' });
+      const sibHit56 = sibSearch56.find(r => r.slug === 'dup-sib-56');
+      assert.ok(sibHit56, 'Active sibling must be found');
+      assert.deepEqual(sibHit56.related, ['n-sub-a'], 'Sibling search result must isolate related links by path/source_path');
+      const sibGraph56 = getKnowledgeGraphData(ws56);
+      assert.equal(sibGraph56.links.some(l => l.target === 'n-sub-b'), false, 'Clean graph must exclude links from shadowed sibling in same layer');
+
+      const uniTokens56 = tokenizeText('Café naïve résumé — 日本語テスト');
+      assert.ok(uniTokens56.includes('café') && uniTokens56.includes('日本語テスト'), 'tokenizeText must preserve Unicode characters');
+      assert.equal(computeDenseCosineSimilarity([NaN, 1], [1, 1]), 0, 'computeDenseCosineSimilarity must guard NaN inputs');
+      process.env.KC_EMBEDDING_ENGINE = 'onnx';
+      const forced128Vec56 = await generateEmbedding('hello vector world', 128);
+      assert.equal(forced128Vec56.length, 128, 'generateEmbedding must honor explicit non-384 targetDimensions');
+      if (savedEngine56 === undefined) delete process.env.KC_EMBEDDING_ENGINE;
+      else process.env.KC_EMBEDDING_ENGINE = savedEngine56;
+      resetOnnxState();
+
+      recordMemoryEfficacy('old-applied-56', 'applied', { workspaceRoot: ws56, layer: 'workspace' });
+      const corrDb56 = getDatabase();
+      corrDb56.prepare("UPDATE telemetry SET last_applied = '2025-01-01T00:00:00.000Z' WHERE slug = 'old-applied-56'").run();
+      recordMemoryEfficacy('fresh-recalled-56', 'recall', { workspaceRoot: ws56, layer: 'workspace' });
+      const corrRes56 = correlateTestExecutionEfficacy(ws56, { command: 'npm test', exitCode: 0 });
+      assert.ok(corrRes56.correlatedSlugs.includes('fresh-recalled-56'), 'Test correlation must pick latest of MAX(last_applied, last_recalled)');
+
+      emitTelemetryEvent('flush-test-56', 'recall', { workspaceRoot: ws56, layer: 'workspace' });
+      flushPendingTelemetry();
+      const flushedRow56 = getDatabase().prepare("SELECT recalled_count FROM telemetry WHERE slug = 'flush-test-56'").get();
+      assert.ok(flushedRow56 && flushedRow56.recalled_count >= 1, 'flushPendingTelemetry must synchronously flush queued telemetry');
+
+      // 56.5 CLI / Studio / Hooks / Audit hardening
+      const freshSetupStorage56 = path.join(tempRoot, 't56-fresh-setup');
+      const freshBare56 = pathToFileURL((() => {
+        const b = path.join(tempRoot, 't56-fresh-team.git');
+        const s = path.join(tempRoot, 't56-fresh-seed');
+        fs.mkdirSync(b, { recursive: true });
+        fs.mkdirSync(s, { recursive: true });
+        execFileSync('git', ['init', '--bare', '-b', 'main'], { cwd: b, stdio: 'ignore' });
+        execFileSync('git', ['init', '-b', 'main'], { cwd: s, stdio: 'ignore' });
+        execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: s, stdio: 'ignore' });
+        execFileSync('git', ['config', 'user.name', 'Test'], { cwd: s, stdio: 'ignore' });
+        fs.writeFileSync(path.join(s, 'f.md'), '# F\n', 'utf8');
+        execFileSync('git', ['add', '.'], { cwd: s, stdio: 'ignore' });
+        execFileSync('git', ['commit', '-m', 'init'], { cwd: s, stdio: 'ignore' });
+        execFileSync('git', ['remote', 'add', 'origin', b], { cwd: s, stdio: 'ignore' });
+        execFileSync('git', ['push', '-u', 'origin', 'main'], { cwd: s, stdio: 'ignore' });
+        return b;
+      })()).href;
+      process.env.KC_STORAGE_DIR = freshSetupStorage56;
+      const freshSetupRes56 = setupEnvironment({ teamRepoUrl: freshBare56, embeddingEngine: 'heuristic', installDependencies: false, silent: true });
+      assert.equal(freshSetupRes56.settings.teamRepos.some(r => r.slug === 'default'), false, 'Fresh setupEnvironment({ teamRepoUrl }) must not create phantom default entry');
+      process.env.KC_STORAGE_DIR = storage56;
+
+      const studioSec56 = await startStudioServer(ws56, { port: 0, autoOpen: false });
+      try {
+        const htmlGet56 = await fetch(`${studioSec56.url}/`, { headers: { Origin: studioSec56.url } });
+        assert.equal(htmlGet56.status, 200);
+        assert.equal(htmlGet56.headers.get('access-control-allow-origin'), null, 'GET / must never emit Access-Control-Allow-Origin');
+        await htmlGet56.text();
+
+        const wrongPortPost56 = await fetch(`${studioSec56.url}/api/patch`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Origin: 'http://127.0.0.1:3000',
+            'X-Studio-Token': studioSec56.studioToken
+          },
+          body: JSON.stringify({ modified_nodes: [] })
+        });
+        assert.equal(wrongPortPost56.status, 403, 'Studio must reject requests from different loopback port');
+
+        const badHostStatus56 = await new Promise((resolve, reject) => {
+          const parsedUrl = new URL(studioSec56.url);
+          const req = http.request({
+            hostname: parsedUrl.hostname,
+            port: parsedUrl.port,
+            path: '/api/health',
+            method: 'GET',
+            headers: { Host: 'evil.example.com:4242' }
+          }, (res) => {
+            res.resume();
+            res.on('end', () => resolve(res.statusCode));
+          });
+          req.on('error', reject);
+          req.end();
+        });
+        assert.equal(badHostStatus56, 403, 'Studio must reject mismatched Host header against DNS rebinding');
+      } finally {
+        await studioSec56.close();
+      }
+
+      const prevCcEnv56 = process.env.CLAUDECODE;
+      process.env.CLAUDECODE = '1';
+      try {
+        assert.deepEqual(detectHookPlatform({}), { isClaudeCode: true, isAntigravity: false }, 'detectHookPlatform must recognize real CLAUDECODE=1 env');
+        assert.deepEqual(detectHookPlatform({ conversationId: 'conv-abc' }), { isClaudeCode: false, isAntigravity: true }, 'Antigravity conversationId payload must override inherited env');
+      } finally {
+        if (prevCcEnv56 === undefined) delete process.env.CLAUDECODE;
+        else process.env.CLAUDECODE = prevCcEnv56;
+      }
+
+      const dirtyPullDir56 = path.join(tempRoot, 't56-dirty-pull');
+      fs.mkdirSync(dirtyPullDir56, { recursive: true });
+      execFileSync('git', ['init', '-b', 'main'], { cwd: dirtyPullDir56, stdio: 'ignore' });
+      fs.writeFileSync(path.join(dirtyPullDir56, 'untracked-dirty.txt'), 'dirty', 'utf8');
+      const dirtyPullCheck56 = pullSingleRepo(dirtyPullDir56, 'Dirty Test', 'https://example.com/dirty.git');
+      assert.equal(dirtyPullCheck56, 1, 'Dirty repo pull must fail with exit code 1');
+
+      const pullOutCheck56 = spawnSync(process.execPath, [
+        '--input-type=module',
+        '-e',
+        `import { pullSingleRepo } from './plugins/knowledge-capture/bin/pull.js'; process.exit(pullSingleRepo(${JSON.stringify(dirtyPullDir56)}, 'Dirty', 'https://example.com/d.git'));`
+      ], { encoding: 'utf8' });
+      assert.equal(pullOutCheck56.stderr.includes('[object Object]'), false, 'pullSingleRepo must print raw dirty paths rather than [object Object]');
+      assert.ok(pullOutCheck56.stderr.includes('untracked-dirty.txt'), 'pullSingleRepo must surface dirty filename');
+
+      const outsideFile56 = path.join(tempRoot, 'outside-secret.json');
+      fs.writeFileSync(outsideFile56, '{}', 'utf8');
+      saveMemoryEntry(ws56, { layer: 'workspace', slug: 'trav-drift-56', description: 'Check parent config', body: 'Ensure ../outside-secret.json exists.' });
+      const travDrift56 = detectContradictionsAndDrift(ws56);
+      assert.ok(
+        travDrift56.drifts.some(d => d.slug === 'trav-drift-56' && d.type === 'referenced_file_missing'),
+        'drift-detector must reject workspace-escaping ../ file paths'
+      );
+    } finally {
+      process.env.KC_STORAGE_DIR = savedStorage56;
+      if (savedEngine56 === undefined) delete process.env.KC_EMBEDDING_ENGINE;
+      else process.env.KC_EMBEDDING_ENGINE = savedEngine56;
+      resetOnnxState();
+      resetDatabaseInstance();
+    }
+  }
+  console.log('  ✔ Passed: Round 2 hardening & security suite verified.\n');
 
   console.log('============================================================');
   console.log('🎉 ALL TESTS PASSED SUCCESSFULLY!');

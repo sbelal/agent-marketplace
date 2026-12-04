@@ -25,20 +25,65 @@ import {
 import { applyMemoryPatch } from '../mcp-server/memory-service.js';
 
 const MAX_PATCH_BODY_BYTES = 1024 * 1024; // 1 MB limit
-const LOOPBACK_ORIGIN_RE = /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i;
 
-function isLoopbackOrigin(origin) {
-  return typeof origin === 'string' && LOOPBACK_ORIGIN_RE.test(origin);
+function formatUrlHost(host) {
+  if (!host || typeof host !== 'string') return '127.0.0.1';
+  return host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
 }
 
-function isAuthorizedRequest(req, studioToken) {
+function buildAllowedOrigins(host, port) {
+  const set = new Set([
+    `http://127.0.0.1:${port}`,
+    `http://localhost:${port}`,
+    `http://[::1]:${port}`
+  ]);
+  const formatted = formatUrlHost(host).toLowerCase();
+  if (formatted && formatted !== '0.0.0.0' && formatted !== '[::]') {
+    set.add(`http://${formatted}:${port}`);
+  }
+  return set;
+}
+
+function isValidHostHeader(req, host, port) {
+  const rawHost = req.headers.host;
+  if (rawHost === undefined || rawHost === null || rawHost === '') return true;
+  if (typeof rawHost !== 'string' || /[\s/\\@]/.test(rawHost)) return false;
+  let parsed;
+  try {
+    parsed = new URL(`http://${rawHost}`);
+  } catch {
+    return false;
+  }
+  const hostname = (parsed.hostname || '').toLowerCase();
+  const normConfigured = String(host || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  const validHostnames = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+  if (normConfigured && normConfigured !== '0.0.0.0' && normConfigured !== '::') {
+    validHostnames.add(normConfigured);
+  }
+  if (!validHostnames.has(hostname)) return false;
+  if (parsed.port && parsed.port !== String(port)) return false;
+  return true;
+}
+
+function tokensEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false;
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function isAuthorizedRequest(req, studioToken, allowedOrigins, host, boundPort) {
+  if (!isValidHostHeader(req, host, boundPort)) {
+    return false;
+  }
   const secFetchSite = req.headers['sec-fetch-site'];
   if (secFetchSite === 'cross-site') {
     return false;
   }
 
   const tokenHeader = req.headers['x-studio-token'];
-  if (typeof tokenHeader !== 'string' || !studioToken || tokenHeader !== studioToken) {
+  if (!tokensEqual(tokenHeader, studioToken)) {
     return false;
   }
 
@@ -47,15 +92,10 @@ function isAuthorizedRequest(req, studioToken) {
     if (origin === 'null') {
       return true;
     }
-    return isLoopbackOrigin(origin);
+    return allowedOrigins.has(String(origin).toLowerCase());
   }
 
   return true;
-}
-
-function formatUrlHost(host) {
-  if (!host || typeof host !== 'string') return '127.0.0.1';
-  return host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
 }
 
 export function parseCliArgs(args) {
@@ -102,7 +142,10 @@ export function parseCliArgs(args) {
         }
         hostVal = args[++i];
       }
-      options.host = hostVal || '127.0.0.1';
+      if (!hostVal || /\s|[\x00-\x1f]/.test(hostVal)) {
+        throw new Error(`Invalid host '${hostVal}'.`);
+      }
+      options.host = hostVal;
     } else if (flag === '--workspace' || flag === '-w') {
       let wsVal;
       if (inlineVal !== null) {
@@ -160,6 +203,7 @@ export function openBrowser(rawUrl) {
     cmd = 'open';
     cmdArgs = [safeHref];
   } else if (platform === 'win32') {
+    if (/[&|<>^"%!\r\n]/.test(safeHref)) return;
     cmd = 'cmd.exe';
     cmdArgs = ['/c', 'start', '', safeHref];
   } else if (platform === 'linux' && (process.env.DISPLAY || process.env.WAYLAND_DISPLAY)) {
@@ -183,7 +227,11 @@ export function startStudioServer(arg1 = {}, arg2 = undefined) {
     : (arg1 && typeof arg1 === 'object' ? arg1 : {});
   const host = options.host || '127.0.0.1';
   const urlHost = formatUrlHost(host);
-  const initialPort = options.port ?? 4242;
+  const rawPort = options.port ?? 4242;
+  const initialPort = Number(rawPort);
+  if (!Number.isInteger(initialPort) || initialPort < 0 || initialPort > 65535) {
+    return Promise.reject(new Error(`Invalid port number '${rawPort}'. Must be an integer between 0 and 65535.`));
+  }
   const workspaceRoot = options.workspaceRoot || options.workspace || process.cwd();
   const autoOpen = options.autoOpen ?? true;
   const strictPort = options.strictPort ?? false;
@@ -191,23 +239,55 @@ export function startStudioServer(arg1 = {}, arg2 = undefined) {
 
   return new Promise((resolve, reject) => {
     let portAttempt = initialPort;
-    const maxPortAttempts = (strictPort || initialPort === 0) ? portAttempt : portAttempt + 20;
+    const maxPortAttempts = (strictPort || initialPort === 0) ? portAttempt : Math.min(65535, portAttempt + 20);
 
     function tryListen() {
       const server = http.createServer(async (req, res) => {
+        const addrInfo = server.address();
+        const boundPort = (addrInfo && typeof addrInfo === 'object' && typeof addrInfo.port === 'number')
+          ? addrInfo.port
+          : portAttempt;
+
+        if (!isValidHostHeader(req, host, boundPort)) {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Forbidden host' }));
+          return;
+        }
+
+        let url;
+        try {
+          url = new URL(req.url || '/', `http://${urlHost}:${boundPort}`);
+        } catch {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Invalid request URL' }));
+          return;
+        }
+        const pathname = url.pathname;
         const origin = req.headers.origin;
         const secFetchSite = req.headers['sec-fetch-site'];
-        const isAllowedOrigin = origin ? (isLoopbackOrigin(origin) || origin === 'null') : false;
+        const allowedOrigins = buildAllowedOrigins(host, boundPort);
 
-        if (origin && secFetchSite !== 'cross-site' && isAllowedOrigin) {
+        let isAllowedOriginForRoute = false;
+        if (origin) {
+          const originLower = String(origin).toLowerCase();
+          if (pathname === '/api/patch') {
+            isAllowedOriginForRoute = allowedOrigins.has(originLower) || origin === 'null';
+          } else if (pathname === '/api/graph' || pathname === '/api/health' || pathname === '/health') {
+            isAllowedOriginForRoute = allowedOrigins.has(originLower);
+          }
+        }
+
+        if (origin && secFetchSite !== 'cross-site' && isAllowedOriginForRoute) {
           res.setHeader('Access-Control-Allow-Origin', origin);
           res.setHeader('Vary', 'Origin');
         }
-        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Studio-Token');
+        if (pathname.startsWith('/api/') || pathname === '/health' || req.method === 'OPTIONS') {
+          res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+          res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Studio-Token');
+        }
 
         if (req.method === 'OPTIONS') {
-          if (secFetchSite === 'cross-site' || (origin && !isAllowedOrigin)) {
+          if (secFetchSite === 'cross-site' || (origin && !isAllowedOriginForRoute)) {
             res.writeHead(403, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ error: 'Forbidden origin' }));
             return;
@@ -218,19 +298,9 @@ export function startStudioServer(arg1 = {}, arg2 = undefined) {
         }
 
         try {
-          let url;
-          try {
-            url = new URL(req.url || '/', `http://${urlHost}:${portAttempt}`);
-          } catch {
-            res.writeHead(400, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ error: 'Invalid request URL' }));
-            return;
-          }
-          const pathname = url.pathname;
-
           if (req.method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
             const html = generateKnowledgeGraphHtml(workspaceRoot, {
-              serverUrl: `http://${urlHost}:${portAttempt}`,
+              serverUrl: `http://${urlHost}:${boundPort}`,
               studioToken
             });
             res.writeHead(200, {
@@ -254,14 +324,14 @@ export function startStudioServer(arg1 = {}, arg2 = undefined) {
               ok: true,
               status: 'running',
               workspace: workspaceRoot,
-              port: portAttempt,
+              port: boundPort,
               host
             }));
             return;
           }
 
           if (req.method === 'POST' && pathname === '/api/patch') {
-            if (!isAuthorizedRequest(req, studioToken)) {
+            if (!isAuthorizedRequest(req, studioToken, allowedOrigins, host, boundPort)) {
               res.writeHead(403, { 'Content-Type': 'application/json' });
               res.end(JSON.stringify({ ok: false, success: false, errors: ['Forbidden: cross-site or unauthorized origin'] }));
               return;
@@ -279,14 +349,18 @@ export function startStudioServer(arg1 = {}, arg2 = undefined) {
             });
 
             req.on('data', chunk => {
+              if (abortedTooLarge) return;
               totalBytes += chunk.length;
               if (totalBytes > MAX_PATCH_BODY_BYTES) {
                 abortedTooLarge = true;
                 if (!res.headersSent) {
-                  res.writeHead(413, { 'Content-Type': 'application/json' });
-                  res.end(JSON.stringify({ ok: false, success: false, errors: ['Payload too large (max 1MB)'] }));
+                  res.writeHead(413, { 'Content-Type': 'application/json', 'Connection': 'close' });
+                  res.end(JSON.stringify({ ok: false, success: false, errors: ['Payload too large (max 1MB)'] }), () => {
+                    req.destroy();
+                  });
+                } else {
+                  req.destroy();
                 }
-                req.destroy();
                 return;
               }
               chunks.push(chunk);

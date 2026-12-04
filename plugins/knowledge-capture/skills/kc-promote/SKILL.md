@@ -80,7 +80,7 @@ Present an inspection hand-off block in chat:
 
 * **Clone Path:** `<team-repo-dir>`
 * **Branch:** `promote/<date>-<slug>`
-* **Files:** `<slug>.md`
+* **Files:** `<relative path of stagedFile inside team-repo-dir>` (e.g. `<slug>.md` or nested subpath)
 
 Inspect the diff yourself before anything leaves this machine:
 ```bash
@@ -89,7 +89,7 @@ git -C "<team-repo-dir>" status --short && git -C "<team-repo-dir>" diff
 
 Nothing has been committed or pushed. When you are satisfied, confirm and I will execute:
 ```bash
-git -C "<team-repo-dir>" add "<slug>.md"
+git -C "<team-repo-dir>" add -- "<stagedFile>"
 git -C "<team-repo-dir>" commit -m "memory: promote <slug>"
 git -C "<team-repo-dir>" push -u origin "<branch>"
 # From <team-repo-dir>, run the returned prCommand (e.g. gh pr create ...)
