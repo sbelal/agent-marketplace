@@ -22,6 +22,7 @@ export function isSqliteAvailable() {
 }
 
 let dbInstance = null;
+let dbInstancePath = null;
 
 export function resetDatabaseInstance() {
   if (dbInstance) {
@@ -30,6 +31,7 @@ export function resetDatabaseInstance() {
     } catch {}
     dbInstance = null;
   }
+  dbInstancePath = null;
 }
 
 /**
@@ -37,10 +39,15 @@ export function resetDatabaseInstance() {
  */
 export function getDatabase() {
   if (!isSqliteSupported) return null;
-  if (dbInstance) return dbInstance;
+  const dbPath = getDbPath();
+  if (dbInstance && dbInstancePath === dbPath && fs.existsSync(dbPath)) {
+    return dbInstance;
+  }
+  if (dbInstance) {
+    resetDatabaseInstance();
+  }
 
   try {
-    const dbPath = getDbPath();
     const dbDir = path.dirname(dbPath);
     if (!fs.existsSync(dbDir)) {
       fs.mkdirSync(dbDir, { recursive: true });
@@ -76,6 +83,7 @@ export function getDatabase() {
     if (needsV2Migration) {
       db.exec(`
         DROP TABLE IF EXISTS memories;
+        DROP TABLE IF EXISTS memory_vectors;
         DROP TABLE IF EXISTS memories_fts;
         DROP TABLE IF EXISTS memories_graph;
       `);
@@ -99,6 +107,7 @@ export function getDatabase() {
         verified TEXT,
         trigger TEXT,
         mtime INTEGER,
+        size INTEGER,
         trigger_vector BLOB,
         content_vector BLOB,
         entity_vector BLOB,
@@ -114,6 +123,7 @@ export function getDatabase() {
         path TEXT NOT NULL,
         dimensions INTEGER NOT NULL,
         mtime INTEGER,
+        size INTEGER,
         trigger_vector BLOB,
         content_vector BLOB,
         entity_vector BLOB,
@@ -158,6 +168,17 @@ export function getDatabase() {
         PRIMARY KEY (workspace_id, layer, team_slug, slug)
       );
     `);
+
+    try {
+      const memCols = db.prepare('PRAGMA table_info(memories)').all();
+      if (memCols.length > 0 && !memCols.some(c => c.name === 'size')) {
+        db.exec('ALTER TABLE memories ADD COLUMN size INTEGER');
+      }
+      const vecCols = db.prepare('PRAGMA table_info(memory_vectors)').all();
+      if (vecCols.length > 0 && !vecCols.some(c => c.name === 'size')) {
+        db.exec('ALTER TABLE memory_vectors ADD COLUMN size INTEGER');
+      }
+    } catch {}
 
     try {
       const teleCols = db.prepare('PRAGMA table_info(telemetry)').all();
@@ -215,9 +236,11 @@ export function getDatabase() {
     } catch {}
 
     dbInstance = db;
+    dbInstancePath = dbPath;
     return dbInstance;
   } catch (err) {
     dbInstance = null;
+    dbInstancePath = null;
     return null;
   }
 }

@@ -1,8 +1,5 @@
 #!/usr/bin/env node
 
-import fs from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { autoElicitSessionKnowledge } from '../mcp-server/memory-service.js';
 import {
   getStdinPayload,
@@ -10,9 +7,6 @@ import {
   detectHookPlatform,
   emitHookMessage
 } from './hook-runtime.js';
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
 
 /**
  * SessionEnd / Stop Lifecycle Hook Handler for Knowledge Capture
@@ -46,7 +40,11 @@ async function main() {
   let report = `> [!TIP]\n`;
   report += `> **Knowledge Capture Session-End Sentinel**\n`;
   if (modifiedCount > 0) {
-    report += `> You have **${modifiedCount} uncommitted or modified file(s)** (${topFiles}${more}), but no new knowledge was recorded in this session.\n`;
+    if ((audit.recent_memory_captures || 0) > 0) {
+      report += `> You have **${modifiedCount} uncommitted or modified file(s)** (${topFiles}${more}) and additional tacit insights were detected in this session.\n`;
+    } else {
+      report += `> You have **${modifiedCount} uncommitted or modified file(s)** (${topFiles}${more}), but no new knowledge was recorded in this session.\n`;
+    }
   } else {
     report += `> Tacit insights (debugging breakthroughs or user working preferences) were identified in this session without code modifications.\n`;
   }

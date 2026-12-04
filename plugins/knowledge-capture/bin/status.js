@@ -45,17 +45,37 @@ function main() {
   // Team Layer
   const team = stats.syncStatus.teamGit;
   console.log(`Layer 3: Team Global (${stats.paths.team}):`);
-  console.log(`  Git initialized: ${team.isGit ? 'Yes' : 'No'}`);
-  if (team.isGit) {
-    console.log(`  Branch:          ${team.branch}${team.isPromoteBranch ? ' (PROMOTION BRANCH ACTIVE)' : ''}`);
-    console.log(`  Working copy:    ${team.isClean ? 'Clean' : `Dirty (${team.uncommittedCount} uncommitted change(s))`}`);
-    if (team.uncommittedList.length > 0) {
-      for (const line of team.uncommittedList) {
-        console.log(`    ${line}`);
+  if (Array.isArray(team.repos) && team.repos.length > 0) {
+    for (const repo of team.repos) {
+      const dirSuffix = repo.dir ? ` (${repo.dir})` : '';
+      console.log(`  [${repo.slug}]${dirSuffix}:`);
+      console.log(`    Git initialized: ${repo.isGit ? 'Yes' : 'No'}`);
+      if (repo.isGit) {
+        console.log(`    Branch:          ${repo.branch}${repo.isPromoteBranch ? ' (PROMOTION BRANCH ACTIVE)' : ''}`);
+        console.log(`    Working copy:    ${repo.isClean ? 'Clean' : `Dirty (${repo.uncommittedCount} uncommitted change(s))`}`);
+        if (Array.isArray(repo.uncommittedList) && repo.uncommittedList.length > 0) {
+          for (const line of repo.uncommittedList) {
+            console.log(`      ${line}`);
+          }
+        }
+        if (repo.upstreamAhead > 0 || repo.upstreamBehind > 0) {
+          console.log(`    Upstream status: Ahead ${repo.upstreamAhead}, Behind ${repo.upstreamBehind}`);
+        }
       }
     }
-    if (team.upstreamAhead > 0 || team.upstreamBehind > 0) {
-      console.log(`  Upstream status: Ahead ${team.upstreamAhead}, Behind ${team.upstreamBehind}`);
+  } else {
+    console.log(`  Git initialized: ${team.isGit ? 'Yes' : 'No'}`);
+    if (team.isGit) {
+      console.log(`  Branch:          ${team.branch}${team.isPromoteBranch ? ' (PROMOTION BRANCH ACTIVE)' : ''}`);
+      console.log(`  Working copy:    ${team.isClean ? 'Clean' : `Dirty (${team.uncommittedCount} uncommitted change(s))`}`);
+      if (team.uncommittedList.length > 0) {
+        for (const line of team.uncommittedList) {
+          console.log(`    ${line}`);
+        }
+      }
+      if (team.upstreamAhead > 0 || team.upstreamBehind > 0) {
+        console.log(`  Upstream status: Ahead ${team.upstreamAhead}, Behind ${team.upstreamBehind}`);
+      }
     }
   }
   console.log(`  Memory entries:  ${stats.counts.team}`);

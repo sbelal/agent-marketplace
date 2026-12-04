@@ -117,6 +117,7 @@ export async function generateEmbedding(text, targetDimensions = null) {
       }
     } catch {
       // Graceful fallback to heuristic
+      onnxLoadFailed = true;
     }
   }
   const dim = targetDimensions || (config.engine === 'onnx' ? 384 : 128);

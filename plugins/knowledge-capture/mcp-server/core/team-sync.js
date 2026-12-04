@@ -1,10 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { resolveStoragePaths, getStorageDir, getSettings, deriveTeamRepoSlug, GIT_EXEC_ENV } from './storage-paths.js';
+import { resolveStoragePaths, getStorageDir, getSettings, deriveTeamRepoSlug, getGitExecEnv } from './storage-paths.js';
 import { findMarkdownFiles } from '../retrieval/shadow-resolver.js';
 import { parseYamlFrontmatter, serializeYamlFrontmatter, parseInlineArrayOrList } from './yaml-parser.js';
-import { atomicWriteFileSync, cleanDanglingReferences } from './memory-store.js';
+import { atomicWriteFileSync, cleanDanglingReferences, parsePorcelainZ, validateSafeSlug } from './memory-store.js';
 
 export { deriveTeamRepoSlug };
 
@@ -44,6 +44,15 @@ export function getTeamRepositories(workspaceRoot = process.cwd()) {
   const paths = resolveStoragePaths(workspaceRoot);
   const settings = getSettings(paths.baseDir);
   const teamBaseDir = paths.teamDir;
+  const gitEnv = getGitExecEnv();
+
+  const configuredSubDirs = [];
+  for (const repo of settings.teamRepos) {
+    const s = repo && typeof repo.slug === 'string' ? repo.slug.trim() : '';
+    if (s && /^[a-z0-9_-]+$/i.test(s)) {
+      configuredSubDirs.push(path.resolve(teamBaseDir, s));
+    }
+  }
 
   const results = [];
 
@@ -52,14 +61,21 @@ export function getTeamRepositories(workspaceRoot = process.cwd()) {
     if (!slug || !/^[a-z0-9_-]+$/i.test(slug)) continue;
 
     const defaultSubDir = path.join(teamBaseDir, slug);
-    const repoDir = (repo._legacyRoot && !fs.existsSync(defaultSubDir)) ? teamBaseDir : defaultSubDir;
+    const usesLegacyRoot = Boolean(repo._legacyRoot && !fs.existsSync(defaultSubDir));
+    const repoDir = usesLegacyRoot ? teamBaseDir : defaultSubDir;
     const gitDir = path.join(repoDir, '.git');
     const isGit = fs.existsSync(gitDir);
 
     let entriesCount = 0;
     if (fs.existsSync(repoDir)) {
       try {
-        const files = findMarkdownFiles(repoDir);
+        const scanOpts = usesLegacyRoot
+          ? {
+              excludeDirs: configuredSubDirs.filter(d => d !== path.resolve(teamBaseDir)),
+              excludeNestedGitRepos: true
+            }
+          : {};
+        const files = findMarkdownFiles(repoDir, scanOpts);
         entriesCount = files.filter(f => path.basename(f, '.md').toUpperCase() !== 'README').length;
       } catch {}
     }
@@ -72,15 +88,13 @@ export function getTeamRepositories(workspaceRoot = process.cwd()) {
           cwd: repoDir,
           encoding: 'utf8',
           timeout: 2000,
-          env: GIT_EXEC_ENV,
+          env: gitEnv,
           stdio: ['ignore', 'pipe', 'ignore']
         });
-        if (status) {
-          const entries = status.split('\0').filter(Boolean);
-          if (entries.length > 0) {
-            isClean = false;
-            uncommittedCount = entries.length;
-          }
+        const entries = parsePorcelainZ(status);
+        if (entries.length > 0) {
+          isClean = false;
+          uncommittedCount = entries.length;
         }
       } catch {}
     }
@@ -119,7 +133,14 @@ export function addTeamRepository(arg1 = process.cwd(), arg2 = undefined, arg3 =
     if (typeof arg2 === 'string') workspaceRoot = arg2;
   } else if (typeof arg1 === 'string') {
     // If arg1 looks like a URL, auto-derive slug
-    if (arg1.startsWith('http://') || arg1.startsWith('https://') || arg1.startsWith('git@') || arg1.startsWith('ssh://')) {
+    if (
+      arg1.startsWith('http://') ||
+      arg1.startsWith('https://') ||
+      arg1.startsWith('git@') ||
+      arg1.startsWith('ssh://') ||
+      arg1.startsWith('file://') ||
+      arg1.startsWith('git://')
+    ) {
       options.url = arg1;
       options.slug = deriveTeamRepoSlug(arg1);
       if (typeof arg2 === 'string') options.name = arg2;
@@ -161,6 +182,7 @@ export function addTeamRepository(arg1 = process.cwd(), arg2 = undefined, arg3 =
 
   const name = options.name || rawSlug;
   const active = options.active !== false;
+  const gitEnv = getGitExecEnv();
 
   // Clone or init git if url provided
   if (url) {
@@ -170,25 +192,29 @@ export function addTeamRepository(arg1 = process.cwd(), arg2 = undefined, arg3 =
         execFileSync('git', ['clone', '--', url, '.'], {
           cwd: targetDir,
           timeout: 15000,
-          env: GIT_EXEC_ENV,
+          env: gitEnv,
           stdio: ['ignore', 'ignore', 'ignore']
         });
       } catch {
         // Fallback: init empty repo with remote
         try {
-          execFileSync('git', ['init'], { cwd: targetDir, env: GIT_EXEC_ENV, stdio: 'ignore' });
-          execFileSync('git', ['remote', 'add', 'origin', url], { cwd: targetDir, env: GIT_EXEC_ENV, stdio: 'ignore' });
+          execFileSync('git', ['init', '-b', 'main'], { cwd: targetDir, env: gitEnv, stdio: 'ignore' });
+          execFileSync('git', ['remote', 'add', '--', 'origin', url], { cwd: targetDir, env: gitEnv, stdio: 'ignore' });
         } catch {}
       }
     } else {
       try {
-        execFileSync('git', ['remote', 'set-url', 'origin', url], { cwd: targetDir, env: GIT_EXEC_ENV, stdio: 'ignore' });
-      } catch {}
+        execFileSync('git', ['remote', 'set-url', '--', 'origin', url], { cwd: targetDir, env: gitEnv, stdio: 'ignore' });
+      } catch {
+        try {
+          execFileSync('git', ['remote', 'add', '--', 'origin', url], { cwd: targetDir, env: gitEnv, stdio: 'ignore' });
+        } catch {}
+      }
     }
   }
 
   // Update settings.json
-  const existingIdx = settings.teamRepos.findIndex(r => r.slug === rawSlug);
+  const existingIdx = settings.teamRepos.findIndex(r => r && r.slug && r.slug.toLowerCase() === rawSlug);
   const record = { slug: rawSlug, name, url, active };
   if (existingIdx >= 0) {
     settings.teamRepos[existingIdx] = record;
@@ -240,7 +266,7 @@ export function setTeamRepositoryActive(arg1 = process.cwd(), arg2 = undefined, 
   const paths = resolveStoragePaths(workspaceRoot);
   const settings = getSettings(paths.baseDir);
 
-  const repo = settings.teamRepos.find(r => r.slug === slug);
+  const repo = settings.teamRepos.find(r => r && r.slug && r.slug.toLowerCase() === slug);
   if (!repo) {
     throw new Error(`Team repository with slug "${slug}" not found.`);
   }
@@ -289,7 +315,7 @@ export function removeTeamRepository(arg1 = process.cwd(), arg2 = undefined, arg
   const paths = resolveStoragePaths(workspaceRoot);
   const settings = getSettings(paths.baseDir);
 
-  const idx = settings.teamRepos.findIndex(r => r.slug === slug);
+  const idx = settings.teamRepos.findIndex(r => r && r.slug && r.slug.toLowerCase() === slug);
   if (idx === -1) {
     throw new Error(`Team repository with slug "${slug}" not found.`);
   }
@@ -305,7 +331,10 @@ export function removeTeamRepository(arg1 = process.cwd(), arg2 = undefined, arg
   saveSettings(settings, paths.baseDir);
 
   if (deleteFiles) {
-    const subDir = path.join(paths.teamDir, slug);
+    const candidateSlug = (removedRepo?.slug && /^[a-z0-9_-]+$/i.test(removedRepo.slug)) ? removedRepo.slug : slug;
+    const subDirPreferred = path.join(paths.teamDir, candidateSlug);
+    const subDirLower = path.join(paths.teamDir, slug);
+    const subDir = fs.existsSync(subDirPreferred) ? subDirPreferred : subDirLower;
     if (fs.existsSync(subDir)) {
       const targetDir = assertContainment(subDir, paths.teamDir, 'team directory');
       try {
@@ -349,10 +378,11 @@ export function syncTeamRepositories(arg1 = process.cwd(), arg2 = {}) {
 
   const targetSlug = options.slug ? String(options.slug).trim().toLowerCase() : null;
   const repos = getTeamRepositories(workspaceRoot);
+  const gitEnv = getGitExecEnv();
 
   const syncResults = [];
   for (const repo of repos) {
-    if (targetSlug && repo.slug !== targetSlug) continue;
+    if (targetSlug && repo.slug.toLowerCase() !== targetSlug) continue;
     if (!repo.active || !repo.isGit || !repo.url) continue;
 
     if (!repo.isClean) {
@@ -361,26 +391,49 @@ export function syncTeamRepositories(arg1 = process.cwd(), arg2 = {}) {
     }
 
     try {
-      const branch = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
-        cwd: repo.path,
-        encoding: 'utf8',
-        timeout: 2000,
-        env: GIT_EXEC_ENV,
-        stdio: ['ignore', 'pipe', 'ignore']
-      }).trim();
+      let branch = '';
+      try {
+        branch = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
+          cwd: repo.path,
+          encoding: 'utf8',
+          timeout: 2000,
+          env: gitEnv,
+          stdio: ['ignore', 'pipe', 'ignore']
+        }).trim();
+      } catch {
+        branch = execFileSync('git', ['symbolic-ref', '--short', 'HEAD'], {
+          cwd: repo.path,
+          encoding: 'utf8',
+          timeout: 2000,
+          env: gitEnv,
+          stdio: ['ignore', 'pipe', 'ignore']
+        }).trim();
+      }
+      if (branch === 'HEAD') {
+        syncResults.push({ slug: repo.slug, status: 'detached-head' });
+        continue;
+      }
       if (branch.startsWith('promote/') || branch.startsWith('adr/')) {
         syncResults.push({ slug: repo.slug, status: 'on-promote-branch', branch });
         continue;
       }
+      try {
+        execFileSync('git', ['branch', `--set-upstream-to=origin/${branch}`, branch], {
+          cwd: repo.path,
+          env: gitEnv,
+          stdio: 'ignore'
+        });
+      } catch {}
       execFileSync('git', ['pull', '--ff-only'], {
         cwd: repo.path,
         timeout: 8000,
-        env: GIT_EXEC_ENV,
-        stdio: ['ignore', 'ignore', 'ignore']
+        env: gitEnv,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe']
       });
       syncResults.push({ slug: repo.slug, status: 'success' });
     } catch (err) {
-      syncResults.push({ slug: repo.slug, status: 'failed', error: err.message });
+      syncResults.push({ slug: repo.slug, status: 'failed', error: err.stderr?.trim() || err.message });
     }
   }
 
@@ -433,7 +486,10 @@ export function auditTeamConflicts(workspaceRoot = process.cwd()) {
         : []);
 
   for (const tRepo of teamRepos) {
-    const teamFiles = findMarkdownFiles(tRepo.dir);
+    const teamFiles = findMarkdownFiles(tRepo.dir, {
+      excludeDirs: tRepo.excludeDirs || null,
+      excludeNestedGitRepos: Boolean(tRepo.excludeNestedGitRepos)
+    });
     for (const tf of teamFiles) {
       const base = path.basename(tf, '.md');
       if (base.toUpperCase() === 'README') continue;
@@ -516,20 +572,22 @@ export function resolveTeamConflict(workspaceRoot = process.cwd(), options = {})
   }
 
   const paths = resolveStoragePaths(workspaceRoot);
-  const cleanSlug = path.basename(slug.trim()).replace(/\.md$/i, '');
+  const cleanSlug = validateSafeSlug(slug, 'conflict slug');
   let resolvedPrivateSlug = cleanSlug;
-  let privateFile = assertContainment(path.join(paths.privateDir, `${cleanSlug}.md`), paths.privateDir, 'privateFile');
+  let privateFile = null;
 
+  // 1. Explicit privatePath (always enforce containment first)
   if (options.privatePath) {
     const safePrivatePath = assertContainment(options.privatePath, paths.privateDir, 'privatePath');
-    if (!fs.existsSync(privateFile) && fs.existsSync(safePrivatePath)) {
+    if (fs.existsSync(safePrivatePath)) {
       privateFile = safePrivatePath;
       resolvedPrivateSlug = path.basename(privateFile, '.md');
     }
   }
 
-  if (!fs.existsSync(privateFile) && options.privateSlug) {
-    const cleanPriv = path.basename(options.privateSlug.trim()).replace(/\.md$/i, '');
+  // 2. Explicit privateSlug
+  if (!privateFile && options.privateSlug) {
+    const cleanPriv = validateSafeSlug(options.privateSlug, 'privateSlug');
     const altFile = assertContainment(path.join(paths.privateDir, `${cleanPriv}.md`), paths.privateDir, 'privateSlug');
     if (fs.existsSync(altFile)) {
       privateFile = altFile;
@@ -537,8 +595,15 @@ export function resolveTeamConflict(workspaceRoot = process.cwd(), options = {})
     }
   }
 
-  if (!fs.existsSync(privateFile)) {
-    // Scan private directory for any entry overriding or matching cleanSlug
+  // 3. Direct flat private/<cleanSlug>.md
+  const defaultPrivateFile = assertContainment(path.join(paths.privateDir, `${cleanSlug}.md`), paths.privateDir, 'privateFile');
+  if (!privateFile && fs.existsSync(defaultPrivateFile)) {
+    privateFile = defaultPrivateFile;
+    resolvedPrivateSlug = cleanSlug;
+  }
+
+  // 4. Scan private directory for matching frontmatter slug or overrides entry
+  if (!privateFile) {
     const pFiles = findMarkdownFiles(paths.privateDir);
     for (const pf of pFiles) {
       try {
@@ -562,8 +627,8 @@ export function resolveTeamConflict(workspaceRoot = process.cwd(), options = {})
     }
   }
 
-  if (!fs.existsSync(privateFile)) {
-    throw new Error(`Private memory file not found: ${privateFile}`);
+  if (!privateFile || !fs.existsSync(privateFile)) {
+    throw new Error(`Private memory file not found: ${defaultPrivateFile}`);
   }
 
   privateFile = assertContainment(privateFile, paths.privateDir, 'privateFile');
@@ -610,14 +675,16 @@ export function resolveTeamConflict(workspaceRoot = process.cwd(), options = {})
     let contentFm = {};
     let body = mergedContent;
     if (mergedContent.trimStart().startsWith('---')) {
-      const parsedContent = parseYamlFrontmatter(mergedContent);
-      contentFm = parsedContent.frontmatter || {};
+      const parsedContent = parseYamlFrontmatter(mergedContent, { applyDefaults: false });
+      contentFm = { ...(parsedContent.frontmatter || {}) };
       body = parsedContent.body || '';
     }
 
     const baseFm = { ...parsed.frontmatter };
     delete baseFm.trigger;
     delete baseFm.slug;
+    if (contentFm.description) delete contentFm.trigger;
+    if (contentFm.name) delete contentFm.slug;
 
     const fm = {
       ...baseFm,
@@ -625,6 +692,8 @@ export function resolveTeamConflict(workspaceRoot = process.cwd(), options = {})
       ...(mergedFrontmatter || {}),
       verified: new Date().toISOString().slice(0, 10)
     };
+    if (fm.description) delete fm.trigger;
+    if (fm.name) delete fm.slug;
 
     const serialized = serializeYamlFrontmatter(fm, body);
     atomicWriteFileSync(privateFile, serialized, 'utf8');

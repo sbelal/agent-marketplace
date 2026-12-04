@@ -15,10 +15,16 @@ export function stripQuotes(str) {
   return s;
 }
 
-export function parseInlineArrayOrList(rawVal) {
+export function parseInlineArrayOrList(rawVal, options = {}) {
+  const { stripMd = true } = options;
+  const normalizeItem = (item) => {
+    const clean = stripQuotes(item);
+    return stripMd ? clean.replace(/\.md$/i, '') : clean;
+  };
+
   if (Array.isArray(rawVal)) {
     return rawVal
-      .map((item) => stripQuotes(item).replace(/\.md$/i, ''))
+      .map(normalizeItem)
       .filter(Boolean);
   }
   if (!rawVal || typeof rawVal !== 'string') {
@@ -62,51 +68,57 @@ export function parseInlineArrayOrList(rawVal) {
   }
   items.push(current);
   return items
-    .map((item) => stripQuotes(item).replace(/\.md$/i, ''))
+    .map(normalizeItem)
     .filter(Boolean);
 }
 
-export function parseYamlFrontmatter(fileContent) {
+function findMappingColonIndex(line) {
+  const idx = line.indexOf(':');
+  if (idx <= 0) return -1;
+  if (idx === line.length - 1 || /\s/.test(line[idx + 1])) {
+    return idx;
+  }
+  return -1;
+}
+
+export function parseYamlFrontmatter(fileContent, options = {}) {
+  const { applyDefaults = true } = options;
+  const makeEmpty = (bodyStr) => ({
+    frontmatter: applyDefaults
+      ? { type: 'general', domain: 'general', related: [] }
+      : {},
+    body: bodyStr
+  });
+
   if (!fileContent || typeof fileContent !== 'string') {
-    return {
-      frontmatter: {
-        type: 'general',
-        domain: 'general',
-        related: []
-      },
-      body: ''
-    };
+    return makeEmpty('');
   }
 
   const trimmed = fileContent.trimStart();
-  if (!trimmed.startsWith('---')) {
-    return {
-      frontmatter: {
-        type: 'general',
-        domain: 'general',
-        related: []
-      },
-      body: fileContent
-    };
+  const openMatch = trimmed.match(/^---[ \t]*\r?\n/);
+  if (!openMatch) {
+    return makeEmpty(fileContent);
   }
 
-  const endIndex = trimmed.indexOf('\n---', 3);
-  if (endIndex === -1) {
-    return {
-      frontmatter: {
-        type: 'general',
-        domain: 'general',
-        related: []
-      },
-      body: fileContent
-    };
+  const afterOpen = trimmed.slice(openMatch[0].length);
+  let rawYaml = '';
+  let body = '';
+  const emptyCloseMatch = afterOpen.match(/^---[ \t]*(?:\r?\n|$)/);
+  if (emptyCloseMatch) {
+    rawYaml = '';
+    body = afterOpen.slice(emptyCloseMatch[0].length).trimStart();
+  } else {
+    const closeMatch = afterOpen.match(/\r?\n---[ \t]*(?:\r?\n|$)/);
+    if (!closeMatch) {
+      return makeEmpty(fileContent);
+    }
+    rawYaml = afterOpen.slice(0, closeMatch.index).trim();
+    body = afterOpen.slice(closeMatch.index + closeMatch[0].length).trimStart();
   }
 
-  const rawYaml = trimmed.slice(3, endIndex).trim();
-  const body = trimmed.slice(endIndex + 4).trimStart();
   const frontmatter = {};
 
-  const lines = rawYaml.split(/\r?\n/);
+  const lines = rawYaml ? rawYaml.split(/\r?\n/) : [];
   let currentKey = null;
   let currentSubKey = null;
   let isSubMap = false;
@@ -129,6 +141,9 @@ export function parseYamlFrontmatter(fileContent) {
     const sep = blankCount > 0 ? '\n'.repeat(blankCount) : ' ';
     return existing + sep + segment;
   };
+
+  const isBlockHeader = (val) =>
+    val === '>' || val === '|' || val === '|-' || val === '>-' || val === '|+' || val === '>+';
 
   for (let i = 0; i < lines.length; i++) {
     const rawLine = lines[i];
@@ -157,18 +172,18 @@ export function parseYamlFrontmatter(fileContent) {
       subBlockStyle = null;
       subKeyIndent = null;
       pendingBlankLines = 0;
-      const colonIndex = rawLine.indexOf(':');
+      const colonIndex = findMappingColonIndex(rawLine);
       if (colonIndex > 0) {
         const key = rawLine.slice(0, colonIndex).trim();
-        let value = rawLine.slice(colonIndex + 1).trim();
+        const value = rawLine.slice(colonIndex + 1).trim();
 
-        if (value === '' || value === '>' || value === '|' || value === '|-' || value === '>-') {
-          const isBlock = value.startsWith('>') || value.startsWith('|');
+        if (value === '' || isBlockHeader(value)) {
+          const isBlock = isBlockHeader(value);
           frontmatter[key] = isBlock ? '' : null;
           blockStyle = value.startsWith('|') ? 'literal' : (value.startsWith('>') ? 'folded' : null);
           currentKey = key;
         } else if (value.startsWith('[') && value.endsWith(']')) {
-          frontmatter[key] = parseInlineArrayOrList(value);
+          frontmatter[key] = parseInlineArrayOrList(value, { stripMd: false });
           currentKey = key;
         } else {
           frontmatter[key] = stripQuotes(value);
@@ -176,14 +191,14 @@ export function parseYamlFrontmatter(fileContent) {
         }
       }
     } else if (currentKey) {
-      const colonIndex = trimmedLine.indexOf(':');
+      const colonIndex = findMappingColonIndex(trimmedLine);
       if (isSubMap && subBlockStyle !== null && subKeyIndent !== null && indent <= subKeyIndent && colonIndex > 0 && !trimmedLine.startsWith('-')) {
         subBlockStyle = null;
         pendingBlankLines = 0;
       }
       if (blockStyle === null && subBlockStyle === null && colonIndex > 0 && !trimmedLine.startsWith('-')) {
         const subKey = trimmedLine.slice(0, colonIndex).trim();
-        let subVal = trimmedLine.slice(colonIndex + 1).trim();
+        const subVal = trimmedLine.slice(colonIndex + 1).trim();
 
         if (frontmatter[currentKey] === null || typeof frontmatter[currentKey] !== 'object' || Array.isArray(frontmatter[currentKey])) {
           frontmatter[currentKey] = {};
@@ -195,9 +210,9 @@ export function parseYamlFrontmatter(fileContent) {
         pendingBlankLines = 0;
 
         if (subVal.startsWith('[') && subVal.endsWith(']')) {
-          frontmatter[currentKey][subKey] = parseInlineArrayOrList(subVal);
-        } else if (subVal === '' || subVal === '>' || subVal === '|' || subVal === '|-' || subVal === '>-') {
-          const isBlock = subVal.startsWith('>') || subVal.startsWith('|');
+          frontmatter[currentKey][subKey] = parseInlineArrayOrList(subVal, { stripMd: false });
+        } else if (subVal === '' || isBlockHeader(subVal)) {
+          const isBlock = isBlockHeader(subVal);
           frontmatter[currentKey][subKey] = isBlock ? '' : [];
           subBlockStyle = subVal.startsWith('|') ? 'literal' : (subVal.startsWith('>') ? 'folded' : null);
         } else {
@@ -267,20 +282,28 @@ export function parseYamlFrontmatter(fileContent) {
   if (!frontmatter.description && frontmatter.trigger) {
     frontmatter.description = frontmatter.trigger;
   }
-  if (!frontmatter.type) {
-    frontmatter.type = 'general';
-  }
 
-  if (typeof frontmatter.domain === 'string' && frontmatter.domain.trim()) {
-    frontmatter.domain = frontmatter.domain.trim().toLowerCase();
+  if (applyDefaults) {
+    if (!frontmatter.type) {
+      frontmatter.type = 'general';
+    }
+    if (typeof frontmatter.domain === 'string' && frontmatter.domain.trim()) {
+      frontmatter.domain = frontmatter.domain.trim().toLowerCase();
+    } else {
+      frontmatter.domain = 'general';
+    }
+    if (frontmatter.related) {
+      frontmatter.related = parseInlineArrayOrList(frontmatter.related, { stripMd: true });
+    } else {
+      frontmatter.related = [];
+    }
   } else {
-    frontmatter.domain = 'general';
-  }
-
-  if (frontmatter.related) {
-    frontmatter.related = parseInlineArrayOrList(frontmatter.related);
-  } else {
-    frontmatter.related = [];
+    if (typeof frontmatter.domain === 'string' && frontmatter.domain.trim()) {
+      frontmatter.domain = frontmatter.domain.trim().toLowerCase();
+    }
+    if (frontmatter.related !== undefined) {
+      frontmatter.related = parseInlineArrayOrList(frontmatter.related, { stripMd: true });
+    }
   }
 
   return { frontmatter, body };
@@ -307,6 +330,24 @@ function formatYamlArrayItem(val) {
   return str;
 }
 
+function serializeObjectField(lines, key, val) {
+  lines.push(`${key}:`);
+  for (const [subk, subv] of Object.entries(val)) {
+    if (subv === undefined) continue;
+    if (Array.isArray(subv)) {
+      if (subv.length === 0) {
+        lines.push(`  ${subk}: []`);
+      } else {
+        lines.push(`  ${subk}: [${subv.map(v => formatYamlArrayItem(v)).filter(Boolean).join(', ')}]`);
+      }
+    } else if (typeof subv === 'object' && subv !== null) {
+      lines.push(`  ${subk}: ${JSON.stringify(subv)}`);
+    } else {
+      lines.push(`  ${subk}: ${formatYamlScalar(subv === null ? '' : subv)}`);
+    }
+  }
+}
+
 export function serializeYamlFrontmatter(frontmatter, body) {
   const lines = ['---'];
   const keys = ['name', 'type', 'domain', 'description', 'verified', 'overrides', 'related'];
@@ -321,14 +362,7 @@ export function serializeYamlFrontmatter(frontmatter, body) {
           lines.push(`${k}: [${val.map(v => formatYamlArrayItem(v)).filter(Boolean).join(', ')}]`);
         }
       } else if (typeof val === 'object') {
-        lines.push(`${k}:`);
-        for (const [subk, subv] of Object.entries(val)) {
-          if (Array.isArray(subv)) {
-            lines.push(`  ${subk}: [${subv.map(v => JSON.stringify(v)).join(', ')}]`);
-          } else {
-            lines.push(`  ${subk}: ${JSON.stringify(subv)}`);
-          }
-        }
+        serializeObjectField(lines, k, val);
       } else {
         lines.push(`${k}: ${formatYamlScalar(val)}`);
       }
@@ -342,7 +376,7 @@ export function serializeYamlFrontmatter(frontmatter, body) {
       if (Array.isArray(v)) {
         lines.push(`${k}: [${v.map(item => formatYamlArrayItem(item)).filter(Boolean).join(', ')}]`);
       } else if (typeof v === 'object') {
-        lines.push(`${k}: ${JSON.stringify(v)}`);
+        serializeObjectField(lines, k, v);
       } else {
         lines.push(`${k}: ${formatYamlScalar(v)}`);
       }

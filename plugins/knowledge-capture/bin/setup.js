@@ -7,12 +7,6 @@ import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 
-const GIT_EXEC_ENV = {
-  ...process.env,
-  GIT_TERMINAL_PROMPT: '0',
-  GIT_SSH_COMMAND: 'ssh -o BatchMode=yes -o ConnectTimeout=5'
-};
-
 /**
  * Setup & Initialization Utility for Knowledge Capture
  *
@@ -21,7 +15,8 @@ const GIT_EXEC_ENV = {
  * 2. Interactive step-by-step TUI wizard when run without flags in an interactive terminal.
  */
 
-import { deriveTeamRepoSlug, getStorageDir } from '../mcp-server/core/storage-paths.js';
+import { deriveTeamRepoSlug, getStorageDir, getGitExecEnv } from '../mcp-server/core/storage-paths.js';
+import { atomicWriteFileSync } from '../mcp-server/core/memory-store.js';
 
 export { deriveTeamRepoSlug };
 
@@ -73,7 +68,7 @@ export function setupEnvironment(options = {}) {
     if (!clean || !/^[a-z0-9_-]+$/i.test(clean)) {
       throw new Error(`Invalid team repository slug "${slug}". Only alphanumeric, "-", and "_" characters are permitted.`);
     }
-    return clean;
+    return clean.toLowerCase();
   }
 
   if (options.privateRepoUrl !== undefined) {
@@ -84,7 +79,13 @@ export function setupEnvironment(options = {}) {
   if (options.teamRepoUrl !== undefined && !options.teamRepoSlug) {
     const cleanTeam = options.teamRepoUrl.trim();
     validateSafeGitUrl(cleanTeam);
+    const previousLegacyUrl = settings.teamRepoUrl;
     settings.teamRepoUrl = cleanTeam;
+    if (!cleanTeam) {
+      settings.teamRepos = settings.teamRepos.filter(
+        r => r && !r._legacyRoot && !(r.slug && r.slug.toLowerCase() === 'default' && (!previousLegacyUrl || r.url === previousLegacyUrl))
+      );
+    }
   }
   if (options.embeddingEngine !== undefined) {
     settings.embeddingEngine = options.embeddingEngine.toLowerCase().trim() === 'heuristic' ? 'heuristic' : 'onnx';
@@ -147,9 +148,7 @@ export function setupEnvironment(options = {}) {
     }
   }
 
-  const tempSettingsPath = path.join(path.dirname(settingsPath), `.${path.basename(settingsPath)}.tmp.${process.pid}.${Date.now()}`);
-  fs.writeFileSync(tempSettingsPath, JSON.stringify(settings, null, 2), 'utf8');
-  fs.renameSync(tempSettingsPath, settingsPath);
+  atomicWriteFileSync(settingsPath, JSON.stringify(settings, null, 2), 'utf8');
 
   // If ONNX engine chosen and installation requested, ensure @xenova/transformers is ready
   if (settings.embeddingEngine === 'onnx' && options.installDependencies !== false) {
@@ -179,13 +178,14 @@ export function setupEnvironment(options = {}) {
     if (!remoteUrl) return;
     const cleanUrl = String(remoteUrl).trim();
     validateSafeGitUrl(cleanUrl);
+    const gitEnv = getGitExecEnv(5);
     const gitDir = path.join(targetDir, '.git');
     if (fs.existsSync(gitDir)) {
       try {
-        execFileSync('git', ['remote', 'set-url', '--', 'origin', cleanUrl], { cwd: targetDir, env: GIT_EXEC_ENV, stdio: 'ignore' });
+        execFileSync('git', ['remote', 'set-url', '--', 'origin', cleanUrl], { cwd: targetDir, env: gitEnv, stdio: 'ignore' });
       } catch {
         try {
-          execFileSync('git', ['remote', 'add', '--', 'origin', cleanUrl], { cwd: targetDir, env: GIT_EXEC_ENV, stdio: 'ignore' });
+          execFileSync('git', ['remote', 'add', '--', 'origin', cleanUrl], { cwd: targetDir, env: gitEnv, stdio: 'ignore' });
         } catch {}
       }
       return;
@@ -196,7 +196,7 @@ export function setupEnvironment(options = {}) {
       const lsOut = execFileSync('git', ['ls-remote', '--heads', '--', cleanUrl], {
         encoding: 'utf8',
         timeout: 5000,
-        env: GIT_EXEC_ENV,
+        env: gitEnv,
         stdio: ['ignore', 'pipe', 'ignore']
       }).trim();
       hasRemoteBranches = lsOut.length > 0;
@@ -206,12 +206,12 @@ export function setupEnvironment(options = {}) {
       try {
         const hasExistingFiles = fs.existsSync(targetDir) && fs.readdirSync(targetDir).length > 0;
         if (hasExistingFiles) {
-          execFileSync('git', ['init', '-b', 'main'], { cwd: targetDir, env: GIT_EXEC_ENV, stdio: 'ignore' });
-          execFileSync('git', ['remote', 'add', '--', 'origin', cleanUrl], { cwd: targetDir, env: GIT_EXEC_ENV, stdio: 'ignore' });
-          execFileSync('git', ['fetch', 'origin'], { cwd: targetDir, env: GIT_EXEC_ENV, stdio: 'ignore' });
+          execFileSync('git', ['init', '-b', 'main'], { cwd: targetDir, env: gitEnv, stdio: 'ignore' });
+          execFileSync('git', ['remote', 'add', '--', 'origin', cleanUrl], { cwd: targetDir, env: gitEnv, stdio: 'ignore' });
+          execFileSync('git', ['fetch', 'origin'], { cwd: targetDir, timeout: 15000, env: gitEnv, stdio: 'ignore' });
         } else {
           fs.rmSync(targetDir, { recursive: true, force: true });
-          execFileSync('git', ['clone', '--', cleanUrl, targetDir], { env: GIT_EXEC_ENV, stdio: 'ignore' });
+          execFileSync('git', ['clone', '--', cleanUrl, targetDir], { timeout: 30000, env: gitEnv, stdio: 'ignore' });
         }
         return;
       } catch {}
@@ -221,8 +221,8 @@ export function setupEnvironment(options = {}) {
       if (!fs.existsSync(targetDir)) {
         fs.mkdirSync(targetDir, { recursive: true });
       }
-      execFileSync('git', ['init', '-b', 'main'], { cwd: targetDir, env: GIT_EXEC_ENV, stdio: 'ignore' });
-      execFileSync('git', ['remote', 'add', '--', 'origin', cleanUrl], { cwd: targetDir, env: GIT_EXEC_ENV, stdio: 'ignore' });
+      execFileSync('git', ['init', '-b', 'main'], { cwd: targetDir, env: gitEnv, stdio: 'ignore' });
+      execFileSync('git', ['remote', 'add', '--', 'origin', cleanUrl], { cwd: targetDir, env: gitEnv, stdio: 'ignore' });
     } catch {}
   }
 
@@ -238,6 +238,10 @@ export function setupEnvironment(options = {}) {
         const safeSlug = assertSafeSlug(repo.slug);
         const resolvedTeamRoot = path.resolve(teamDir);
         const repoTargetDir = path.resolve(resolvedTeamRoot, safeSlug);
+        if (repo._legacyRoot && !fs.existsSync(repoTargetDir)) {
+          ensureRepoInitialized(resolvedTeamRoot, repo.url);
+          continue;
+        }
         const rel = path.relative(resolvedTeamRoot, repoTargetDir);
         if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
           ensureRepoInitialized(repoTargetDir, repo.url);
@@ -269,7 +273,7 @@ export function testRemoteConnectivity(url) {
     execFileSync('git', ['ls-remote', '--', cleanUrl, 'HEAD'], {
       encoding: 'utf8',
       timeout: 5000,
-      env: GIT_EXEC_ENV,
+      env: getGitExecEnv(5),
       stdio: ['ignore', 'pipe', 'pipe']
     });
     return { ok: true };
@@ -296,7 +300,7 @@ async function runInteractiveWizard() {
   const options = {};
 
   // Step 1: Private Memory
-  console.log('\x1b[1m\x1b[34m[Step 1/2] Private Memory Layer (Personal Engineering Learnings)\x1b[0m');
+  console.log('\x1b[1m\x1b[34m[Step 1/3] Private Memory Layer (Personal Engineering Learnings)\x1b[0m');
   console.log('Where should personal preferences, patterns, and gotchas be stored?');
   console.log('  \x1b[32m[1] GitHub Private Repository (Recommended)\x1b[0m');
   console.log('      Syncs memories across your laptops and Antigravity remote agents.');
@@ -508,9 +512,15 @@ Options:
   }
 }
 
-const isDirectCli = process.argv[1] && (
-  fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url))
-);
+let isDirectCli = false;
+try {
+  isDirectCli = Boolean(
+    process.argv[1] &&
+    fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url))
+  );
+} catch {
+  isDirectCli = false;
+}
 
 if (isDirectCli) {
   runSetupCli();

@@ -8,7 +8,7 @@ user-invocable: true
 
 > **Plugin script location (`<plugin-root>`):** Bundled scripts live in this plugin's `bin/` directory. In Claude Code, `<plugin-root>` is `${CLAUDE_PLUGIN_ROOT}` (Claude Code substitutes the absolute install path). If that variable appears literally (unsubstituted, e.g. in Antigravity), `<plugin-root>` is the plugin directory itself: run the scripts as `./bin/...` from it. Always quote the path.
 
-This skill promotes personal memories from Private storage (`get_layer_statistics().paths.privateDir`) into an active Team repository (`manage_team_repositories({ action: 'list' })` -> `<team-repo-dir>`).
+This skill promotes personal memories from Private storage (`get_layer_statistics().paths.private`) into an active Team repository (`manage_team_repositories({ action: 'list' })` -> `<team-repo-dir>`).
 
 > [!IMPORTANT]
 > This skill creates an isolated promotion branch in the target team repository clone, rewrites memory files to strip personal identifiers, and presents the diff to the user. It **NEVER** commits, pushes, or opens a pull request without explicit user authorization.

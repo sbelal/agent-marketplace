@@ -1,7 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { getDatabase } from './connection.js';
-import { getTelemetryJsonPath, normalizeWorkspaceId } from '../core/storage-paths.js';
+import { getStorageDir, getTelemetryJsonPath, normalizeWorkspaceId } from '../core/storage-paths.js';
+
+let telemetryWriteSeq = 0;
 
 export function readTelemetryJson() {
   const p = getTelemetryJsonPath();
@@ -15,20 +17,26 @@ export function readTelemetryJson() {
 
 export function writeTelemetryJson(data) {
   const p = getTelemetryJsonPath();
+  let tempPath = null;
   try {
     const dir = path.dirname(p);
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    const tempPath = path.join(dir, `.${path.basename(p)}.tmp.${process.pid}.${Date.now()}`);
+    tempPath = path.join(dir, `.${path.basename(p)}.tmp.${process.pid}.${Date.now()}.${++telemetryWriteSeq}`);
     fs.writeFileSync(tempPath, JSON.stringify(data, null, 2), 'utf8');
     fs.renameSync(tempPath, p);
-  } catch {}
+  } catch {
+    try {
+      if (tempPath && fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
+    } catch {}
+  }
 }
 
 function makeScopedJsonKey(workspaceId, layer, teamSlug, canonSlug) {
-  if (workspaceId === 'global' && !layer && !teamSlug) {
+  const ts = String(teamSlug || '').trim().toLowerCase();
+  if (workspaceId === 'global' && !layer && !ts) {
     return canonSlug;
   }
-  return `${workspaceId}::${layer || ''}::${teamSlug || ''}::${canonSlug}`;
+  return `${workspaceId}::${layer || ''}::${ts}::${canonSlug}`;
 }
 
 /**
@@ -39,7 +47,7 @@ export function resolveTelemetryPartition(slug, details = {}, db = null) {
   const safeDetails = (details && typeof details === 'object' && !Array.isArray(details)) ? details : {};
   const workspaceRoot = safeDetails.workspaceRoot;
   const explicitlyScopedLayer = typeof safeDetails.layer === 'string' ? safeDetails.layer.toLowerCase() : '';
-  const explicitTeamSlug = typeof safeDetails.teamSlug === 'string' ? safeDetails.teamSlug : '';
+  const explicitTeamSlug = typeof safeDetails.teamSlug === 'string' ? safeDetails.teamSlug.trim().toLowerCase() : '';
 
   if (typeof safeDetails.workspaceId === 'string' && typeof safeDetails.layer === 'string') {
     return {
@@ -78,7 +86,7 @@ export function resolveTelemetryPartition(slug, details = {}, db = null) {
           return {
             workspaceId: memRow.workspace_id || wsId,
             layer: memRow.layer || '',
-            teamSlug: memRow.team_slug || ''
+            teamSlug: String(memRow.team_slug || '').trim().toLowerCase()
           };
         }
       } catch {}
@@ -109,7 +117,8 @@ export function loadScopedTelemetryMap(workspaceRoot = process.cwd(), dbInstance
       `).all(wsId);
       for (const row of rows) {
         if (!row || !row.slug) continue;
-        const key = `${row.workspace_id || 'global'}::${row.layer || ''}::${row.team_slug || ''}::${String(row.slug).toLowerCase()}`;
+        const ts = String(row.team_slug || '').trim().toLowerCase();
+        const key = `${row.workspace_id || 'global'}::${row.layer || ''}::${ts}::${String(row.slug).toLowerCase()}`;
         byFullKey.set(key, row);
       }
       return byFullKey;
@@ -141,8 +150,8 @@ export function pickTelemetryEntry(teleLookup, workspaceId, layer, teamSlug, slu
   if (!teleLookup || !slug) return null;
   const sLower = String(slug).trim().toLowerCase();
   const ws = workspaceId || 'global';
-  const l = layer || '';
-  const ts = teamSlug || '';
+  const l = String(layer || '').toLowerCase();
+  const ts = String(teamSlug || '').trim().toLowerCase();
 
   return (
     teleLookup.get(`${ws}::${l}::${ts}::${sLower}`) ||
@@ -186,7 +195,7 @@ export function recordTelemetryEvent(slug, eventType = 'recall', details = {}) {
         db.prepare(`
           UPDATE telemetry
           SET test_pass_count = test_pass_count + 1,
-              efficacy_score = MIN(1.0, efficacy_score + 0.05),
+              efficacy_score = ROUND(MIN(1.0, efficacy_score + 0.05), 4),
               last_feedback = ?
           WHERE workspace_id = ? AND layer = ? AND team_slug = ? AND slug = ?
         `).run(safeDetails.message || 'test_passed', partition.workspaceId, partition.layer, partition.teamSlug, canonSlug);
@@ -194,7 +203,7 @@ export function recordTelemetryEvent(slug, eventType = 'recall', details = {}) {
         db.prepare(`
           UPDATE telemetry
           SET test_fail_count = test_fail_count + 1,
-              efficacy_score = MAX(0.1, efficacy_score - 0.20),
+              efficacy_score = ROUND(MAX(0.1, efficacy_score - 0.20), 4),
               last_feedback = ?
           WHERE workspace_id = ? AND layer = ? AND team_slug = ? AND slug = ?
         `).run(safeDetails.message || 'test_failed', partition.workspaceId, partition.layer, partition.teamSlug, canonSlug);
@@ -233,11 +242,13 @@ export function recordTelemetryEvent(slug, eventType = 'recall', details = {}) {
     data[jsonKey].last_applied = nowIso;
   } else if (eventType === 'test_pass') {
     data[jsonKey].test_pass_count = (data[jsonKey].test_pass_count || 0) + 1;
-    data[jsonKey].efficacy_score = Math.min(1.0, (data[jsonKey].efficacy_score || 1.0) + 0.05);
+    const prevEff = typeof data[jsonKey].efficacy_score === 'number' ? data[jsonKey].efficacy_score : 1.0;
+    data[jsonKey].efficacy_score = Number(Math.min(1.0, prevEff + 0.05).toFixed(4));
     data[jsonKey].last_feedback = safeDetails.message || 'test_passed';
   } else if (eventType === 'test_fail') {
     data[jsonKey].test_fail_count = (data[jsonKey].test_fail_count || 0) + 1;
-    data[jsonKey].efficacy_score = Math.max(0.1, (data[jsonKey].efficacy_score || 1.0) - 0.20);
+    const prevEff = typeof data[jsonKey].efficacy_score === 'number' ? data[jsonKey].efficacy_score : 1.0;
+    data[jsonKey].efficacy_score = Number(Math.max(0.1, prevEff - 0.20).toFixed(4));
     data[jsonKey].last_feedback = safeDetails.message || 'test_failed';
   } else {
     data[jsonKey].recalled_count = (data[jsonKey].recalled_count || 0) + 1;
@@ -254,8 +265,10 @@ export function emitTelemetryEvent(slug, eventType = 'recall', details = {}) {
   if (!slug) return;
   const canonSlug = String(slug).trim().toLowerCase();
   if (!canonSlug) return;
+  const expectedStorageDir = getStorageDir();
   setImmediate(() => {
     try {
+      if (getStorageDir() !== expectedStorageDir) return;
       recordTelemetryEvent(canonSlug, eventType, details);
     } catch {}
   });
@@ -296,9 +309,12 @@ export function correlateTestExecutionEfficacy(workspaceRoot = process.cwd(), op
   const db = getDatabase();
   const currentWsId = normalizeWorkspaceId(workspaceRoot);
 
-  const explicitSlugsProvided = Array.isArray(slugs) && slugs.length > 0;
+  const sanitizedSlugs = Array.isArray(slugs)
+    ? slugs.map(s => String(s || '').trim()).filter(Boolean)
+    : [];
+  const explicitSlugsProvided = sanitizedSlugs.length > 0;
   let targetTargets = explicitSlugsProvided
-    ? slugs.map(s => ({ slug: s, partition: null }))
+    ? sanitizedSlugs.map(s => ({ slug: s, partition: null }))
     : [];
 
   if (targetTargets.length === 0) {

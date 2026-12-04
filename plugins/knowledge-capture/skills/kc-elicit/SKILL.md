@@ -32,7 +32,7 @@ If changes were found, present the structured proposals:
 
 **Developer Interaction:**
 Ask the developer:
-> *"Active changes were detected in this session. Would you like to capture any of these proposed memories into Workspace (`.agents/rules/memory/`) or Private (`paths.privateDir` from `get_layer_statistics`, default `~/.gemini/knowledge-capture/private/`) storage?"*
+> *"Active changes were detected in this session. Would you like to capture any of these proposed memories into Workspace (`.agents/rules/memory/`) or Private (`paths.private` from `get_layer_statistics`, default `~/.gemini/knowledge-capture/private/`) storage?"*
 > Wait for confirmation before creating entries. Never commit or write files without explicit approval.
 
 

@@ -1,11 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { getDatabase } from './connection.js';
+import { getDatabase, getDbPath } from './connection.js';
 import { resolveStoragePaths, normalizeWorkspaceId } from '../core/storage-paths.js';
 import { parseYamlFrontmatter, parseInlineArrayOrList } from '../core/yaml-parser.js';
 import { findMarkdownFiles } from '../retrieval/shadow-resolver.js';
 import { getActiveEmbeddingConfig, getEffectiveEmbeddingProviderId } from '../embeddings/onnx-provider.js';
 import { generateMultiVector, generateMultiVectorAsync } from '../embeddings/multi-vector.js';
+
+const syncQueues = new Map();
 
 /**
  * Checks whether stored 384-d vectors belong to a different embedding provider ('onnx-384' vs 'heuristic-384').
@@ -75,8 +77,8 @@ export function getIndexLayerDirs(workspaceRoot = process.cwd()) {
   const currentWsId = normalizeWorkspaceId(workspaceRoot);
 
   const layerDirs = [
-    { layer: 'workspace', wsId: currentWsId, dir: paths.workspaceDir, teamSlug: '' },
-    { layer: 'private', wsId: 'global', dir: paths.privateDir, teamSlug: '' }
+    { layer: 'workspace', wsId: currentWsId, dir: paths.workspaceDir, teamSlug: '', excludeDirs: null, excludeNestedGitRepos: false },
+    { layer: 'private', wsId: 'global', dir: paths.privateDir, teamSlug: '', excludeDirs: null, excludeNestedGitRepos: false }
   ];
 
   if (paths.activeTeamDirs && paths.activeTeamDirs.length > 0) {
@@ -85,11 +87,20 @@ export function getIndexLayerDirs(workspaceRoot = process.cwd()) {
         layer: 'team',
         wsId: 'global',
         dir: tRepo.dir,
-        teamSlug: tRepo.slug || 'default'
+        teamSlug: tRepo.slug || 'default',
+        excludeDirs: tRepo.excludeDirs || null,
+        excludeNestedGitRepos: Boolean(tRepo.excludeNestedGitRepos)
       });
     }
   } else if (!paths.settings?.teamRepos || paths.settings.teamRepos.length === 0) {
-    layerDirs.push({ layer: 'team', wsId: 'global', dir: paths.teamDir, teamSlug: 'default' });
+    layerDirs.push({
+      layer: 'team',
+      wsId: 'global',
+      dir: paths.teamDir,
+      teamSlug: 'default',
+      excludeDirs: null,
+      excludeNestedGitRepos: false
+    });
   }
 
   return { layerDirs, currentWsId, paths };
@@ -105,6 +116,12 @@ function hasDimensionMatch(val, dimensions) {
   }
   const decoded = bufferOrJsonToArray(val);
   return Array.isArray(decoded) && decoded.length === dimensions;
+}
+
+function isRowFresh(row, item) {
+  if (!row || row.mtime !== item.mtime) return false;
+  if (row.size !== null && row.size !== undefined && row.size !== item.size) return false;
+  return true;
 }
 
 /**
@@ -125,7 +142,7 @@ export function loadCachedVectorsMap(workspaceRoot = process.cwd()) {
     const vecRows = new Map();
     try {
       const dimRows = db.prepare(`
-        SELECT workspace_id, layer, team_slug, path, mtime, trigger_vector, content_vector, entity_vector
+        SELECT workspace_id, layer, team_slug, path, mtime, size, trigger_vector, content_vector, entity_vector
         FROM memory_vectors
         WHERE (workspace_id = ? OR workspace_id = 'global') AND dimensions = ?
       `).all(currentWsId, activeConfig.dimensions);
@@ -135,19 +152,23 @@ export function loadCachedVectorsMap(workspaceRoot = process.cwd()) {
     } catch {}
 
     const rows = db.prepare(`
-      SELECT workspace_id, layer, team_slug, slug, path, mtime, trigger_vector, content_vector, entity_vector
+      SELECT workspace_id, layer, team_slug, slug, path, mtime, size, trigger_vector, content_vector, entity_vector
       FROM memories
       WHERE workspace_id = ? OR workspace_id = 'global'
     `).all(currentWsId);
 
     for (const r of rows) {
       let diskMtime = null;
+      let diskSize = null;
       try {
-        diskMtime = Math.floor(fs.statSync(r.path).mtimeMs);
+        const st = fs.statSync(r.path);
+        diskMtime = Math.floor(st.mtimeMs);
+        diskSize = st.size;
       } catch {
         continue;
       }
       if (diskMtime !== r.mtime) continue;
+      if (r.size !== null && r.size !== undefined && r.size !== diskSize) continue;
 
       let tVec = bufferOrJsonToArray(r.trigger_vector);
       let cVec = bufferOrJsonToArray(r.content_vector);
@@ -160,7 +181,7 @@ export function loadCachedVectorsMap(workspaceRoot = process.cwd()) {
         eVec.length !== activeConfig.dimensions
       ) {
         const vr = vecRows.get(`${r.workspace_id}:${r.layer}:${r.team_slug || ''}:${r.path}`);
-        if (vr && vr.mtime === diskMtime) {
+        if (vr && vr.mtime === diskMtime && (vr.size === null || vr.size === undefined || vr.size === diskSize)) {
           tVec = bufferOrJsonToArray(vr.trigger_vector);
           cVec = bufferOrJsonToArray(vr.content_vector);
           eVec = bufferOrJsonToArray(vr.entity_vector);
@@ -190,8 +211,8 @@ function collectPendingDiskState(db, workspaceRoot, activeConfig, checkVectors, 
   const { layerDirs, currentWsId } = getIndexLayerDirs(workspaceRoot);
   const currentFiles = new Map();
 
-  for (const { layer, wsId, dir, teamSlug } of layerDirs) {
-    const files = findMarkdownFiles(dir);
+  for (const { layer, wsId, dir, teamSlug, excludeDirs, excludeNestedGitRepos } of layerDirs) {
+    const files = findMarkdownFiles(dir, { excludeDirs, excludeNestedGitRepos });
     for (const filePath of files) {
       const base = path.basename(filePath, '.md');
       if (base.toUpperCase() === 'README') continue;
@@ -199,14 +220,15 @@ function collectPendingDiskState(db, workspaceRoot, activeConfig, checkVectors, 
       try {
         const stats = fs.statSync(filePath);
         const mtime = Math.floor(stats.mtimeMs);
+        const size = stats.size;
         const key = `${wsId}:${layer}:${teamSlug}:${filePath}`;
-        currentFiles.set(key, { wsId, layer, teamSlug, base, filePath, mtime });
+        currentFiles.set(key, { wsId, layer, teamSlug, base, filePath, mtime, size });
       } catch {}
     }
   }
 
   const existingRows = db.prepare(`
-    SELECT workspace_id, layer, team_slug, path, slug, mtime, trigger_vector, content_vector, entity_vector
+    SELECT workspace_id, layer, team_slug, path, slug, mtime, size, trigger_vector, content_vector, entity_vector
     FROM memories
     WHERE workspace_id = ? OR workspace_id = 'global'
   `).all(currentWsId);
@@ -215,7 +237,7 @@ function collectPendingDiskState(db, workspaceRoot, activeConfig, checkVectors, 
   if (checkVectors && activeConfig && !provider384Mismatch) {
     try {
       const dimRows = db.prepare(`
-        SELECT workspace_id, layer, team_slug, path, mtime, trigger_vector, content_vector, entity_vector
+        SELECT workspace_id, layer, team_slug, path, mtime, size, trigger_vector, content_vector, entity_vector
         FROM memory_vectors
         WHERE (workspace_id = ? OR workspace_id = 'global') AND dimensions = ?
       `).all(currentWsId, activeConfig.dimensions);
@@ -238,7 +260,7 @@ function collectPendingDiskState(db, workspaceRoot, activeConfig, checkVectors, 
         hasDimensionMatch(row.entity_vector, activeConfig.dimensions);
     }
     const key = `${row.workspace_id}:${row.layer}:${row.team_slug || ''}:${row.path}`;
-    existingMap.set(key, { slug: row.slug, mtime: row.mtime, hasValidVector });
+    existingMap.set(key, { slug: row.slug, mtime: row.mtime, size: row.size ?? null, hasValidVector });
   }
 
   return { currentFiles, existingRows, existingMap, cachedDimMap };
@@ -265,10 +287,10 @@ function parseEntryForSync(item) {
 function flushSyncToDatabase(db, currentFiles, existingRows, pendingUpdates, writeVectors, vectorDimensions = null) {
   const insertMetaWithVec = db.prepare(`
     INSERT INTO memories (
-      workspace_id, layer, team_slug, path, slug, domain, type, verified, trigger, mtime,
+      workspace_id, layer, team_slug, path, slug, domain, type, verified, trigger, mtime, size,
       trigger_vector, content_vector, entity_vector
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(workspace_id, layer, team_slug, path) DO UPDATE SET
       slug=excluded.slug,
       domain=excluded.domain,
@@ -276,6 +298,7 @@ function flushSyncToDatabase(db, currentFiles, existingRows, pendingUpdates, wri
       verified=excluded.verified,
       trigger=excluded.trigger,
       mtime=excluded.mtime,
+      size=excluded.size,
       trigger_vector=excluded.trigger_vector,
       content_vector=excluded.content_vector,
       entity_vector=excluded.entity_vector
@@ -283,12 +306,13 @@ function flushSyncToDatabase(db, currentFiles, existingRows, pendingUpdates, wri
 
   const upsertMemoryVector = db.prepare(`
     INSERT INTO memory_vectors (
-      workspace_id, layer, team_slug, path, dimensions, mtime,
+      workspace_id, layer, team_slug, path, dimensions, mtime, size,
       trigger_vector, content_vector, entity_vector
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(workspace_id, layer, team_slug, path, dimensions) DO UPDATE SET
       mtime=excluded.mtime,
+      size=excluded.size,
       trigger_vector=excluded.trigger_vector,
       content_vector=excluded.content_vector,
       entity_vector=excluded.entity_vector
@@ -296,15 +320,15 @@ function flushSyncToDatabase(db, currentFiles, existingRows, pendingUpdates, wri
 
   const restoreMemoryVectorsOnly = db.prepare(`
     UPDATE memories
-    SET trigger_vector = ?, content_vector = ?, entity_vector = ?
+    SET size = ?, trigger_vector = ?, content_vector = ?, entity_vector = ?
     WHERE workspace_id = ? AND layer = ? AND team_slug = ? AND path = ?
   `);
 
   const insertMetaNoVec = db.prepare(`
     INSERT INTO memories (
-      workspace_id, layer, team_slug, path, slug, domain, type, verified, trigger, mtime
+      workspace_id, layer, team_slug, path, slug, domain, type, verified, trigger, mtime, size
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(workspace_id, layer, team_slug, path) DO UPDATE SET
       slug=excluded.slug,
       domain=excluded.domain,
@@ -312,6 +336,7 @@ function flushSyncToDatabase(db, currentFiles, existingRows, pendingUpdates, wri
       verified=excluded.verified,
       trigger=excluded.trigger,
       mtime=excluded.mtime,
+      size=excluded.size,
       trigger_vector=NULL,
       content_vector=NULL,
       entity_vector=NULL
@@ -353,6 +378,7 @@ function flushSyncToDatabase(db, currentFiles, existingRows, pendingUpdates, wri
     for (const u of pendingUpdates) {
       if (u.vectorsOnly && u.rawVectorBuffers) {
         restoreMemoryVectorsOnly.run(
+          u.item.size ?? null,
           u.rawVectorBuffers.trigger_vector,
           u.rawVectorBuffers.content_vector,
           u.rawVectorBuffers.entity_vector,
@@ -380,6 +406,7 @@ function flushSyncToDatabase(db, currentFiles, existingRows, pendingUpdates, wri
           u.verified,
           u.trigger,
           u.item.mtime,
+          u.item.size ?? null,
           tvBuf,
           cvBuf,
           evBuf
@@ -394,6 +421,7 @@ function flushSyncToDatabase(db, currentFiles, existingRows, pendingUpdates, wri
             u.item.filePath,
             dims,
             u.item.mtime,
+            u.item.size ?? null,
             tvBuf,
             cvBuf,
             evBuf
@@ -410,7 +438,8 @@ function flushSyncToDatabase(db, currentFiles, existingRows, pendingUpdates, wri
           u.type,
           u.verified,
           u.trigger,
-          u.item.mtime
+          u.item.mtime,
+          u.item.size ?? null
         );
       }
 
@@ -496,7 +525,7 @@ export function syncSqliteMetadataSync(workspaceRoot = process.cwd()) {
   const pendingUpdates = [];
   for (const [key, item] of currentFiles.entries()) {
     const prev = existingMap.get(key);
-    if (prev && prev.mtime === item.mtime) continue;
+    if (isRowFresh(prev, item)) continue;
     try {
       const entryData = parseEntryForSync(item);
       entryData.prevSlug = prev ? prev.slug : null;
@@ -506,11 +535,7 @@ export function syncSqliteMetadataSync(workspaceRoot = process.cwd()) {
   return flushSyncToDatabase(db, currentFiles, existingRows, pendingUpdates, false);
 }
 
-/**
- * Asynchronous full SQLite synchronization engine (metadata, FTS5, graph edges, and binary BLOB vectors).
- * Uses dimension-partitioned memory_vectors cache so alternating engines/workspaces never thrash vectors.
- */
-export async function syncSqliteCore(workspaceRoot = process.cwd(), { computeVectors = true } = {}) {
+async function runSyncSqliteCore(workspaceRoot = process.cwd(), { computeVectors = true } = {}) {
   if (!computeVectors) {
     return syncSqliteMetadataSync(workspaceRoot);
   }
@@ -520,32 +545,33 @@ export async function syncSqliteCore(workspaceRoot = process.cwd(), { computeVec
     return { totalIndexed: 0, fileBasedFallback: true };
   }
 
-  const activeConfig = getActiveEmbeddingConfig();
-  const providerMismatch = has384ProviderMismatch(db, activeConfig);
+  const initialConfig = getActiveEmbeddingConfig();
+  const initialProvider = getEffectiveEmbeddingProviderId(initialConfig);
+  const providerMismatch = has384ProviderMismatch(db, initialConfig);
 
   const { currentFiles, existingRows, existingMap, cachedDimMap } = collectPendingDiskState(
     db,
     workspaceRoot,
-    activeConfig,
+    initialConfig,
     true,
     providerMismatch
   );
-  const pendingUpdates = [];
+  let pendingUpdates = [];
 
   for (const [key, item] of currentFiles.entries()) {
     const prev = existingMap.get(key);
-    if (prev && prev.mtime === item.mtime && prev.hasValidVector) {
+    if (isRowFresh(prev, item) && prev.hasValidVector) {
       continue;
     }
 
     const cachedVecRow = cachedDimMap.get(key);
-    if (cachedVecRow && cachedVecRow.mtime === item.mtime) {
+    if (isRowFresh(cachedVecRow, item)) {
       const rawVectorBuffers = {
         trigger_vector: cachedVecRow.trigger_vector,
         content_vector: cachedVecRow.content_vector,
         entity_vector: cachedVecRow.entity_vector
       };
-      if (prev && prev.mtime === item.mtime) {
+      if (isRowFresh(prev, item)) {
         pendingUpdates.push({
           item,
           vectorsOnly: true,
@@ -565,7 +591,7 @@ export async function syncSqliteCore(workspaceRoot = process.cwd(), { computeVec
     try {
       const entryData = parseEntryForSync(item);
       entryData.prevSlug = prev ? prev.slug : null;
-      if (activeConfig.engine === 'onnx') {
+      if (initialConfig.engine === 'onnx') {
         entryData.multiVec = await generateMultiVectorAsync({
           trigger: entryData.trigger,
           body: entryData.body,
@@ -588,7 +614,50 @@ export async function syncSqliteCore(workspaceRoot = process.cwd(), { computeVec
     } catch {}
   }
 
-  if (providerMismatch) {
+  // If ONNX failed mid-sync and fell back to heuristic-384, invalidate stale 384-d cache
+  // and recompute all files consistently under the active fallback provider.
+  const postConfig = getActiveEmbeddingConfig();
+  const postProvider = getEffectiveEmbeddingProviderId(postConfig);
+  let targetDimensions = postConfig.dimensions;
+
+  if (postProvider !== initialProvider) {
+    try {
+      const currentWsId = normalizeWorkspaceId(workspaceRoot);
+      db.prepare(`
+        DELETE FROM memory_vectors
+        WHERE (workspace_id = ? OR workspace_id = 'global') AND dimensions = 384
+      `).run(currentWsId);
+    } catch {}
+
+    pendingUpdates = [];
+    for (const [key, item] of currentFiles.entries()) {
+      const prev = existingMap.get(key);
+      try {
+        const entryData = parseEntryForSync(item);
+        entryData.prevSlug = prev ? prev.slug : null;
+        if (postConfig.engine === 'onnx') {
+          entryData.multiVec = await generateMultiVectorAsync({
+            trigger: entryData.trigger,
+            body: entryData.body,
+            slug: entryData.slug,
+            domain: entryData.domain,
+            type: entryData.type,
+            related: entryData.fm.related
+          });
+        } else {
+          entryData.multiVec = generateMultiVector({
+            trigger: entryData.trigger,
+            body: entryData.body,
+            slug: entryData.slug,
+            domain: entryData.domain,
+            type: entryData.type,
+            related: entryData.fm.related
+          });
+        }
+        pendingUpdates.push(entryData);
+      } catch {}
+    }
+  } else if (providerMismatch) {
     try {
       const currentWsId = normalizeWorkspaceId(workspaceRoot);
       db.prepare(`
@@ -598,7 +667,7 @@ export async function syncSqliteCore(workspaceRoot = process.cwd(), { computeVec
     } catch {}
   }
 
-  const flushRes = flushSyncToDatabase(db, currentFiles, existingRows, pendingUpdates, true, activeConfig.dimensions);
+  const flushRes = flushSyncToDatabase(db, currentFiles, existingRows, pendingUpdates, true, targetDimensions);
 
   // Record final active engine/provider after vector computation so runtime ONNX fallback is tracked accurately.
   try {
@@ -613,4 +682,22 @@ export async function syncSqliteCore(workspaceRoot = process.cwd(), { computeVec
   } catch {}
 
   return flushRes;
+}
+
+/**
+ * Asynchronous full SQLite synchronization engine (metadata, FTS5, graph edges, and binary BLOB vectors).
+ * Uses dimension-partitioned memory_vectors cache and per-workspace serialization so concurrent syncs never race.
+ */
+export async function syncSqliteCore(workspaceRoot = process.cwd(), options = {}) {
+  const queueKey = `${getDbPath()}::${normalizeWorkspaceId(workspaceRoot)}`;
+  const prev = syncQueues.get(queueKey) || Promise.resolve();
+  const next = prev.catch(() => {}).then(() => runSyncSqliteCore(workspaceRoot, options));
+  syncQueues.set(queueKey, next);
+  try {
+    return await next;
+  } finally {
+    if (syncQueues.get(queueKey) === next) {
+      syncQueues.delete(queueKey);
+    }
+  }
 }

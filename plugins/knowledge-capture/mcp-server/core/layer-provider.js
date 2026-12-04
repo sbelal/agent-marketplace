@@ -27,14 +27,14 @@ function findFileCaseInsensitive(dir, fileName) {
   }
 }
 
-function findFileInLayerDir(dir, cleanSlug) {
+function findFileInLayerDir(dir, cleanSlug, scanOpts = {}) {
   const flatMatch = findFileCaseInsensitive(dir, `${cleanSlug}.md`);
   if (flatMatch) {
     return { path: flatMatch, slug: path.basename(flatMatch, '.md') };
   }
 
   const lowerTarget = cleanSlug.toLowerCase();
-  const allMd = findMarkdownFiles(dir);
+  const allMd = findMarkdownFiles(dir, scanOpts);
   for (const filePath of allMd) {
     const base = path.basename(filePath, '.md');
     if (base.toUpperCase() === 'README') continue;
@@ -49,7 +49,7 @@ function findFileInLayerDir(dir, cleanSlug) {
     try {
       const content = fs.readFileSync(filePath, 'utf8');
       const parsed = parseYamlFrontmatter(content);
-      const fmSlug = (parsed.frontmatter.slug || parsed.frontmatter.name || '').replace(/\.md$/i, '');
+      const fmSlug = (parsed.frontmatter.name || parsed.frontmatter.slug || '').replace(/\.md$/i, '');
       if (fmSlug && fmSlug.toLowerCase() === lowerTarget) {
         return { path: filePath, slug: fmSlug };
       }
@@ -184,7 +184,10 @@ export class LayerProvider {
       if (this.paths.activeTeamDirs && this.paths.activeTeamDirs.length > 0) {
         for (const tRepo of this.paths.activeTeamDirs) {
           if (targetTeamSlug && tRepo.slug.toLowerCase() !== targetTeamSlug) continue;
-          const match = findFileInLayerDir(tRepo.dir, cleanSlug);
+          const match = findFileInLayerDir(tRepo.dir, cleanSlug, {
+            excludeDirs: tRepo.excludeDirs || null,
+            excludeNestedGitRepos: Boolean(tRepo.excludeNestedGitRepos)
+          });
           if (match) {
             return { layer: 'team', teamSlug: tRepo.slug, path: match.path, slug: match.slug };
           }

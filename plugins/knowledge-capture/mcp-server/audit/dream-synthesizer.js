@@ -3,7 +3,7 @@ import { scanLayerEntries } from '../retrieval/shadow-resolver.js';
 import { parseYamlFrontmatter } from '../core/yaml-parser.js';
 import { generateMultiVector, generateMultiVectorAsync } from '../embeddings/multi-vector.js';
 import { computeDenseCosineSimilarity } from '../embeddings/heuristic-provider.js';
-import { getActiveEmbeddingConfig } from '../embeddings/onnx-provider.js';
+import { getActiveEmbeddingConfig, getEffectiveEmbeddingProviderId } from '../embeddings/onnx-provider.js';
 import { loadCachedVectorsMap } from '../db/indexer.js';
 
 function clusterItemsForConsolidation(workspaceRoot, items, options = {}) {
@@ -55,7 +55,14 @@ function clusterItemsForConsolidation(workspaceRoot, items, options = {}) {
         .join('-');
 
       const rawSlug = combinedWords ? `${prefix}-${combinedWords}` : prefix;
-      const targetSlug = (rawSlug.slice(0, 45).replace(/^-+|-+$/g, '')) || 'consolidated-memory';
+      const targetSlug = (
+        rawSlug
+          .toLowerCase()
+          .replace(/[^a-z0-9-]+/g, '-')
+          .replace(/--+/g, '-')
+          .slice(0, 45)
+          .replace(/^-+|-+$/g, '')
+      ) || 'consolidated-memory';
 
       const triggers = clusterMembers.map(m => m.trigger.replace(/^When\s+/i, '').replace(/\.$/, ''));
       const unifiedTrigger = `When handling ${unifiedDomain} operations involving ${triggers.join(' or ')}`;
@@ -166,7 +173,8 @@ export function dreamMemoryConsolidation(workspaceRoot = process.cwd(), options 
  */
 export async function dreamMemoryConsolidationAsync(workspaceRoot = process.cwd(), options = {}) {
   const { candidates, cachedVectors } = loadDreamCandidates(workspaceRoot, options);
-  const activeConfig = getActiveEmbeddingConfig();
+  const initialConfig = getActiveEmbeddingConfig();
+  const initialProvider = getEffectiveEmbeddingProviderId(initialConfig);
   const items = [];
 
   for (const entry of candidates) {
@@ -188,7 +196,7 @@ export async function dreamMemoryConsolidationAsync(workspaceRoot = process.cwd(
         type: entry.type,
         related: entry.related
       };
-      multiVec = activeConfig.engine === 'onnx'
+      multiVec = initialConfig.engine === 'onnx'
         ? await generateMultiVectorAsync(vecInput)
         : generateMultiVector(vecInput);
     }
@@ -204,6 +212,24 @@ export async function dreamMemoryConsolidationAsync(workspaceRoot = process.cwd(
       overrides: entry.overrides || null,
       multiVec
     });
+  }
+
+  const postConfig = getActiveEmbeddingConfig();
+  const postProvider = getEffectiveEmbeddingProviderId(postConfig);
+  if (postProvider !== initialProvider) {
+    for (const it of items) {
+      const vecInput = {
+        trigger: it.trigger,
+        body: it.body,
+        slug: it.slug,
+        domain: it.domain,
+        type: it.type,
+        related: it.related
+      };
+      it.multiVec = postConfig.engine === 'onnx'
+        ? await generateMultiVectorAsync(vecInput)
+        : generateMultiVector(vecInput);
+    }
   }
 
   return clusterItemsForConsolidation(workspaceRoot, items, options);

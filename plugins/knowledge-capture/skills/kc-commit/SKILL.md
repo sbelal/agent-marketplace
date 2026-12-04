@@ -6,7 +6,7 @@ user-invocable: true
 
 # Commit Private Memory (`/kc-commit`)
 
-This skill reviews uncommitted changes in the Local Global Private layer (`<private-dir>`, resolved via `get_layer_statistics().paths.privateDir`, or `${KC_STORAGE_DIR:-${GEMINI_HOME:-$HOME/.gemini}/knowledge-capture}/private`), audits them for sensitive data, commits them, and pushes to the configured remote repository.
+This skill reviews uncommitted changes in the Local Global Private layer (`<private-dir>`, resolved via `get_layer_statistics().paths.private`, or `${KC_STORAGE_DIR:-${GEMINI_HOME:-$HOME/.gemini}/knowledge-capture}/private`), audits them for sensitive data, commits them, and pushes to the configured remote repository.
 
 > [!IMPORTANT]
 > Never run this skill against a Team clone! Team changes travel strictly through `/kc-promote` and an approved GitHub Pull Request.
@@ -14,7 +14,7 @@ This skill reviews uncommitted changes in the Local Global Private layer (`<priv
 ## Workflow
 
 1. **Verify Git Initialization & Status:**
-   Resolve `<private-dir>` from `get_layer_statistics().paths.privateDir` (or `${KC_STORAGE_DIR:-${GEMINI_HOME:-$HOME/.gemini}/knowledge-capture}/private`).
+   Resolve `<private-dir>` from `get_layer_statistics().paths.private` (or `${KC_STORAGE_DIR:-${GEMINI_HOME:-$HOME/.gemini}/knowledge-capture}/private`).
    If `.git` is missing:
    * Prompt user to run `/kc-init` to configure a remote repository or initialize local version control.
 

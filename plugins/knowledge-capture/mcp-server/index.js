@@ -50,7 +50,9 @@ import {
   getMemorySpanningTree,
   renderVisualMemoryStudio,
   dreamMemoryConsolidationAsync,
-  correlateTestExecutionEfficacy
+  correlateTestExecutionEfficacy,
+  stopStudioService,
+  resetDatabaseInstance
 } from './sqlite-index.js';
 
 /**
@@ -87,6 +89,10 @@ const TOOLS = [
           type: 'string',
           enum: ['standard', 'compact'],
           description: "Summary format. 'standard' (default) returns markdown tables, 'compact' returns low-token index cards (~15 tokens/rule) for hierarchical recall."
+        },
+        workspaceRoot: {
+          type: 'string',
+          description: 'Optional path to the project root directory. Defaults to current working directory.'
         }
       }
     }
@@ -115,6 +121,10 @@ const TOOLS = [
           type: 'string',
           enum: ['compact', 'full'],
           description: "Recall format. 'compact' (default) returns indexed metadata and trigger to conserve tokens; 'full' includes full markdown guideline body."
+        },
+        workspaceRoot: {
+          type: 'string',
+          description: 'Optional path to the project root directory. Defaults to current working directory.'
         }
       },
       required: ['query']
@@ -126,7 +136,12 @@ const TOOLS = [
       'Returns entry counts per layer (Workspace, Private, Team), per-domain breakdown across active layers, stale entry counts (verified > 180 days or missing), configuration status, and uncommitted Git changes warnings.',
     inputSchema: {
       type: 'object',
-      properties: {}
+      properties: {
+        workspaceRoot: {
+          type: 'string',
+          description: 'Optional path to the project root directory. Defaults to current working directory.'
+        }
+      }
     }
   },
   {
@@ -153,6 +168,10 @@ const TOOLS = [
         depth: {
           type: 'number',
           description: 'GraphRAG multi-hop spanning tree depth (1 to 3, default: 1). When depth > 1, traverses the memory reference graph and appends a GraphRAG Spanning Tree Context Envelope.'
+        },
+        workspaceRoot: {
+          type: 'string',
+          description: 'Optional path to the project root directory. Defaults to current working directory.'
         }
       }
     }
@@ -175,6 +194,10 @@ const TOOLS = [
         maxNodes: {
           type: 'number',
           description: 'Maximum total nodes to include in the spanning tree (default: 15).'
+        },
+        workspaceRoot: {
+          type: 'string',
+          description: 'Optional path to the project root directory. Defaults to current working directory.'
         }
       },
       required: ['slug']
@@ -186,7 +209,12 @@ const TOOLS = [
       'Returns complete node-and-link graph dataset (nodes with domain, layer, staleness, and applied counts; edges with related and overrides connections) for D3/SVG canvas rendering.',
     inputSchema: {
       type: 'object',
-      properties: {}
+      properties: {
+        workspaceRoot: {
+          type: 'string',
+          description: 'Optional path to the project root directory. Defaults to current working directory.'
+        }
+      }
     }
   },
   {
@@ -203,6 +231,10 @@ const TOOLS = [
         depth: {
           type: 'number',
           description: 'Optional traversal depth (1 to 3, default: 1).'
+        },
+        workspaceRoot: {
+          type: 'string',
+          description: 'Optional path to the project root directory. Defaults to current working directory.'
         }
       },
       required: ['slug']
@@ -249,6 +281,10 @@ const TOOLS = [
         maxCommits: {
           type: 'number',
           description: 'Maximum commits to scan (default: 100).'
+        },
+        limit: {
+          type: 'number',
+          description: 'Maximum candidates to return (default: 10).'
         }
       }
     }
@@ -318,6 +354,10 @@ const TOOLS = [
         overrides: {
           type: 'string',
           description: 'Lower-tier slug superseded by this entry.'
+        },
+        workspaceRoot: {
+          type: 'string',
+          description: 'Optional path to the project root directory. Defaults to current working directory.'
         }
       },
       required: ['layer', 'slug', 'description']
@@ -360,6 +400,10 @@ const TOOLS = [
         overrides: {
           type: 'string',
           description: 'Comma-separated lower-tier memory slugs superseded by this merged entry.'
+        },
+        workspaceRoot: {
+          type: 'string',
+          description: 'Optional path to the project root directory. Defaults to current working directory.'
         }
       },
       required: ['layer', 'targetSlug', 'sourceSlugs', 'description']
@@ -380,6 +424,10 @@ const TOOLS = [
         slug: {
           type: 'string',
           description: 'Slug of the memory file to delete.'
+        },
+        workspaceRoot: {
+          type: 'string',
+          description: 'Optional path to the project root directory. Defaults to current working directory.'
         }
       },
       required: ['layer', 'slug']
@@ -396,6 +444,10 @@ const TOOLS = [
           type: 'string',
           enum: ['all', 'private', 'team'],
           description: "Layer to synchronize ('all', 'private', or 'team'). Defaults to 'all'."
+        },
+        workspaceRoot: {
+          type: 'string',
+          description: 'Optional path to the project root directory. Defaults to current working directory.'
         }
       }
     }
@@ -422,6 +474,10 @@ const TOOLS = [
         frontmatter: {
           type: 'object',
           description: 'Optional sanitized frontmatter object (type, domain, description, verified, related).'
+        },
+        workspaceRoot: {
+          type: 'string',
+          description: 'Optional path to the project root directory. Defaults to current working directory.'
         }
       },
       required: ['slug']
@@ -446,6 +502,10 @@ const TOOLS = [
         teamSlug: {
           type: 'string',
           description: 'Optional target team repository slug when targetLayer is "team".'
+        },
+        workspaceRoot: {
+          type: 'string',
+          description: 'Optional path to the project root directory. Defaults to current working directory.'
         }
       },
       required: ['adrPath']
@@ -618,6 +678,10 @@ const TOOLS = [
         cleanDisk: {
           type: 'boolean',
           description: 'When action is "remove", whether to also delete the local clone directory (defaults to false).'
+        },
+        workspaceRoot: {
+          type: 'string',
+          description: 'Optional path to the project root directory. Defaults to current working directory.'
         }
       },
       required: ['action']
@@ -633,6 +697,10 @@ const TOOLS = [
         patch: {
           type: 'object',
           description: 'The JSON patch object containing modified_nodes, added_links, and removed_links.'
+        },
+        workspaceRoot: {
+          type: 'string',
+          description: 'Optional path to the project root directory. Defaults to current working directory.'
         }
       },
       required: ['patch']
@@ -683,6 +751,10 @@ const TOOLS = [
         mergedFrontmatter: {
           type: 'object',
           description: 'Optional YAML frontmatter overrides for the merged entry.'
+        },
+        workspaceRoot: {
+          type: 'string',
+          description: 'Optional path to the project root directory. Defaults to current working directory.'
         }
       },
       required: ['slug', 'resolution']
@@ -769,6 +841,7 @@ function sendClientRequest(method, params = {}, timeoutMs = 500) {
       pendingClientResponses.delete(reqId);
       reject(new Error(`Timeout waiting for client response to ${method}`));
     }, timeoutMs);
+    if (typeof timer.unref === 'function') timer.unref();
     pendingClientResponses.set(reqId, {
       resolve: (res) => {
         clearTimeout(timer);
@@ -861,6 +934,18 @@ async function handleRequest(message) {
     } else if (method === 'notifications/initialized' && clientCapabilities?.roots) {
       refreshClientRoots().catch(() => {});
     }
+    return;
+  }
+
+  if (typeof method !== 'string') {
+    sendJsonRpc({
+      jsonrpc: '2.0',
+      id,
+      error: {
+        code: -32600,
+        message: 'Invalid Request'
+      }
+    });
     return;
   }
 
@@ -1061,7 +1146,7 @@ async function handleRequest(message) {
               resultData = setTeamRepositoryActive(workspaceRoot, { slug, active: false });
               await syncSqliteIndex(workspaceRoot);
             } else if (action === 'remove') {
-              resultData = removeTeamRepository(workspaceRoot, { slug, cleanDisk: cleanDisk === true });
+              resultData = removeTeamRepository(workspaceRoot, { slug, cleanDisk: cleanDisk === true || args.deleteFiles === true });
               await syncSqliteIndex(workspaceRoot);
             } else if (action === 'sync') {
               resultData = syncTeamRepositories(workspaceRoot, { slug });
@@ -1164,11 +1249,33 @@ async function handleRequest(message) {
 
 const rl = readline.createInterface({
   input: process.stdin,
-  output: process.stdout,
   terminal: false
 });
 
 let requestQueue = Promise.resolve();
+let isShuttingDown = false;
+
+async function shutdownServer(code = 0) {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
+
+  for (const [reqId, pending] of pendingClientResponses.entries()) {
+    pendingClientResponses.delete(reqId);
+    try {
+      pending.reject(new Error('Server shutting down'));
+    } catch {}
+  }
+
+  try {
+    await stopStudioService();
+  } catch {}
+
+  try {
+    resetDatabaseInstance();
+  } catch {}
+
+  process.exit(code);
+}
 
 rl.on('line', (line) => {
   const trimmed = line.trim();
@@ -1187,6 +1294,29 @@ rl.on('line', (line) => {
     });
     return;
   }
+
+  // Handle JSON-RPC responses from client (e.g., roots/list) immediately so they
+  // cannot deadlock behind an in-flight tools/call awaiting resolveWorkspaceRoot().
+  if (
+    parsed &&
+    typeof parsed === 'object' &&
+    !parsed.method &&
+    parsed.id !== undefined &&
+    parsed.id !== null &&
+    ('result' in parsed || 'error' in parsed)
+  ) {
+    const pending = pendingClientResponses.get(parsed.id);
+    if (pending) {
+      pendingClientResponses.delete(parsed.id);
+      if ('error' in parsed && parsed.error) {
+        pending.reject(new Error(parsed.error.message || 'Client returned error'));
+      } else {
+        pending.resolve(parsed.result);
+      }
+    }
+    return;
+  }
+
   requestQueue = requestQueue.then(async () => {
     try {
       await handleRequest(parsed);
@@ -1207,5 +1337,19 @@ rl.on('line', (line) => {
   });
 });
 
-process.on('SIGINT', () => process.exit(0));
-process.on('SIGTERM', () => process.exit(0));
+rl.on('close', () => {
+  const keepAlive = setInterval(() => {}, 1000);
+  requestQueue
+    .catch(() => {})
+    .finally(() => {
+      clearInterval(keepAlive);
+      shutdownServer(0);
+    });
+});
+
+process.on('SIGINT', () => {
+  shutdownServer(0);
+});
+process.on('SIGTERM', () => {
+  shutdownServer(0);
+});

@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
-import { resolveStoragePaths, GIT_EXEC_ENV } from '../mcp-server/core/storage-paths.js';
+import { resolveStoragePaths, getGitExecEnv } from '../mcp-server/core/storage-paths.js';
+import { parsePorcelainZ } from '../mcp-server/core/memory-store.js';
 
 /**
  * CLI Utility: Pull latest memory updates from Git upstream (Cross-platform, Multi-Team Support)
@@ -17,11 +18,12 @@ export function validateSafeGitUrl(url) {
 }
 
 function detectDefaultBranch(repoDir) {
+  const gitEnv = getGitExecEnv();
   try {
     const sym = execFileSync('git', ['symbolic-ref', 'refs/remotes/origin/HEAD', '--short'], {
       cwd: repoDir,
       encoding: 'utf8',
-      env: GIT_EXEC_ENV,
+      env: gitEnv,
       stdio: ['ignore', 'pipe', 'ignore']
     }).trim();
     if (sym) return sym.replace(/^origin\//, '');
@@ -30,7 +32,7 @@ function detectDefaultBranch(repoDir) {
     const branches = execFileSync('git', ['branch', '--list', 'main', 'master'], {
       cwd: repoDir,
       encoding: 'utf8',
-      env: GIT_EXEC_ENV,
+      env: gitEnv,
       stdio: ['ignore', 'pipe', 'ignore']
     });
     if (branches.includes('master') && !branches.includes('main')) {
@@ -54,11 +56,13 @@ export function pullSingleRepo(repoDir, label, repoUrl) {
     return 1;
   }
 
+  const gitEnv = getGitExecEnv();
+
   if (!fs.existsSync(path.join(repoDir, '.git'))) {
     console.log(`${label} clone not found. Initializing clone from ${cleanUrl}...`);
     try {
       fs.mkdirSync(path.dirname(repoDir), { recursive: true });
-      execFileSync('git', ['clone', '--', cleanUrl, repoDir], { stdio: 'inherit', env: GIT_EXEC_ENV });
+      execFileSync('git', ['clone', '--', cleanUrl, repoDir], { stdio: 'inherit', env: gitEnv });
       console.log(`${label} cloned successfully.`);
       return 0;
     } catch (err) {
@@ -71,20 +75,41 @@ export function pullSingleRepo(repoDir, label, repoUrl) {
     const dirtyRaw = execFileSync('git', ['status', '--porcelain', '-z'], {
       cwd: repoDir,
       encoding: 'utf8',
-      env: GIT_EXEC_ENV
+      env: gitEnv
     });
-    const dirtyEntries = dirtyRaw ? dirtyRaw.split('\0').filter(Boolean) : [];
+    const dirtyEntries = parsePorcelainZ(dirtyRaw);
     if (dirtyEntries.length > 0) {
       console.error(`Error: ${label} working copy has uncommitted changes. Stash or commit before pulling:`);
       console.error(dirtyEntries.join('\n'));
       return 1;
     }
 
-    const branch = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
-      cwd: repoDir,
-      encoding: 'utf8',
-      env: GIT_EXEC_ENV
-    }).trim() || detectDefaultBranch(repoDir);
+    let branch = '';
+    try {
+      branch = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
+        cwd: repoDir,
+        encoding: 'utf8',
+        env: gitEnv,
+        stdio: ['ignore', 'pipe', 'ignore']
+      }).trim();
+    } catch {}
+    if (!branch) {
+      try {
+        branch = execFileSync('git', ['symbolic-ref', '--short', 'HEAD'], {
+          cwd: repoDir,
+          encoding: 'utf8',
+          env: gitEnv,
+          stdio: ['ignore', 'pipe', 'ignore']
+        }).trim();
+      } catch {}
+    }
+    if (branch === 'HEAD') {
+      console.error(`Error pulling ${label}: repository is in detached HEAD state. Check out a branch before pulling.`);
+      return 1;
+    }
+    if (!branch) {
+      branch = detectDefaultBranch(repoDir);
+    }
     if (branch.startsWith('promote/') || branch.startsWith('adr/')) {
       const baseBranch = detectDefaultBranch(repoDir);
       console.warn(`Warning: ${label} is currently on a promotion branch: '${branch}'.`);
@@ -93,11 +118,11 @@ export function pullSingleRepo(repoDir, label, repoUrl) {
     }
 
     try {
-      execFileSync('git', ['branch', `--set-upstream-to=origin/${branch}`, branch], { cwd: repoDir, stdio: 'ignore', env: GIT_EXEC_ENV });
+      execFileSync('git', ['branch', `--set-upstream-to=origin/${branch}`, branch], { cwd: repoDir, stdio: 'ignore', env: gitEnv });
     } catch {}
 
     console.log(`Executing git pull --ff-only on branch '${branch}'...`);
-    const out = execFileSync('git', ['pull', '--ff-only'], { cwd: repoDir, encoding: 'utf8', env: GIT_EXEC_ENV });
+    const out = execFileSync('git', ['pull', '--ff-only'], { cwd: repoDir, encoding: 'utf8', env: gitEnv });
     console.log(out.trim());
     return 0;
   } catch (err) {
@@ -127,7 +152,11 @@ function main() {
       if (targets.length === 0) {
         const inactiveRepo = (settings.teamRepos || []).find(r => r.slug.toLowerCase() === specificSlug.toLowerCase());
         if (inactiveRepo) {
-          if (!/^[a-z0-9_-]+$/i.test(inactiveRepo.slug)) {
+          if (inactiveRepo._legacyRoot && !fs.existsSync(path.join(paths.teamDir, inactiveRepo.slug))) {
+            console.log(`Notice: Team repository '${specificSlug}' is configured (legacy root) and currently inactive in settings. Pulling updates...`);
+            const res = pullSingleRepo(paths.teamDir, `Team Memory [${inactiveRepo.slug}]`, inactiveRepo.url);
+            if (res !== 0) exitCode = res;
+          } else if (!/^[a-z0-9_-]+$/i.test(inactiveRepo.slug)) {
             console.error(`Error: Invalid team repository slug '${inactiveRepo.slug}'.`);
             exitCode = 1;
           } else {
@@ -160,7 +189,7 @@ function main() {
         if (res !== 0) exitCode = res;
         console.log('');
       }
-    } else if (settings.teamRepoUrl) {
+    } else if ((!settings.teamRepos || settings.teamRepos.length === 0) && settings.teamRepoUrl) {
       const res = pullSingleRepo(paths.teamDir, 'Team Memory Layer', settings.teamRepoUrl);
       if (res !== 0) exitCode = res;
       console.log('');
@@ -178,9 +207,15 @@ function main() {
   process.exit(exitCode);
 }
 
-const isDirectCli = process.argv[1] && (
-  fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url))
-);
+let isDirectCli = false;
+try {
+  isDirectCli = Boolean(
+    process.argv[1] &&
+    fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url))
+  );
+} catch {
+  isDirectCli = false;
+}
 
 if (isDirectCli) {
   main();

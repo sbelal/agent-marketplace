@@ -4,7 +4,8 @@ import { normalizeWorkspaceId } from '../core/storage-paths.js';
 import { scanLayerEntries } from '../retrieval/shadow-resolver.js';
 import { isIndexDirty } from '../retrieval/hybrid-search.js';
 import { loadScopedTelemetryMap, pickTelemetryEntry } from '../db/telemetry.js';
-import { syncSqliteMetadataSync } from '../db/indexer.js';
+import { syncSqliteMetadataSync, getIndexLayerDirs } from '../db/indexer.js';
+import { evaluateEntryStaleness } from '../core/memory-store.js';
 
 /**
  * Synchronously synchronizes file metadata, FTS5 text, and graph relationships into SQLite.
@@ -27,13 +28,66 @@ export function getKnowledgeGraphData(workspaceRoot) {
   let rawLinks = [];
 
   if (db && !isIndexDirty(workspaceRoot)) {
+    const { layerDirs } = getIndexLayerDirs(workspaceRoot);
+    const partitionOrderMap = new Map();
+    layerDirs.forEach((ld, idx) => {
+      const pKey = `${ld.wsId}:${ld.layer}:${ld.teamSlug || ''}`;
+      if (!partitionOrderMap.has(pKey)) {
+        partitionOrderMap.set(pKey, idx);
+      }
+    });
+
     const rows = db.prepare(`
-      SELECT m.workspace_id, m.slug as id, m.slug, m.layer, m.team_slug, m.domain, m.type, m.verified, m.trigger as description
+      SELECT m.workspace_id, m.slug as id, m.slug, m.layer, m.team_slug, m.domain, m.type, m.verified, m.trigger as description, m.path
       FROM memories m
       WHERE m.workspace_id = ? OR m.workspace_id = 'global'
     `).all(currentWsId);
 
-    rawNodes = rows.map(r => {
+    rawLinks = db.prepare(`
+      SELECT DISTINCT source_layer, source_team_slug, source_slug as source, target_slug as target, rel_type as type
+      FROM memories_graph
+      WHERE workspace_id = ? OR workspace_id = 'global'
+    `).all(currentWsId);
+
+    const overrideMap = new Map();
+    for (const l of rawLinks) {
+      if (l.type === 'overrides') {
+        const ovKey = `${l.source_layer}:${l.source_team_slug || ''}:${String(l.source || '').toLowerCase()}`;
+        if (!overrideMap.has(ovKey)) overrideMap.set(ovKey, []);
+        overrideMap.get(ovKey).push(String(l.target || '').toLowerCase());
+      }
+    }
+
+    const eligible = [];
+    for (const r of rows) {
+      const pKey = `${r.workspace_id}:${r.layer}:${r.team_slug || ''}`;
+      if (!partitionOrderMap.has(pKey)) continue;
+      eligible.push({ row: r, order: partitionOrderMap.get(pKey) });
+    }
+    eligible.sort((a, b) =>
+      (a.order - b.order) ||
+      path.basename(a.row.path || '').localeCompare(path.basename(b.row.path || '')) ||
+      String(a.row.path || '').localeCompare(String(b.row.path || ''))
+    );
+
+    const seenSlugs = new Set();
+    const overriddenSlugs = new Set();
+    const activeRows = [];
+    for (const { row: r } of eligible) {
+      const slugLower = String(r.slug || '').toLowerCase();
+      if (seenSlugs.has(slugLower) || overriddenSlugs.has(slugLower)) {
+        continue;
+      }
+      seenSlugs.add(slugLower);
+      const ovKey = `${r.layer}:${r.team_slug || ''}:${slugLower}`;
+      const targets = overrideMap.get(ovKey) || [];
+      for (const t of targets) {
+        if (t) overriddenSlugs.add(t);
+      }
+      activeRows.push(r);
+    }
+
+    rawNodes = activeRows.map(r => {
       const tEntry = pickTelemetryEntry(teleLookup, r.workspace_id || currentWsId, r.layer, r.team_slug || '', r.slug);
       return {
         id: r.id,
@@ -51,12 +105,6 @@ export function getKnowledgeGraphData(workspaceRoot) {
         efficacy_score: typeof tEntry?.efficacy_score === 'number' ? tEntry.efficacy_score : 1.0
       };
     });
-
-    rawLinks = db.prepare(`
-      SELECT DISTINCT source_layer, source_team_slug, source_slug as source, target_slug as target, rel_type as type
-      FROM memories_graph
-      WHERE workspace_id = ? OR workspace_id = 'global'
-    `).all(currentWsId);
   } else {
     const { activeEntries } = scanLayerEntries(workspaceRoot, 'all');
 
@@ -131,16 +179,12 @@ export function getKnowledgeGraphData(workspaceRoot) {
 
   const now = Date.now();
   for (const node of nodes) {
-    if (!node.verified) {
-      node.stale = true;
-    } else {
-      const parsed = Date.parse(node.verified);
-      node.stale = isNaN(parsed) || ((now - parsed) > 180 * 24 * 3600 * 1000);
-    }
+    node.stale = evaluateEntryStaleness(node.verified, now).isStale;
   }
 
   const validLinks = [];
   const brokenLinks = [];
+  const seenValidLinks = new Set();
 
   for (const l of rawLinks) {
     // Exclude links originating from shadowed lower-tier memories
@@ -150,7 +194,11 @@ export function getKnowledgeGraphData(workspaceRoot) {
     const canonicalSource = validNodeIdLookup.get(String(l.source || '').toLowerCase());
     const canonicalTarget = validNodeIdLookup.get(String(l.target || '').toLowerCase());
     if (canonicalSource && canonicalTarget) {
-      validLinks.push({ source: canonicalSource, target: canonicalTarget, type: l.type });
+      const linkKey = `${canonicalSource.toLowerCase()}->${canonicalTarget.toLowerCase()}:${l.type}`;
+      if (!seenValidLinks.has(linkKey)) {
+        seenValidLinks.add(linkKey);
+        validLinks.push({ source: canonicalSource, target: canonicalTarget, type: l.type });
+      }
     } else {
       brokenLinks.push({ source: canonicalSource || l.source, target: canonicalTarget || l.target, type: l.type });
     }
@@ -180,7 +228,7 @@ export function getKnowledgeGraphData(workspaceRoot) {
   }
 
   const avgEfficacy = nodes.length
-    ? Number((nodes.reduce((acc, n) => acc + (n.efficacy_score || 1.0), 0) / nodes.length).toFixed(2))
+    ? Number((nodes.reduce((acc, n) => acc + (typeof n.efficacy_score === 'number' ? n.efficacy_score : 1.0), 0) / nodes.length).toFixed(2))
     : 1.0;
 
   return {
@@ -270,40 +318,42 @@ export function getMemorySpanningTree(workspaceRoot, rootSlug, options = {}) {
       const outgoing = graph.links.filter(l => l.source.toLowerCase() === currentSlug);
       for (const link of outgoing) {
         const targetSlug = link.target.toLowerCase();
+        if (!visitedSlugs.has(targetSlug)) {
+          if (discoveredNodes.length >= maxNodes) continue;
+          const targetNode = nodeLookup.get(targetSlug);
+          if (!targetNode) continue;
+          visitedSlugs.add(targetSlug);
+          discoveredNodes.push({ ...targetNode, hop, relation: link.type, direction: 'outgoing', parent: currentSlug });
+          nextLevel.push(targetSlug);
+        }
         const linkKey = `${link.source.toLowerCase()}->${link.target.toLowerCase()}:${link.type}`;
-        if (!seenLinkKeys.has(linkKey)) {
+        if (visitedSlugs.has(targetSlug) && !seenLinkKeys.has(linkKey)) {
           seenLinkKeys.add(linkKey);
           discoveredLinks.push({ source: link.source, target: link.target, type: link.type, hop, direction: 'outgoing' });
         }
-        if (!visitedSlugs.has(targetSlug)) {
-          visitedSlugs.add(targetSlug);
-          const targetNode = nodeLookup.get(targetSlug);
-          if (targetNode) {
-            discoveredNodes.push({ ...targetNode, hop, relation: link.type, direction: 'outgoing', parent: currentSlug });
-            nextLevel.push(targetSlug);
-          }
-          if (discoveredNodes.length >= maxNodes) break;
-        }
+        if (discoveredNodes.length >= maxNodes) break;
       }
+
+      if (discoveredNodes.length >= maxNodes) break;
 
       // Incoming backlinks
       const incoming = graph.links.filter(l => l.target.toLowerCase() === currentSlug);
       for (const link of incoming) {
         const sourceSlug = link.source.toLowerCase();
+        if (!visitedSlugs.has(sourceSlug)) {
+          if (discoveredNodes.length >= maxNodes) continue;
+          const sourceNode = nodeLookup.get(sourceSlug);
+          if (!sourceNode) continue;
+          visitedSlugs.add(sourceSlug);
+          discoveredNodes.push({ ...sourceNode, hop, relation: link.type, direction: 'incoming', parent: currentSlug });
+          nextLevel.push(sourceSlug);
+        }
         const backlinkKey = `${link.source.toLowerCase()}->${link.target.toLowerCase()}:${link.type}`;
-        if (!seenLinkKeys.has(backlinkKey)) {
+        if (visitedSlugs.has(sourceSlug) && !seenLinkKeys.has(backlinkKey)) {
           seenLinkKeys.add(backlinkKey);
           discoveredLinks.push({ source: link.source, target: link.target, type: link.type, hop, direction: 'incoming' });
         }
-        if (!visitedSlugs.has(sourceSlug)) {
-          visitedSlugs.add(sourceSlug);
-          const sourceNode = nodeLookup.get(sourceSlug);
-          if (sourceNode) {
-            discoveredNodes.push({ ...sourceNode, hop, relation: link.type, direction: 'incoming', parent: currentSlug });
-            nextLevel.push(sourceSlug);
-          }
-          if (discoveredNodes.length >= maxNodes) break;
-        }
+        if (discoveredNodes.length >= maxNodes) break;
       }
     }
     currentLevel = nextLevel;

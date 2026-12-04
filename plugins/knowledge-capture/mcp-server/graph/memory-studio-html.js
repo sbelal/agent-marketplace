@@ -779,23 +779,34 @@ export function generateKnowledgeGraphHtml(workspaceRoot = process.cwd(), option
     let selectedNode = null;
 
     // Metrics setup
-    document.getElementById('m-nodes').textContent = activeNodes.length;
-    document.getElementById('m-links').textContent = activeLinks.length;
-    document.getElementById('m-stale').textContent = graphData.summary.staleNodesCount || 0;
+    function refreshMetrics() {
+      const mNodes = document.getElementById('m-nodes');
+      const mLinks = document.getElementById('m-links');
+      const mStale = document.getElementById('m-stale');
+      if (mNodes) mNodes.textContent = activeNodes.length;
+      if (mLinks) mLinks.textContent = activeLinks.length;
+      if (mStale) mStale.textContent = activeNodes.filter(n => n.stale).length;
+    }
+
+    refreshMetrics();
     document.getElementById('m-efficacy').textContent = (graphData.summary.avgEfficacyScore || 1.0).toFixed(2);
 
     // Setup domain filter chips
     const domainsContainer = document.getElementById('domains');
-    graphData.summary.domains.forEach(d => {
+    function addDomainChip(domainName) {
+      if (!domainName || !domainsContainer) return;
+      const exists = Array.from(domainsContainer.querySelectorAll('.chip')).some(c => c.textContent === domainName);
+      if (exists) return;
       const chip = document.createElement('div');
       chip.className = 'chip';
-      chip.textContent = d;
+      chip.textContent = domainName;
       chip.onclick = () => {
         chip.classList.toggle('active');
         filterGraph();
       };
       domainsContainer.appendChild(chip);
-    });
+    }
+    graphData.summary.domains.forEach(addDomainChip);
 
     const svg = d3.select("#canvas");
     const width = window.innerWidth;
@@ -822,14 +833,13 @@ export function generateKnowledgeGraphHtml(workspaceRoot = process.cwd(), option
         return s + "-" + t + "-" + d.type;
       });
       linkElements.exit().remove();
-      const linkEnter = linkElements.enter().append("line")
+      const linkEnter = linkElements.enter().append("line");
+      linkElements = linkEnter.merge(linkElements)
         .attr("class", d => d.staged ? "link link-staged" : (d.type === "overrides" ? "link link-overrides" : "link link-related"));
-      linkElements = linkEnter.merge(linkElements);
 
       nodeElements = nodeElements.data(activeNodes, d => d.id);
       nodeElements.exit().remove();
       const nodeEnter = nodeElements.enter().append("circle")
-        .attr("class", d => "node " + (d.stale ? "node-stale" : ""))
         .attr("r", d => Math.max(8, Math.min(22, 10 + (d.applied_count || 0) * 1.5)))
         .attr("fill", d => {
           if (d.layer === "workspace") return "var(--workspace-color)";
@@ -847,7 +857,13 @@ export function generateKnowledgeGraphHtml(workspaceRoot = process.cwd(), option
             d.fx = null; d.fy = null;
           }))
         .on("click", (e, d) => handleNodeClick(e, d));
-      nodeElements = nodeEnter.merge(nodeElements);
+      nodeElements = nodeEnter.merge(nodeElements)
+        .attr("class", d =>
+          "node" +
+          (d.stale ? " node-stale" : "") +
+          (selectedNode && selectedNode.id === d.id ? " node-selected" : "") +
+          (connectSourceNode && connectSourceNode.id === d.id ? " node-connect-source" : "")
+        );
 
       labelElements = labelElements.data(activeNodes, d => d.id);
       labelElements.exit().remove();
@@ -860,6 +876,7 @@ export function generateKnowledgeGraphHtml(workspaceRoot = process.cwd(), option
       simulation.nodes(activeNodes);
       simulation.force("link").links(activeLinks);
       simulation.alpha(0.3).restart();
+      filterGraph();
     }
 
     simulation.on("tick", () => {
@@ -897,19 +914,48 @@ export function generateKnowledgeGraphHtml(workspaceRoot = process.cwd(), option
         } else {
           const linkTypeEl = document.getElementById('connect-type-select');
           const linkType = linkTypeEl ? linkTypeEl.value : 'related';
-          // Connect connectSourceNode -> d
-          activeLinks.push({
-            source: connectSourceNode,
-            target: d,
-            type: linkType,
-            staged: true
+          const srcId = connectSourceNode.id;
+          const tgtId = d.id;
+          const alreadyActive = activeLinks.some(l => {
+            const s = typeof l.source === 'object' ? (l.source.id || l.source.slug) : l.source;
+            const t = typeof l.target === 'object' ? (l.target.id || l.target.slug) : l.target;
+            return s === srcId && t === tgtId && (l.type || 'related') === linkType;
           });
-          stagedChanges.addedLinks.push({
-            source: connectSourceNode.id,
-            target: d.id,
-            type: linkType
-          });
+          if (alreadyActive) {
+            showToast("Link '" + srcId + "' -> '" + tgtId + "' (" + linkType + ") already exists.");
+            nodeElements.classed("node-connect-source", false);
+            connectSourceNode = null;
+            return;
+          }
+
+          const remIdx = stagedChanges.removedLinks.findIndex(
+            rl => (rl.source === srcId || rl.source === connectSourceNode.slug) &&
+                  (rl.target === tgtId || rl.target === d.slug) &&
+                  (rl.type || 'related') === linkType
+          );
+          if (remIdx >= 0) {
+            stagedChanges.removedLinks.splice(remIdx, 1);
+            activeLinks.push({
+              source: connectSourceNode,
+              target: d,
+              type: linkType,
+              staged: false
+            });
+          } else {
+            activeLinks.push({
+              source: connectSourceNode,
+              target: d,
+              type: linkType,
+              staged: true
+            });
+            stagedChanges.addedLinks.push({
+              source: srcId,
+              target: tgtId,
+              type: linkType
+            });
+          }
           updatePendingBadge();
+          refreshMetrics();
           nodeElements.classed("node-connect-source", false);
           connectSourceNode = null;
           updateSimulation();
@@ -999,6 +1045,7 @@ export function generateKnowledgeGraphHtml(workspaceRoot = process.cwd(), option
 
     document.getElementById('ins-close').onclick = () => {
       document.getElementById('inspector').classList.remove('open');
+      selectedNode = null;
       nodeElements.classed("node-selected", false);
     };
 
@@ -1033,7 +1080,12 @@ export function generateKnowledgeGraphHtml(workspaceRoot = process.cwd(), option
           if (stagedIdx >= 0) {
             stagedChanges.addedLinks.splice(stagedIdx, 1);
           } else {
-            stagedChanges.removedLinks.push({ source: nodeSlug, target: t, type: linkType });
+            const alreadyRemoved = stagedChanges.removedLinks.some(
+              rl => rl.source === nodeSlug && rl.target === t && (rl.type || 'related') === linkType
+            );
+            if (!alreadyRemoved) {
+              stagedChanges.removedLinks.push({ source: nodeSlug, target: t, type: linkType });
+            }
           }
         } else {
           remaining.push(l);
@@ -1047,6 +1099,7 @@ export function generateKnowledgeGraphHtml(workspaceRoot = process.cwd(), option
 
       activeLinks = remaining;
       updatePendingBadge();
+      refreshMetrics();
       updateSimulation();
       openInspector(selectedNode);
       showToast("Staged removal of " + clearedCount + " outgoing link(s) from '" + nodeSlug + "'.");
@@ -1057,11 +1110,16 @@ export function generateKnowledgeGraphHtml(workspaceRoot = process.cwd(), option
         if (selectedNode) showToast("Team layer nodes are read-only locally.", true);
         return;
       }
-      selectedNode.domain = document.getElementById('edit-domain').value;
+      const nextDomain = document.getElementById('edit-domain').value.trim().toLowerCase() || 'general';
+      const nextVerified = document.getElementById('edit-verified').value.trim();
+      const parsedVer = nextVerified ? Date.parse(nextVerified) : NaN;
+      selectedNode.domain = nextDomain;
       selectedNode.type = document.getElementById('edit-type').value;
       selectedNode.description = document.getElementById('edit-trigger').value;
-      selectedNode.verified = document.getElementById('edit-verified').value;
-      selectedNode.stale = false;
+      selectedNode.verified = nextVerified;
+      selectedNode.stale = !nextVerified || isNaN(parsedVer) || Math.floor((Date.now() - parsedVer) / 86400000) > 180;
+
+      addDomainChip(nextDomain);
 
       stagedChanges.modifiedNodes.set(selectedNode.id, {
         slug: selectedNode.slug,
@@ -1072,6 +1130,7 @@ export function generateKnowledgeGraphHtml(workspaceRoot = process.cwd(), option
       });
 
       updatePendingBadge();
+      refreshMetrics();
       updateSimulation();
       if (isHttpServer || configuredServerUrl) {
         showToast("Node '" + selectedNode.slug + "' staged! Click 'Save to Disk' to persist.");
@@ -1103,15 +1162,17 @@ export function generateKnowledgeGraphHtml(workspaceRoot = process.cwd(), option
       if (exportLabel) exportLabel.textContent = 'Patch JSON';
     }
 
+    let toastTimer = null;
     function showToast(msg, isError = false) {
       const toast = document.getElementById('toast');
       if (!toast) return;
+      if (toastTimer) clearTimeout(toastTimer);
       toast.style.display = 'block';
       toast.style.background = isError ? 'rgba(239, 68, 68, 0.2)' : 'rgba(16, 185, 129, 0.2)';
       toast.style.color = isError ? '#f87171' : '#34d399';
       toast.style.border = isError ? '1px solid #ef4444' : '1px solid #10b981';
       toast.textContent = msg;
-      setTimeout(() => { toast.style.display = 'none'; }, 4500);
+      toastTimer = setTimeout(() => { toast.style.display = 'none'; toastTimer = null; }, 4500);
     }
 
     if (saveDiskBtn) {
@@ -1141,14 +1202,18 @@ export function generateKnowledgeGraphHtml(workspaceRoot = process.cwd(), option
             body: JSON.stringify(staged)
           });
           const data = await res.json();
-          if (data.ok) {
+          if (res.ok && data.ok) {
             stagedChanges.modifiedNodes.clear();
             stagedChanges.addedLinks = [];
             stagedChanges.removedLinks = [];
+            activeLinks.forEach(l => { l.staged = false; });
             updatePendingBadge();
-            showToast(\`✅ Saved \${data.nodesUpdated || 0} node(s) and \${data.linksAdded || 0} link(s) directly to disk!\`);
+            updateSimulation();
+            refreshMetrics();
+            showToast(\`✅ Saved \${data.nodesUpdated || 0} node(s), +\${data.linksAdded || 0}/-\${data.linksRemoved || 0} link(s) to disk!\`);
           } else {
-            showToast('Failed to save: ' + (data.errors ? data.errors.join('; ') : 'Unknown error'), true);
+            const errMsg = (data.errors && data.errors.length > 0) ? data.errors.join('; ') : (data.error || \`HTTP \${res.status}\`);
+            showToast('Failed to save: ' + errMsg, true);
           }
         } catch (err) {
           showToast('Network error saving to disk: ' + err.message, true);
@@ -1239,12 +1304,15 @@ export function generateKnowledgeGraphHtml(workspaceRoot = process.cwd(), option
       const q = document.getElementById('search').value.toLowerCase();
       const activeChips = Array.from(document.querySelectorAll('.chip.active')).map(c => c.textContent);
 
-      nodeElements.style("opacity", d => {
+      const matchesNode = (d) => {
         const dSlug = d.slug || d.id || '';
         const matchesQuery = !q || dSlug.toLowerCase().includes(q) || (d.description && d.description.toLowerCase().includes(q));
         const matchesDomain = activeChips.length === 0 || activeChips.includes(d.domain);
-        return (matchesQuery && matchesDomain) ? 1.0 : 0.15;
-      });
+        return matchesQuery && matchesDomain;
+      };
+
+      nodeElements.style("opacity", d => matchesNode(d) ? 1.0 : 0.15);
+      labelElements.style("opacity", d => matchesNode(d) ? 1.0 : 0.15);
 
       linkElements.style("opacity", d => {
         const s = d.source;
