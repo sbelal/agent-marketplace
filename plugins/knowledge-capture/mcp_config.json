@@ -3,7 +3,7 @@
     "knowledge-capture": {
       "command": "node",
       "args": [
-        "${CLAUDE_PLUGIN_ROOT}/mcp-server/index.js"
+        "./mcp-server/index.js"
       ]
     }
   }
