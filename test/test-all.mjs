@@ -1863,6 +1863,21 @@ Discovered from MCP client roots/list URI.
   assert.equal(ccHooksGenerated.hooks.SessionStart[0].matcher, 'startup', 'Claude Code hooks must preserve matcher');
   assert.equal(ccHooksGenerated.hooks.SessionStart[0].hooks[0].timeout, 12, 'Claude Code hooks must preserve timeout');
 
+  // Antigravity does not substitute ${CLAUDE_PLUGIN_ROOT} (it runs MCP servers & hooks from the plugin dir),
+  // so Antigravity configs must use plugin-relative paths while Claude Code configs keep the variable.
+  const agMcpGenerated = JSON.parse(fs.readFileSync(path.join(mockPluginDir, 'mcp_config.json'), 'utf8'));
+  const ccMcpGenerated = JSON.parse(fs.readFileSync(path.join(mockPluginDir, '.mcp.json'), 'utf8'));
+  const agHooksGenerated = JSON.parse(fs.readFileSync(path.join(mockPluginDir, 'hooks.json'), 'utf8'));
+  assert.deepEqual(agMcpGenerated.mcpServers.demo.args, ['./mcp-server/index.js'], 'Antigravity mcp_config.json must use plugin-relative paths');
+  assert.deepEqual(ccMcpGenerated.mcpServers.demo.args, ['${CLAUDE_PLUGIN_ROOT}/mcp-server/index.js'], 'Claude Code .mcp.json must keep ${CLAUDE_PLUGIN_ROOT}');
+  assert.equal(agHooksGenerated['demo-plugin-session'].SessionStart[0].command, 'node "./bin/start.js"', 'Antigravity hooks.json must use plugin-relative paths');
+  for (const pluginId of ['knowledge-capture', 'syran-persona']) {
+    for (const agFile of ['mcp_config.json', 'hooks.json']) {
+      const content = fs.readFileSync(path.resolve('plugins', pluginId, agFile), 'utf8');
+      assert.ok(!content.includes('CLAUDE_PLUGIN_ROOT'), `plugins/${pluginId}/${agFile} must not contain unsubstituted \${CLAUDE_PLUGIN_ROOT}`);
+    }
+  }
+
   const pkgSynced = JSON.parse(fs.readFileSync(path.join(mockPluginDir, 'package.json'), 'utf8'));
   const mcpPkgSynced = JSON.parse(fs.readFileSync(path.join(mockPluginDir, 'mcp-server', 'package.json'), 'utf8'));
   assert.equal(pkgSynced.version, '2.5.0', 'Plugin package.json version must sync from plugin.manifest.json');

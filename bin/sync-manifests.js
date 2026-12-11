@@ -35,6 +35,25 @@ function extractPluginRootRefs(str) {
   return refs;
 }
 
+/**
+ * Antigravity does not substitute ${CLAUDE_PLUGIN_ROOT}; it launches plugin MCP
+ * servers and hook commands with the plugin directory as the working directory.
+ * Rewrite ${CLAUDE_PLUGIN_ROOT}/x -> ./x (and a bare ${CLAUDE_PLUGIN_ROOT} -> .)
+ * recursively across strings, arrays and plain objects.
+ */
+function toAntigravityPaths(value) {
+  if (typeof value === 'string') {
+    return value
+      .replace(/\$\{CLAUDE_PLUGIN_ROOT\}[\\/]/g, './')
+      .replace(/\$\{CLAUDE_PLUGIN_ROOT\}/g, '.');
+  }
+  if (Array.isArray(value)) return value.map(toAntigravityPaths);
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, toAntigravityPaths(v)]));
+  }
+  return value;
+}
+
 function validateCanonicalManifest(pluginId, pluginDir, manifest, options = {}) {
   const errors = [];
   if (!manifest || typeof manifest !== 'object') {
@@ -124,8 +143,13 @@ function buildDerivedConfigs(pluginId, manifest) {
     repository
   };
 
+  // Claude Code (.mcp.json) substitutes ${CLAUDE_PLUGIN_ROOT}; Antigravity
+  // (mcp_config.json) does not, so it gets plugin-relative paths instead.
   const mcpContent = manifest.mcpServers
     ? JSON.stringify({ mcpServers: manifest.mcpServers }, null, 2) + '\n'
+    : null;
+  const agMcpContent = manifest.mcpServers
+    ? JSON.stringify({ mcpServers: toAntigravityPaths(manifest.mcpServers) }, null, 2) + '\n'
     : null;
 
   let agHooks = null;
@@ -140,7 +164,7 @@ function buildDerivedConfigs(pluginId, manifest) {
       if (agFiltered.length > 0) {
         agHooks[`${name}-session`][event] = agFiltered.map(h => ({
           type: h.type || 'command',
-          command: h.command,
+          command: toAntigravityPaths(h.command),
           ...(h.matcher !== undefined && h.matcher !== '' ? { matcher: h.matcher } : {}),
           ...(h.timeout !== undefined ? { timeout: h.timeout } : {})
         }));
@@ -168,7 +192,7 @@ function buildDerivedConfigs(pluginId, manifest) {
     }
   }
 
-  return { agPlugin, ccPlugin, mcpContent, agHooks, ccHooks };
+  return { agPlugin, ccPlugin, mcpContent, agMcpContent, agHooks, ccHooks };
 }
 
 function syncFile(targetPath, expectedContent, { checkMode = false, repoRoot = REPO_ROOT } = {}) {
@@ -243,7 +267,7 @@ function syncManifests(options = {}) {
     }
     plugins.push({ pluginId, pluginDir, manifest });
 
-    const { agPlugin, ccPlugin, mcpContent, agHooks, ccHooks } = buildDerivedConfigs(pluginId, manifest);
+    const { agPlugin, ccPlugin, mcpContent, agMcpContent, agHooks, ccHooks } = buildDerivedConfigs(pluginId, manifest);
     const syncOpts = { checkMode, repoRoot };
 
     // 1. Antigravity plugin.json
@@ -254,7 +278,7 @@ function syncManifests(options = {}) {
 
     // 3 & 4. MCP Servers: mcp_config.json & .mcp.json
     if (mcpContent) {
-      driftCount += syncFile(path.join(pluginDir, 'mcp_config.json'), mcpContent, syncOpts);
+      driftCount += syncFile(path.join(pluginDir, 'mcp_config.json'), agMcpContent, syncOpts);
       driftCount += syncFile(path.join(pluginDir, '.mcp.json'), mcpContent, syncOpts);
     }
 
@@ -314,6 +338,7 @@ module.exports = {
   syncManifests,
   validateCanonicalManifest,
   buildDerivedConfigs,
-  extractPluginRootRefs
+  extractPluginRootRefs,
+  toAntigravityPaths
 };
 
