@@ -23,6 +23,17 @@
       "license": "ISC",
       "bytes": 68755,
       "sha256": "cc82e23880291b0bb41ac5367c32e76d8651e06797abb0211be6095fdc54006e"
+    },
+    {
+      "id": "mcp-sdk",
+      "path": "plugins/knowledge-capture/mcp-server/vendor/mcp-sdk.mjs",
+      "packages": {
+        "@modelcontextprotocol/sdk": "1.32.2",
+        "zod": "4.6.7"
+      },
+      "license": "MIT",
+      "bytes": 630337,
+      "sha256": "a82bebc7d14cd66791f9243885b62a2d7b9debe1d0797da6b35e270e3fff3b3b"
     }
   ]
 }

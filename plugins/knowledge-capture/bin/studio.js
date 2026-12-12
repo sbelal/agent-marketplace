@@ -16,6 +16,7 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
 
 import {
   generateKnowledgeGraphHtml,
@@ -128,63 +129,39 @@ export function parseCliArgs(args) {
     strictPort: false
   };
 
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i];
-    const eqIdx = arg.indexOf('=');
-    const flag = eqIdx !== -1 ? arg.slice(0, eqIdx) : arg;
-    const inlineVal = eqIdx !== -1 ? arg.slice(eqIdx + 1) : null;
+  let parsed;
+  try {
+    parsed = parseArgs({
+      args,
+      strict: true,
+      allowPositionals: false,
+      tokens: true,
+      options: {
+        port: { type: 'string', short: 'p' },
+        host: { type: 'string', short: 'h' },
+        workspace: { type: 'string', short: 'w' },
+        'no-open': { type: 'boolean', default: false },
+        'strict-port': { type: 'boolean', default: false },
+        help: { type: 'boolean', default: false }
+      }
+    });
+  } catch (err) {
+    if (err && err.code === 'ERR_PARSE_ARGS_INVALID_OPTION_VALUE') {
+      if (err.message.includes('--workspace')) {
+        throw new Error('Missing path for --workspace');
+      }
+      if (err.message.includes('--port')) {
+        throw new Error('Missing value for --port');
+      }
+      if (err.message.includes('--host')) {
+        throw new Error('Missing value for --host');
+      }
+    }
+    throw err;
+  }
 
-    if (flag === '--port' || flag === '-p') {
-      let rawPort;
-      if (inlineVal !== null) {
-        if (!inlineVal) throw new Error(`Missing value for ${flag}`);
-        rawPort = inlineVal;
-      } else {
-        if (i + 1 >= args.length || !args[i + 1]) {
-          throw new Error(`Missing value for ${arg}`);
-        }
-        rawPort = args[++i];
-      }
-      if (!/^\d+$/.test(rawPort)) {
-        throw new Error(`Invalid port number '${rawPort}'. Must be an integer between 0 and 65535.`);
-      }
-      const parsedPort = Number(rawPort);
-      if (!Number.isInteger(parsedPort) || parsedPort < 0 || parsedPort > 65535) {
-        throw new Error(`Invalid port number '${rawPort}'. Must be between 0 and 65535.`);
-      }
-      options.port = parsedPort;
-    } else if (flag === '--host' || flag === '-h') {
-      let hostVal;
-      if (inlineVal !== null) {
-        hostVal = inlineVal;
-      } else {
-        if (i + 1 >= args.length || !args[i + 1] || args[i + 1].startsWith('-')) {
-          throw new Error(`Missing value for ${arg}`);
-        }
-        hostVal = args[++i];
-      }
-      if (!hostVal || hostVal.startsWith('-') || /\s|[\x00-\x1f]/.test(hostVal)) {
-        throw new Error(`Invalid host '${hostVal}'.`);
-      }
-      options.host = hostVal;
-    } else if (flag === '--workspace' || flag === '-w') {
-      let wsVal;
-      if (inlineVal !== null) {
-        if (!inlineVal) throw new Error(`Missing path for ${flag}`);
-        wsVal = inlineVal;
-      } else {
-        if (i + 1 >= args.length || !args[i + 1] || args[i + 1].startsWith('-')) {
-          throw new Error(`Missing path for ${arg}`);
-        }
-        wsVal = args[++i];
-      }
-      options.workspace = path.resolve(wsVal);
-    } else if (arg === '--no-open') {
-      options.autoOpen = false;
-    } else if (arg === '--strict-port') {
-      options.strictPort = true;
-    } else if (arg === '--help') {
-      console.log(`
+  if (parsed.values.help) {
+    console.log(`
 Knowledge Capture Studio CLI
 
 Options:
@@ -195,11 +172,40 @@ Options:
   --strict-port             Fail if designated port is in use (do not auto-increment)
   --help                    Show this help message
 `);
-      process.exit(0);
-    } else if (arg.startsWith('-')) {
-      throw new Error(`Unknown flag: ${arg}`);
-    } else {
-      throw new Error(`Unexpected argument: ${arg}`);
+    process.exit(0);
+  }
+
+  for (const token of parsed.tokens) {
+    if (token.kind !== 'option') continue;
+    if (token.name === 'port') {
+      const rawPort = token.value;
+      if (!rawPort) {
+        throw new Error(`Missing value for ${token.rawName}`);
+      }
+      if (!/^\d+$/.test(rawPort)) {
+        throw new Error(`Invalid port number '${rawPort}'. Must be an integer between 0 and 65535.`);
+      }
+      const parsedPort = Number(rawPort);
+      if (!Number.isInteger(parsedPort) || parsedPort < 0 || parsedPort > 65535) {
+        throw new Error(`Invalid port number '${rawPort}'. Must be between 0 and 65535.`);
+      }
+      options.port = parsedPort;
+    } else if (token.name === 'host') {
+      const hostVal = token.value;
+      if (!hostVal || hostVal.startsWith('-') || /\s|[\x00-\x1f]/.test(hostVal)) {
+        throw new Error(`Invalid host '${hostVal}'.`);
+      }
+      options.host = hostVal;
+    } else if (token.name === 'workspace') {
+      const wsVal = token.value;
+      if (!wsVal || (!token.inlineValue && wsVal.startsWith('-'))) {
+        throw new Error(`Missing path for ${token.rawName}`);
+      }
+      options.workspace = path.resolve(wsVal);
+    } else if (token.name === 'no-open') {
+      options.autoOpen = false;
+    } else if (token.name === 'strict-port') {
+      options.strictPort = true;
     }
   }
 

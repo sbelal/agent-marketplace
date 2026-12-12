@@ -74,6 +74,33 @@ const BUNDLE_SPECS = [
         js: 'window.__KC_VENDOR_D3__=true;window.d3=Object.assign(window.d3||{},__kcD3);'
       }
     }
+  },
+  {
+    id: 'mcp-sdk',
+    outRelPath: 'plugins/knowledge-capture/mcp-server/vendor/mcp-sdk.mjs',
+    packages: ['@modelcontextprotocol/sdk', 'zod'],
+    license: 'MIT',
+    stdinContents: [
+      'export { Server } from "@modelcontextprotocol/sdk/server/index.js";',
+      'export {',
+      '  CallToolRequestSchema,',
+      '  ListToolsRequestSchema,',
+      '  ListRootsRequestSchema,',
+      '  RootsListChangedNotificationSchema,',
+      '  InitializedNotificationSchema,',
+      '  ErrorCode,',
+      '  McpError',
+      '} from "@modelcontextprotocol/sdk/types.js";',
+      'export { z } from "zod";'
+    ].join('\n'),
+    esbuildOptions: {
+      bundle: true,
+      format: 'esm',
+      platform: 'node',
+      target: ['node20'],
+      minify: true,
+      legalComments: 'none'
+    }
   }
 ];
 

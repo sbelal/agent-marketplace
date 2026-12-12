@@ -15,6 +15,7 @@ Third-party libraries used by plugins are installed as root `devDependencies` an
 - **Current vendored bundles (`plugins/knowledge-capture/mcp-server/vendor/`):**
   - `js-yaml.mjs` — bundled from `js-yaml` (YAML 1.2 frontmatter parser/serializer)
   - `d3-studio.min.js` — bundled from `d3-selection`, `d3-force`, `d3-zoom`, `d3-drag` (inlined offline into Memory Studio HTML; no external CDN requests)
+  - `mcp-sdk.mjs` — bundled from `@modelcontextprotocol/sdk` and `zod` (MCP JSON-RPC server runtime & tool schema validation)
   - `vendor-manifest.json` — tracks source package versions, licenses, byte sizes, and SHA-256 checksums
 - **Rules:**
   1. **Never hand-edit** any file inside `plugins/**/vendor/`.
