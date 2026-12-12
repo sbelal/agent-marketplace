@@ -15,6 +15,7 @@ import {
   emitHookMessage,
   flushAndExit
 } from './hook-runtime.js';
+import { triggerOnnxBackgroundInstall } from './onnx-bootstrap.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -377,6 +378,18 @@ async function main(hookState = {}) {
   if (updateNotice) {
     report += updateNotice;
   }
+
+  // Non-blocking background auto-install of optional local ONNX runtime (@xenova/transformers)
+  try {
+    const onnxBootstrap = triggerOnnxBackgroundInstall({
+      pluginRoot,
+      storageDir: paths.baseDir,
+      settings
+    });
+    if (onnxBootstrap && onnxBootstrap.notice) {
+      report += onnxBootstrap.notice;
+    }
+  } catch {}
 
 
   // Dual-platform output formatting:

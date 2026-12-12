@@ -1306,7 +1306,7 @@ Always execute tests with timeout guards.
   const startRaw = execFileSync(process.execPath, [sessionStartBin], {
     cwd: ws1Root,
     encoding: 'utf8',
-    env: { ...process.env, WORKSPACE_DIR: ws1Root }
+    env: { ...process.env, WORKSPACE_DIR: ws1Root, KC_ONNX_AUTO_INSTALL: '0' }
   });
   const startJson = JSON.parse(startRaw);
   assert.ok(Array.isArray(startJson.injectSteps), 'session-start must return injectSteps array');
@@ -4722,18 +4722,26 @@ related: [keep-target-53]
       fs.writeFileSync(wsEnv57, 'SECRET=1\n', 'utf8');
       assert.throws(() => ingestTeamAdr(ws57, wsEnv57, { targetLayer: 'workspace' }), /markdown|\.md|extension/i, 'ingestTeamAdr must reject non-markdown files');
       const wsSymAdr57 = path.join(ws57, 'link-adr.md');
-      fs.symlinkSync(extAdr57, wsSymAdr57);
-      assert.throws(() => ingestTeamAdr(ws57, wsSymAdr57, { targetLayer: 'workspace' }), /inside|outside|workspace|symlink/i, 'ingestTeamAdr must reject symlinks pointing outside workspace');
-      fs.unlinkSync(wsSymAdr57);
+      try {
+        fs.symlinkSync(extAdr57, wsSymAdr57);
+        assert.throws(() => ingestTeamAdr(ws57, wsSymAdr57, { targetLayer: 'workspace' }), /inside|outside|workspace|symlink/i, 'ingestTeamAdr must reject symlinks pointing outside workspace');
+        fs.unlinkSync(wsSymAdr57);
+      } catch (err) {
+        if (err.code !== 'EPERM') throw err;
+      }
 
       const symOutside57 = path.join(tempRoot, 'outside-secret-mem.md');
       fs.writeFileSync(symOutside57, '---\nname: sym-secret\ndomain: sec\ndescription: External secret\n---\n# Secret\n', 'utf8');
       const wsSymMem57 = path.join(ws57, '.agents', 'rules', 'memory', 'sym-secret.md');
-      fs.symlinkSync(symOutside57, wsSymMem57);
-      const lp57 = createLayerProvider(ws57);
-      assert.equal(lp57.findMemoryFile('sym-secret', 'workspace'), null, 'LayerProvider.findMemoryFile must reject symlinked memory files');
-      assert.equal(getMemorySummary(ws57, { layer: 'workspace' }).includes('sym-secret'), false, 'getMemorySummary must skip symlinked memory files');
-      fs.unlinkSync(wsSymMem57);
+      try {
+        fs.symlinkSync(symOutside57, wsSymMem57);
+        const lp57 = createLayerProvider(ws57);
+        assert.equal(lp57.findMemoryFile('sym-secret', 'workspace'), null, 'LayerProvider.findMemoryFile must reject symlinked memory files');
+        assert.equal(getMemorySummary(ws57, { layer: 'workspace' }).includes('sym-secret'), false, 'getMemorySummary must skip symlinked memory files');
+        fs.unlinkSync(wsSymMem57);
+      } catch (err) {
+        if (err.code !== 'EPERM') throw err;
+      }
 
       // --- 57.2 DB, Indexer & Telemetry ---
       saveMemoryEntry(ws57, { layer: 'private', slug: 'priv-tele-57', domain: 'ops', description: 'When running ops checks', body: 'Run ops checks.' });
@@ -5148,6 +5156,161 @@ related: [keep-target-53]
     }
   }
   console.log('  ✔ Passed: Round 3 security, audit & hardening suite verified.\n');
+
+  // ==========================================
+  // TEST 58: Non-Blocking ONNX Runtime Background Auto-Installer
+  // ==========================================
+  console.log('Test 58: Non-Blocking ONNX Runtime Background Auto-Installer (Safeguards, Lock, Cooldown, Worker & Chat Notice)...');
+  {
+    const {
+      ONNX_LOCK_FILENAME,
+      ONNX_FAIL_FILENAME,
+      LOCK_STALE_MS,
+      FAILURE_COOLDOWN_MS,
+      NPM_INSTALL_ARGS,
+      isOnnxAutoInstallDisabled,
+      getOnnxInstallLockState,
+      isWithinFailureCooldown,
+      evaluateOnnxBootstrapNeed,
+      formatOnnxInstallNotice,
+      triggerOnnxBackgroundInstall,
+      runOnnxInstallWorker
+    } = await import('../plugins/knowledge-capture/bin/onnx-bootstrap.js');
+    const { isOnnxPackageAvailable } = await import('../plugins/knowledge-capture/mcp-server/embeddings/onnx-provider.js');
+
+    const onnxTestRoot = path.join(tempRoot, 'onnx-bootstrap-58');
+    const mockPluginRoot = path.join(onnxTestRoot, 'plugin');
+    const mockMcpDir = path.join(mockPluginRoot, 'mcp-server');
+    const mockStorageDir = path.join(onnxTestRoot, 'storage');
+    fs.mkdirSync(mockMcpDir, { recursive: true });
+    fs.mkdirSync(mockStorageDir, { recursive: true });
+    fs.writeFileSync(path.join(mockMcpDir, 'package.json'), JSON.stringify({ name: 'mock-mcp', optionalDependencies: { '@xenova/transformers': '^2.17.2' } }), 'utf8');
+
+    // 58.1 Pure opt-out & heuristic preference queries
+    assert.equal(isOnnxAutoInstallDisabled({}, {}), false);
+    assert.equal(isOnnxAutoInstallDisabled({ embeddingEngine: 'heuristic' }, {}), true);
+    assert.equal(isOnnxAutoInstallDisabled({ onnxAutoInstall: false }, {}), true);
+    assert.equal(isOnnxAutoInstallDisabled({}, { KC_EMBEDDING_ENGINE: 'heuristic' }), true);
+    assert.equal(isOnnxAutoInstallDisabled({}, { KC_ONNX_AUTO_INSTALL: '0' }), true);
+    assert.equal(isOnnxAutoInstallDisabled({}, { KC_ONNX_AUTO_INSTALL: 'false' }), true);
+
+    // 58.2 Pure decision evaluation (skip / in_progress / install)
+    const now58 = 1_800_000_000_000;
+    assert.equal(
+      evaluateOnnxBootstrapNeed({ pluginRoot: mockPluginRoot, storageDir: mockStorageDir, env: {}, isInstalledFn: () => true, now: now58 }).action,
+      'skip'
+    );
+    assert.equal(
+      evaluateOnnxBootstrapNeed({ pluginRoot: mockPluginRoot, storageDir: mockStorageDir, settings: { embeddingEngine: 'heuristic' }, env: {}, isInstalledFn: () => false, now: now58 }).reason,
+      'disabled'
+    );
+
+    const failPath58 = path.join(mockStorageDir, ONNX_FAIL_FILENAME);
+    fs.writeFileSync(failPath58, JSON.stringify({ failedAt: now58 - 60_000, reason: 'offline' }), 'utf8');
+    assert.equal(isWithinFailureCooldown(failPath58, now58), true);
+    assert.equal(
+      evaluateOnnxBootstrapNeed({ pluginRoot: mockPluginRoot, storageDir: mockStorageDir, env: {}, isInstalledFn: () => false, now: now58 }).reason,
+      'failure_cooldown'
+    );
+    // After 24h cooldown elapses, install is permitted again
+    assert.equal(
+      evaluateOnnxBootstrapNeed({ pluginRoot: mockPluginRoot, storageDir: mockStorageDir, env: {}, isInstalledFn: () => false, now: now58 + FAILURE_COOLDOWN_MS + 1000 }).action,
+      'install'
+    );
+    fs.unlinkSync(failPath58);
+
+    // Stale lock (dead PID or expired timestamp) must be treated as stale and allow install
+    const lockPath58 = path.join(mockStorageDir, ONNX_LOCK_FILENAME);
+    fs.writeFileSync(lockPath58, JSON.stringify({ pid: 999999, startedAt: now58 - LOCK_STALE_MS - 1000 }), 'utf8');
+    assert.equal(getOnnxInstallLockState(lockPath58, now58, () => true).stale, true);
+    assert.equal(
+      evaluateOnnxBootstrapNeed({ pluginRoot: mockPluginRoot, storageDir: mockStorageDir, env: {}, isInstalledFn: () => false, now: now58, isAliveFn: () => true }).action,
+      'install'
+    );
+
+    // 58.3 Detached non-blocking spawn + lockfile concurrency + user-facing chat notice
+    let spawnCalls = [];
+    let unrefCalled = false;
+    const mockSpawn = (cmd, args, opts) => {
+      spawnCalls.push({ cmd, args, opts });
+      return { pid: process.pid, unref: () => { unrefCalled = true; } };
+    };
+
+    const startRes58 = triggerOnnxBackgroundInstall({
+      pluginRoot: mockPluginRoot,
+      storageDir: mockStorageDir,
+      settings: {},
+      env: {},
+      isInstalledFn: () => false,
+      spawnFn: mockSpawn,
+      now: now58,
+      isAliveFn: () => true
+    });
+    assert.equal(startRes58.status, 'started');
+    assert.equal(spawnCalls.length, 1, 'Must spawn exactly one detached background worker');
+    assert.equal(spawnCalls[0].cmd, process.execPath);
+    assert.ok(spawnCalls[0].args.includes('--run-install'));
+    assert.equal(spawnCalls[0].opts.detached, true, 'Worker must be detached');
+    assert.equal(spawnCalls[0].opts.stdio, 'ignore', 'Worker stdio must be ignored');
+    assert.equal(spawnCalls[0].opts.windowsHide, true, 'Worker must set windowsHide: true');
+    assert.equal(unrefCalled, true, 'Worker must call child.unref() so SessionStart exits immediately');
+    assert.ok(fs.existsSync(lockPath58), 'Lockfile must be written on start');
+    assert.ok(startRes58.notice.includes('in the next session'), 'Notice must inform user ONNX will be available in the next session');
+    assert.ok(startRes58.notice.includes('Display in Chat'), 'Notice must direct agent to display message in chat');
+    assert.equal(formatOnnxInstallNotice('skipped'), '');
+
+    // Concurrent second startup while lock is active must NOT spawn a second worker
+    const concurrentRes58 = triggerOnnxBackgroundInstall({
+      pluginRoot: mockPluginRoot,
+      storageDir: mockStorageDir,
+      settings: {},
+      env: {},
+      isInstalledFn: () => false,
+      spawnFn: mockSpawn,
+      now: now58 + 1000,
+      isAliveFn: () => true
+    });
+    assert.equal(concurrentRes58.status, 'in_progress');
+    assert.equal(spawnCalls.length, 1, 'Concurrent startup must not spawn duplicate npm install');
+    assert.ok(concurrentRes58.notice.includes('in the next session'));
+
+    // 58.4 Worker execution: success path (passes --no-package-lock, clears lock & stale fail, pre-warms model)
+    let workerExecArgs = null;
+    let warmed58 = false;
+    fs.writeFileSync(failPath58, JSON.stringify({ failedAt: now58 - 1000, reason: 'old' }), 'utf8');
+    const workerOk58 = await runOnnxInstallWorker({
+      mcpServerDir: mockMcpDir,
+      storageDir: mockStorageDir,
+      execFn: (cmd, args, opts) => {
+        workerExecArgs = { cmd, args, opts };
+        return { status: 0 };
+      },
+      warmModelFn: async () => { warmed58 = true; },
+      now: now58
+    });
+    assert.equal(workerOk58.ok, true);
+    assert.deepEqual(workerExecArgs.args, NPM_INSTALL_ARGS, 'Worker must pass --no-package-lock --no-audit --no-fund --omit=dev');
+    assert.equal(workerExecArgs.opts.windowsHide, true);
+    assert.equal(warmed58, true, 'Worker must pre-warm ONNX model cache on successful npm install');
+    assert.equal(fs.existsSync(lockPath58), false, 'Worker must remove lockfile on completion');
+    assert.equal(fs.existsSync(failPath58), false, 'Worker must clear stale failure cooldown on success');
+
+    // 58.5 Worker execution: failure path records cooldown and cleans up lock
+    const workerFail58 = await runOnnxInstallWorker({
+      mcpServerDir: mockMcpDir,
+      storageDir: mockStorageDir,
+      execFn: () => ({ status: 1 }),
+      now: now58
+    });
+    assert.equal(workerFail58.ok, false);
+    assert.equal(fs.existsSync(lockPath58), false, 'Worker must remove lockfile even after failure');
+    assert.equal(fs.existsSync(failPath58), true, 'Worker must write failure cooldown file on non-zero exit');
+    assert.equal(isWithinFailureCooldown(failPath58, now58 + 5000), true);
+
+    // 58.6 isOnnxPackageAvailable returns boolean without throwing
+    assert.equal(typeof isOnnxPackageAvailable(), 'boolean');
+  }
+  console.log('  ✔ Passed: Non-blocking ONNX background auto-installer safeguards, lockfile, cooldown, worker, and chat notice verified.\n');
 
   console.log('============================================================');
   console.log('🎉 ALL TESTS PASSED SUCCESSFULLY!');
