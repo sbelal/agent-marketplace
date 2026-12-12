@@ -9,15 +9,15 @@ let onnxLoadFailed = false;
 let onnxPackageChecked = null;
 
 export function isOnnxPackageAvailable() {
-  if (onnxPackageChecked !== null) return onnxPackageChecked;
+  if (onnxPackageChecked === true) return true;
   try {
     const req = createRequire(import.meta.url);
     req.resolve('@xenova/transformers');
     onnxPackageChecked = true;
+    return true;
   } catch {
-    onnxPackageChecked = false;
+    return false;
   }
-  return onnxPackageChecked;
 }
 
 export function resetOnnxState() {
