@@ -196,11 +196,6 @@ When running `node ./bin/studio.js`:
 - **Real-Time Endpoint (`POST /api/patch`):** Clicking "Save to Disk" fires a JSON patch request directly to the local server. The server invokes `applyMemoryPatch()` to atomically mutate markdown files on disk (`atomicWriteFileSync`) and triggers an immediate SQLite FTS5 re-index (`syncSqliteIndex()`) with instant visual toast feedback.
 - **Real-Time Graph Endpoint (`GET /api/graph`):** Exposes live graph datasets for developer tools and extensions.
 
-### 🌐 Standalone Canvas Artifact (Offline / Webview Mode)
-When calling `render_visual_memory_studio` (artifact mode) or `generate_knowledge_graph_html`:
-- Outputs a self-contained `.html` artifact that runs 100% client-side in the browser or IDE preview pane via `file://`.
-- In offline file mode, changes can be exported via the **"Patch JSON"** review modal and applied via the `apply_memory_patch` MCP tool.
-
 ### Autonomous Agent-Only Skills (`user-invocable: false`)
 These skills are hidden from the user's slash command palette and run autonomously during agent execution:
 
