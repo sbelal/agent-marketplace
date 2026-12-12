@@ -15,6 +15,11 @@ export {
 } from './core/storage-paths.js';
 
 export {
+  MAX_ALWAYS_LOAD_PER_DOMAIN,
+  MAX_ALWAYS_LOAD_GENERAL,
+  SIZE_AWARE_SUMMARY_THRESHOLD,
+  getAlwaysLoadLimitForDomain,
+  getAlwaysLoadSummary,
   atomicWriteFileSync,
   evaluateEntryStaleness,
   queryGitRepoStatus,
@@ -36,7 +41,8 @@ export {
   parseYamlFrontmatter,
   serializeYamlFrontmatter,
   stripQuotes,
-  parseInlineArrayOrList
+  parseInlineArrayOrList,
+  parseBooleanFlag
 } from './core/yaml-parser.js';
 
 export {

@@ -35,6 +35,9 @@ Inspect entries across the target scope using `get_memory_summary` and `get_memo
 4. **Staleness (>180 Days) & Contradictions:**
    - Flag entries where `verified: YYYY-MM-DD` is older than **180 days** (or missing/invalid) as surfaced by `get_layer_statistics`.
    - Flag contradictory rules across or within layers where guidance conflicts without an explicit `overrides:` relationship.
+5. **Always-Load Governance (`always_load: true`, Cap 20/Domain, 10 for `general`):**
+   - Inspect `get_layer_statistics().alwaysLoad` and `dream_memory_consolidation().alwaysLoadRecommendations`.
+   - Propose **promoting** frequently applied, high-efficacy rules to `always_load: true`, **demoting** stale or unused `always_load` entries, or **merging** multiple `always_load` rules into a single canonical entry when a domain approaches its cap.
 
 ### 3. Present Plan & Await User Authorization
 Output a structured consolidation & lint plan before making any file modifications:

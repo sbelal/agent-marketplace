@@ -16,12 +16,11 @@ Execute knowledge elicitation at the conclusion of coding, debugging, or zero-co
 
 ## Workflow
 
-### 1. Mandatory Pre-Scan (`get_memory_summary`)
-Before formulating or proposing any memory candidate, you **MUST** call:
-```text
-get_memory_summary(layer="all")
-```
-Inspect all existing memories across `Workspace`, `Private`, and `Team` layers (including their `domain`, `slug`, `overrides`, `related`, and `description` trigger conditions).
+### 1. Mandatory Size-Aware Pre-Scan
+Before formulating or proposing any memory candidate:
+- **If `totalActive <= 50`:** Call `get_memory_summary(layer="all", format="compact")`.
+- **If `totalActive > 50`:** Call `search_memories(queries=[...], domains=[<target-domains>], format="compact", limit=15)` plus `get_memory_summary(domain="<target-domain>", format="compact")`.
+Inspect matching memories across `Workspace`, `Private`, and `Team` layers (including their `domain`, `slug`, `always_load`, `overrides`, `related`, and `description` trigger conditions).
 
 ### 2. Determine Candidates: Full-Envelope Repurposing & Co-Triggered Fragmentation Detection
 Review the current session for reusable insights meeting the qualification criteria in `AGENTS.md` (**Durable**, **Actionable**, **Specific**, **Novel**), and audit any memories that were recalled during the session against the `get_memory_summary(layer="all")` index.
@@ -56,16 +55,18 @@ Select the destination layer based on scope (`Workspace > Private > Team`):
 - **Private Layer (`~/.gemini/knowledge-capture/private/<slug>.md`):** Personal preferences, cross-repo patterns, debugging solutions, and evolved/merged versions of Team rules.
 - *(Note: Never write directly to read-only Team memory; when extending, repurposing, or merging a Team rule `<team-slug>`, write `<new-slug>.md` to Private with `overrides: <team-slug>` until promoted via `/kc-promote`.)*
 
+- **Electing `always_load: true`:** When a candidate represents a foundational domain invariant that must always be listed whenever its domain is active, propose `always_load: true` in the approval table (hard cap: **20 per domain**, **10 for `general`**). If the domain is near its cap, propose merging or demoting an older `always_load` entry instead.
+
 ### 4. Present Candidate Approval Table
 Present proposed candidates (including any `MERGE` actions for co-triggered fragmented memories) to the developer using this exact table schema before writing to disk:
 
 ```markdown
 ### 💡 Knowledge Capture Candidates
 
-| Action (CREATE \| EXTEND \| REPURPOSE-SLUG \| MERGE) | Layer | Target Slug (Old -> New) | Domain | Updated Trigger Description | Related Slugs | Summary of Content Synthesis |
-| :--- | :---: | :--- | :---: | :--- | :--- | :--- |
-| `REPURPOSE-SLUG` | `private` | `k8s-hpa-downscaling -> k8s-hpa-scaling-governance` | `kubernetes` | **Old:** When configuring HPA stabilization windows<br>**New:** When configuring HPA scaling policies, stabilization windows, or PodDisruptionBudget alignment | `[k8s-pdb-configuration, helm-values-schema]` | Synthesizes HPA scale-down stabilization with PDB minAvailable coordination |
-| `MERGE` | `private` | `k8s-hpa-stabilization + k8s-hpa-cpu-targets -> k8s-hpa-autoscaling-policy` | `kubernetes` | **Old:** Separate triggers for stabilization and CPU targets<br>**New:** When configuring HPA replica scaling, stabilization windows, or CPU/memory utilization targets | `[k8s-pdb-configuration]` | Consolidates co-triggered HPA fragments into one unified autoscaling guide |
+| Action (CREATE \| EXTEND \| REPURPOSE-SLUG \| MERGE) | Layer | Target Slug (Old -> New) | Domain | Always-Load | Updated Trigger Description | Related Slugs | Summary of Content Synthesis |
+| :--- | :---: | :--- | :---: | :---: | :--- | :--- | :--- |
+| `REPURPOSE-SLUG` | `private` | `k8s-hpa-downscaling -> k8s-hpa-scaling-governance` | `kubernetes` | `true` | **Old:** When configuring HPA stabilization windows<br>**New:** When configuring HPA scaling policies, stabilization windows, or PodDisruptionBudget alignment | `[k8s-pdb-configuration, helm-values-schema]` | Synthesizes HPA scale-down stabilization with PDB minAvailable coordination |
+| `MERGE` | `private` | `k8s-hpa-stabilization + k8s-hpa-cpu-targets -> k8s-hpa-autoscaling-policy` | `kubernetes` | `false` | **Old:** Separate triggers for stabilization and CPU targets<br>**New:** When configuring HPA replica scaling, stabilization windows, or CPU/memory utilization targets | `[k8s-pdb-configuration]` | Consolidates co-triggered HPA fragments into one unified autoscaling guide |
 ```
 
 ### 5. Mandatory Approval Halt
@@ -74,7 +75,7 @@ Halt the turn and await explicit developer confirmation (e.g., "save all", "appr
 ### 6. Persist via MCP Tools & Execute Reference Re-Wiring
 Upon developer approval:
 1. **Execute via MCP Tool:**
-   - For `CREATE` or `EXTEND` / `REPURPOSE-SLUG`: Call the MCP tool `save_memory_entry(layer, slug, oldSlug, title, why, howToApply, type, domain, description, related, overrides)`. If `oldSlug` is provided, the tool automatically deletes the old file and re-wires all incoming references atomically!
-   - For `MERGE`: Call the MCP tool `merge_memory_entries(layer, targetSlug, sourceSlugs, title, why, howToApply, type, domain, description, related, overrides)`. The tool writes the target file, deletes all source files, and re-wires all incoming references automatically.
+   - For `CREATE` or `EXTEND` / `REPURPOSE-SLUG`: Call the MCP tool `save_memory_entry(layer, slug, oldSlug, title, why, howToApply, type, domain, always_load, description, related, overrides)`. If `oldSlug` is provided, the tool automatically deletes the old file and re-wires all incoming references atomically!
+   - For `MERGE`: Call the MCP tool `merge_memory_entries(layer, targetSlug, sourceSlugs, title, why, howToApply, type, domain, always_load, description, related, overrides)`. The tool writes the target file, deletes all source files, and re-wires all incoming references automatically.
 2. **Expanding or Merging a Read-Only `Team` Rule:** If any memory being extended or merged lives in read-only `Team` (`<old-team-slug>`), write `<new-slug>` to `Private` with `overrides: <old-team-slug>` so the team rule is shadowed until `/kc-promote`.
 3. **No Auto-Commit:** Do not run `git commit` or `git push` during capture. Inform the developer that the changes are saved locally and can be committed/pushed anytime via `/kc-commit`.

@@ -6,6 +6,87 @@ import { generateMultiVector, generateMultiVectorAsync } from '../embeddings/mul
 import { computeDenseCosineSimilarity } from '../embeddings/heuristic-provider.js';
 import { getActiveEmbeddingConfig, getEffectiveEmbeddingProviderId } from '../embeddings/onnx-provider.js';
 import { loadCachedVectorsMap } from '../db/indexer.js';
+import { loadScopedTelemetryMap, pickTelemetryEntry } from '../db/telemetry.js';
+import { normalizeWorkspaceId } from '../core/storage-paths.js';
+import { getAlwaysLoadLimitForDomain, evaluateEntryStaleness } from '../core/memory-store.js';
+
+function evaluateAlwaysLoadRecommendations(workspaceRoot, items) {
+  const wsId = normalizeWorkspaceId(workspaceRoot);
+  const teleMap = loadScopedTelemetryMap(workspaceRoot);
+  const domainAlwaysLoadCounts = new Map();
+
+  for (const it of items) {
+    if (!it.alwaysLoad) continue;
+    const dom = (it.domain || 'general').toLowerCase();
+    domainAlwaysLoadCounts.set(dom, (domainAlwaysLoadCounts.get(dom) || 0) + 1);
+  }
+
+  const promote = [];
+  const demote = [];
+  const overCapDomains = [];
+
+  for (const [dom, count] of domainAlwaysLoadCounts.entries()) {
+    const limit = getAlwaysLoadLimitForDomain(dom);
+    if (count >= Math.ceil(limit * 0.8)) {
+      overCapDomains.push({
+        domain: dom,
+        count,
+        limit,
+        recommendation: `Domain '${dom}' is at ${count}/${limit} always_load entries; merge overlapping always_load rules or demote lower-value ones.`
+      });
+    }
+  }
+
+  const nowMs = Date.now();
+  for (const it of items) {
+    if (it.layer !== 'workspace' && it.layer !== 'private') continue;
+    const dom = (it.domain || 'general').toLowerCase();
+    const limit = getAlwaysLoadLimitForDomain(dom);
+    const currentCount = domainAlwaysLoadCounts.get(dom) || 0;
+    const tEntry = pickTelemetryEntry(teleMap, it.layer === 'workspace' ? wsId : 'global', it.layer, it.teamSlug || '', it.slug);
+    const recalled = Number(tEntry?.recalled_count || 0);
+    const applied = Number(tEntry?.applied_count || 0);
+    const usage = recalled + applied;
+    const efficacy = typeof tEntry?.efficacy_score === 'number' && Number.isFinite(tEntry.efficacy_score)
+      ? tEntry.efficacy_score
+      : 1.0;
+    const staleness = evaluateEntryStaleness(it.verified);
+
+    if (!it.alwaysLoad) {
+      if (usage >= 5 && efficacy >= 0.85 && currentCount < limit) {
+        promote.push({
+          slug: it.slug,
+          layer: it.layer,
+          domain: dom,
+          usageCount: usage,
+          efficacyScore: efficacy,
+          reason: `High usage (${usage} recalls/applications) and strong efficacy (${Math.round(efficacy * 100)}%).`
+        });
+      }
+    } else {
+      let demoteReason = null;
+      if (staleness.isStale) {
+        demoteReason = `Stale verification (${staleness.ageDays ?? 'missing'} days).`;
+      } else if (efficacy < 0.6) {
+        demoteReason = `Low efficacy score (${Math.round(efficacy * 100)}%).`;
+      } else if (usage === 0 && typeof staleness.ageDays === 'number' && staleness.ageDays > 30) {
+        demoteReason = `Zero recalls/applications over ${staleness.ageDays} days.`;
+      }
+      if (demoteReason) {
+        demote.push({
+          slug: it.slug,
+          layer: it.layer,
+          domain: dom,
+          usageCount: usage,
+          efficacyScore: efficacy,
+          reason: demoteReason
+        });
+      }
+    }
+  }
+
+  return { promote, demote, overCapDomains };
+}
 
 function clusterItemsForConsolidation(workspaceRoot, items, options = {}) {
   const safeOpts = (options && typeof options === 'object') ? options : {};
@@ -118,6 +199,7 @@ function clusterItemsForConsolidation(workspaceRoot, items, options = {}) {
         domain: unifiedDomain,
         memberSlugs,
         targetSlug,
+        preserveAlwaysLoad: clusterMembers.some(m => m.alwaysLoad),
         related: mergedRelated,
         ...(mergedOverrides.length > 0 ? { overrides: mergedOverrides } : {}),
         unifiedTrigger,
@@ -128,12 +210,15 @@ function clusterItemsForConsolidation(workspaceRoot, items, options = {}) {
     }
   }
 
+  const alwaysLoadRecommendations = evaluateAlwaysLoadRecommendations(workspaceRoot, items);
+
   return {
     workspace: workspaceRoot,
     totalMemoriesAnalyzed: items.length,
     clustersDiscovered: clusters.length,
     consolidationPotential: clusters.length > 0 ? 'HIGH' : 'OPTIMAL',
-    clusters
+    clusters,
+    alwaysLoadRecommendations
   };
 }
 
@@ -183,8 +268,11 @@ export function dreamMemoryConsolidation(workspaceRoot = process.cwd(), options 
     items.push({
       slug: entry.slug,
       layer: entry.layerKey,
+      teamSlug: entry.teamSlug || '',
       domain: entry.domain || 'general',
       type: entry.type || 'convention',
+      alwaysLoad: Boolean(entry.alwaysLoad),
+      verified: entry.verified || '',
       rawTrigger,
       trigger: entry.trigger,
       body,
@@ -252,8 +340,11 @@ export async function dreamMemoryConsolidationAsync(workspaceRoot = process.cwd(
     items.push({
       slug: entry.slug,
       layer: entry.layerKey,
+      teamSlug: entry.teamSlug || '',
       domain: entry.domain || 'general',
       type: entry.type || 'convention',
+      alwaysLoad: Boolean(entry.alwaysLoad),
+      verified: entry.verified || '',
       rawTrigger,
       trigger: entry.trigger,
       body,

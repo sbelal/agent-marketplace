@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync, execFile } from 'node:child_process';
-import { getLayerStatistics } from '../mcp-server/memory-service.js';
+import { getLayerStatistics, getAlwaysLoadSummary, SIZE_AWARE_SUMMARY_THRESHOLD } from '../mcp-server/memory-service.js';
 import { resolveStoragePaths, getHomeDir, getGitExecEnv } from '../mcp-server/core/storage-paths.js';
 import { parsePorcelainZ, filterDirtyEntriesForSubdirs } from '../mcp-server/core/memory-store.js';
 import { findMarkdownFiles } from '../mcp-server/retrieval/shadow-resolver.js';
@@ -328,12 +328,33 @@ async function main(hookState = {}) {
   report += `* **Private Layer:** ${stats.counts.private} entries [${privateSyncStatus}]\n`;
   report += `* **Team Layer:** ${stats.counts.team} entries [${teamSyncStatus}]\n`;
   report += `* **Active Domains:** ${stats.domainSummary}\n`;
-  report += `* **Stale Entries (>180d or unverified):** ${stats.staleCount}\n\n`;
-  report += `*Precedence Hierarchy:* **Workspace** overrides **Private**, which overrides **Team**. Recall guidelines on demand via MCP tool \`get_memory_summary\` or \`get_memory_content\`.\n\n`;
+  report += `* **Stale Entries (>180d or unverified):** ${stats.staleCount}\n`;
+  if (stats.alwaysLoad && stats.alwaysLoad.total > 0) {
+    const alDomains = Object.entries(stats.alwaysLoad.byDomain)
+      .map(([d, info]) => `${d} (${info.count}/${info.limit})`)
+      .join(', ');
+    report += `* **Always-Load Entries:** ${stats.alwaysLoad.total} [${alDomains}]\n`;
+  }
+  report += `\n*Precedence Hierarchy:* **Workspace** overrides **Private**, which overrides **Team**. Recall guidelines on demand via MCP tool \`search_memories\`, \`get_memory_summary\`, or \`get_memory_content\`.\n\n`;
 
+  const generalAlwaysLoad = getAlwaysLoadSummary(workspaceRoot, { domains: ['general'] }).entries.slice(0, 10);
+  if (generalAlwaysLoad.length > 0) {
+    report += `#### Core Always-Load Guardrails (\`general\`)\n`;
+    for (const al of generalAlwaysLoad) {
+      report += `- **[${al.layer}] ${al.slug}** (${al.type}): ${al.description}\n`;
+    }
+    report += `\n`;
+  }
+
+  const useCompactSummary = stats.counts.active <= SIZE_AWARE_SUMMARY_THRESHOLD;
   report += `#### Operational Recall & Capture Directive\n`;
-  report += `1. **Pre-Task Recall (\`kc-recall\`):** Before executing complex tasks, call \`search_memories(query="...")\` for hybrid semantic matching, or scan \`get_memory_summary\` and inspect matching memories via \`get_memory_content\` (including the 1-hop \`Related Memories Available\` graph).\n`;
-  report += `2. **Post-Task Elicitation, Full-Envelope Repurposing & Fragmentation Detection (\`kc-capture\`):** At task completion (including deep root-cause investigations or architectural analyses that required zero code changes), evaluate learnings via \`kc-capture\`. Always run \`get_memory_summary(layer="all")\` first during candidate determination to: (a) prioritize **Full-Envelope Repurposing** (\`EXTEND\` / \`REPURPOSE-SLUG\`: evolving narrow slugs, expanding \`description\` triggers, and synthesizing body content together) over creating fragmented sibling files, and (b) detect **co-triggered memory fragmentation** when 2+ memories from the same domain were recalled together (or overlap in the summary index) and propose a \`MERGE\` candidate.\n`;
+  if (useCompactSummary) {
+    report += `1. **Pre-Task Recall (\`kc-recall\`, ${stats.counts.active} <= ${SIZE_AWARE_SUMMARY_THRESHOLD} active):** Call \`get_memory_summary(layer="all", format="compact")\` (or \`search_memories(queries=[...], domains=[...], format="compact")\`) and inspect matching memories via \`get_memory_content\` (including the 1-hop \`Related Memories Available\` graph).\n`;
+    report += `2. **Post-Task Elicitation, Always-Load Election & Fragmentation Detection (\`kc-capture\`):** At task completion, call \`get_memory_summary(layer="all", format="compact")\` to prioritize **Full-Envelope Repurposing** (\`EXTEND\` / \`REPURPOSE-SLUG\`), detect co-triggered \`MERGE\` candidates, and propose \`always_load: true\` for foundational domain invariants (cap: 20/domain, 10 for \`general\`).\n`;
+  } else {
+    report += `1. **Pre-Task Recall (\`kc-recall\`, ${stats.counts.active} > ${SIZE_AWARE_SUMMARY_THRESHOLD} active — Bounded Mode):** Do **not** dump \`get_memory_summary(layer="all")\`. Determine the task's domain(s) from the Active Domains list above and call \`search_memories(queries=[...], domains=[...], format="compact", limit=15)\` to receive domain \`always_load\` cards plus top RRF matches, then expand relevant slugs via \`get_memory_content\` (including 1-hop \`Related Memories Available\`).\n`;
+    report += `2. **Post-Task Elicitation, Always-Load Election & Fragmentation Detection (\`kc-capture\`):** At task completion, pre-scan via \`search_memories(queries=[...], domains=[...], format="compact", limit=15)\` plus \`get_memory_summary(domain="<target>", format="compact")\` to prioritize **Full-Envelope Repurposing** (\`EXTEND\` / \`REPURPOSE-SLUG\`), detect co-triggered \`MERGE\` candidates, and propose \`always_load: true\` for foundational domain invariants (cap: 20/domain, 10 for \`general\`).\n`;
+  }
 
   // Warnings & Notices
   if (stats.staleCount > 0) {

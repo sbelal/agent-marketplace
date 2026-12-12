@@ -13,11 +13,14 @@ Retrieve past engineering guidelines and team conventions relevant to the active
 
 ## Workflow
 
-### 1. Scan Memory Index (`search_memories` or `get_memory_summary`)
-Call the MCP tool **`search_memories`** for natural-language semantic matching:
-- Pass `query: "<natural language description of task or error>"` to perform fast hybrid FTS5 + multi-vector semantic matching fused via Reciprocal Rank Fusion (RRF).
-- **Two-Tier Hierarchical Recall (`format: 'compact'` vs `'full'`):** Default searches return compact index cards (`slug`, `layer`, `domain`, `type`, `description`, `confidence`, `related`) consuming ~15 tokens per result. When immediate inline full guideline bodies are needed, pass `format: 'full'`.
-- Alternatively, call **`get_memory_summary`** (with optional `format: 'compact'` or `'standard'`) to scan category tables grouped by `### Domain: <domain>` with precedence shadowing (`Workspace > Private > Team`).
+### 1. Size-Aware Memory Scan (`get_memory_summary` or `search_memories`)
+Check the active memory count reported by `SessionStart` (or `get_layer_statistics`):
+- **When `totalActive <= 50`:** Call **`get_memory_summary(layer="all", format="compact")`** for a complete, low-token compact index (~15–20 tokens/entry) with zero false negatives.
+- **When `totalActive > 50` (Bounded Mode):** Do **not** dump `get_memory_summary(layer="all")`. Identify the task's domain(s) from the `Active Domains` list and call **`search_memories`** with:
+  - `domains: ["<detected-domain>", ...]` — automatically lists all `always_load: true` compact cards for those domains (plus `general`).
+  - `queries: ["<aspect-1>", "<aspect-2>"]` (2–3 orthogonal queries covering domain, tool/runtime, and operation) fused via Reciprocal Rank Fusion (RRF) in a single call.
+  - `format: "compact"`, `limit: 12` (or up to `15`), and optional `minConfidence`.
+  - If `truncated: true`, narrow with a domain-scoped `get_memory_summary(domain="<domain>", format="compact")`.
 
 ### 2. Match Active Context & Traverse 1-Hop Graph (`get_memory_content`)
 Evaluate whether any candidate memory `slug` or `Trigger / Description` directly relates to the current task or problem:

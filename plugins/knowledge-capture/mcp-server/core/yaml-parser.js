@@ -12,6 +12,15 @@ import {
 
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
+export function parseBooleanFlag(val) {
+  if (val === true) return true;
+  if (typeof val === 'string') {
+    const norm = val.trim().toLowerCase();
+    return norm === 'true' || norm === 'yes' || norm === '1';
+  }
+  return false;
+}
+
 export function stripQuotes(str) {
   const s = String(str || '').trim();
   if (s.startsWith('"') && s.endsWith('"') && s.length >= 2) {
@@ -303,6 +312,10 @@ export function parseYamlFrontmatter(fileContent, options = {}) {
     }
   }
 
+  if (frontmatter.always_load !== undefined) {
+    frontmatter.always_load = parseBooleanFlag(frontmatter.always_load);
+  }
+
   return { frontmatter, body };
 }
 
@@ -336,10 +349,16 @@ function sanitizeForDump(val) {
 export function serializeYamlFrontmatter(frontmatter, body) {
   const safeFm = (frontmatter && typeof frontmatter === 'object' && !Array.isArray(frontmatter)) ? frontmatter : {};
   const ordered = {};
-  const keys = ['name', 'type', 'domain', 'description', 'verified', 'overrides', 'related'];
+  const keys = ['name', 'type', 'domain', 'always_load', 'description', 'verified', 'overrides', 'related'];
 
   for (const k of keys) {
     const val = safeFm[k];
+    if (k === 'always_load') {
+      if (parseBooleanFlag(val)) {
+        ordered[k] = 'true';
+      }
+      continue;
+    }
     if (val !== undefined && val !== null && val !== '') {
       const clean = sanitizeForDump(val);
       if (val instanceof Date && !clean) continue;
