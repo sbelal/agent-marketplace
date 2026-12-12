@@ -60,4 +60,4 @@ Upon developer confirmation:
    )
    ```
 2. Confirm memory creation and summarize the codified insights.
-3. Recommend running `/kc-status` or `/kc-graph` to visualize the newly integrated knowledge nodes.
+3. Recommend running `/kc-status` or `/kc-studio` to visualize the newly integrated knowledge nodes.
