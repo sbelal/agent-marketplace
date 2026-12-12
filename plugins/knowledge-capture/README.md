@@ -149,8 +149,7 @@ These skills appear directly in the user's slash command palette:
 | **`/kc-elicit`** | None | Audits uncommitted workspace diffs to auto-synthesize and propose session-end memories before closing. |
 | **`/kc-drift`** | `[domain]` | Runs the Semantic Contradiction & Codebase Drift Detection Engine across memories to discover conflicting directives and outdated rules. |
 | **`/kc-dream`** | `[domain] [threshold]` | Clusters semantically overlapping memories using multi-vector embeddings and proposes consolidated master architectural guidelines. |
-| **`/kc-studio`** | `[port]` | Launches the interactive standalone Knowledge Capture Studio in your local browser with direct 1-click browser-to-disk auto-save persistence (`POST /api/patch`). |
-| **`/kc-graph`** | None | Generates the interactive Bidirectional Memory Studio HTML canvas with D3 force physics, Connect Mode (edge drawing), and Quick Edit Drawer. |
+| **`/kc-studio`** | `[port]` | Launches the interactive standalone Knowledge Capture Studio and visual memory graph in your local browser with D3 force physics, Connect Mode, Quick Edit Drawer, and direct 1-click browser-to-disk auto-save persistence (`POST /api/patch`). |
 | **`/kc-status`** | None | Prints detailed health, active domain breakdown, stale entry counts (`verified` > 180 days), multi-team repository status, and uncommitted modifications across layers. |
 | **`/kc-pull`** | `[team\|private\|all\|<slug>]` | Fast-forwards the local private store or configured team memory repositories from their remote upstreams. |
 | **`/kc-commit`** | `[message]` | Audits private memory for sensitive credentials, validates upstream remotes, commits pending changes, and pushes to Git. |
@@ -196,11 +195,6 @@ When running `node ./bin/studio.js`:
 - **Direct 1-Click Save:** When you edit node properties in the Quick Edit Drawer (domain, type, trigger description, verified date) or draw connections in Connect Mode, the UI activates the **"💾 Save to Disk"** button.
 - **Real-Time Endpoint (`POST /api/patch`):** Clicking "Save to Disk" fires a JSON patch request directly to the local server. The server invokes `applyMemoryPatch()` to atomically mutate markdown files on disk (`atomicWriteFileSync`) and triggers an immediate SQLite FTS5 re-index (`syncSqliteIndex()`) with instant visual toast feedback.
 - **Real-Time Graph Endpoint (`GET /api/graph`):** Exposes live graph datasets for developer tools and extensions.
-
-### 🌐 Standalone Canvas Artifact (Offline / Webview Mode)
-When running `/kc-graph` or calling `generate_knowledge_graph_html`:
-- Outputs a self-contained `.html` artifact that runs 100% client-side in the browser or IDE preview pane via `file://`.
-- In offline file mode, changes can be exported via the **"Patch JSON"** review modal and applied via the `apply_memory_patch` MCP tool.
 
 ### Autonomous Agent-Only Skills (`user-invocable: false`)
 These skills are hidden from the user's slash command palette and run autonomously during agent execution:

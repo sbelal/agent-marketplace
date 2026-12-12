@@ -71,7 +71,7 @@ Consult memory at the start of complex tasks using pure read queries first (size
 * **`/kc-promote <slug>`:** Scrubs PII/paths, neutralizes voice, opens `promote/<date>-<slug>` in `team/<team-slug>/`, halts for user diff check before PR.
 * **`/kc-bootstrap`:** Auto-discovers ADRs, CI workflows, linters, and Dockerfiles for Workspace onboarding.
 * **`/kc-elicit`:** Audits session diffs, error logs, and user feedback before context loss.
-* **`/kc-studio` / `/kc-graph`:** Interactive Visual Memory Studio (`node ./bin/studio.js` or inline `<agent-embed>` artifact) with `/api/patch`.
+* **`/kc-studio`:** Interactive Visual Memory Studio (`node ./bin/studio.js` or inline `<agent-embed>` artifact) with `/api/patch`.
 * **`record_memory_efficacy`:** Adjusts memory efficacy scores from usage and test pass/fail outcomes.
 * **`/kc-drift`:** Audits active rules for semantic contradictions, missing referenced files, runtime mismatches, dangling overrides, and staleness.
 * **`/kc-consolidate` (`/kc-dream`):** 5-point audit: (1) merge co-triggered domain slugs, (2) prune orphaned overrides / redundant private copies, (3) repair broken `related:` links, (4) refresh/prune stale (>180d) or conflicting entries, (5) promote/demote/merge `always_load` entries using efficacy and usage telemetry (cap: 20/domain, 10 for `general`).

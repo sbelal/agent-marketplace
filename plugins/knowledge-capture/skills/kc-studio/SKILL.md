@@ -1,6 +1,6 @@
 ---
 name: kc-studio
-description: Launch the interactive standalone Knowledge Capture Studio in your local browser with direct browser-to-disk auto-save persistence. Triggered by /kc-studio, /studio, or requests like "launch memory studio", "open memory studio", or "start studio".
+description: Launch the interactive standalone Knowledge Capture Studio and visual memory graph in your local browser with direct browser-to-disk auto-save persistence. Triggered by /kc-studio, /studio, or requests like "launch memory studio", "open memory studio", "start studio", "show knowledge graph", or "visualize memories".
 user-invocable: true
 ---
 
