@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
 import { execFileSync } from 'node:child_process';
 import { resolveStoragePaths, getGitExecEnv, resolveLegacyRootDir } from '../mcp-server/core/storage-paths.js';
 import { parsePorcelainZ, filterDirtyEntriesForSubdirs } from '../mcp-server/core/memory-store.js';
@@ -157,34 +158,39 @@ export function pullSingleRepo(repoDir, label, repoUrl, options = {}) {
 }
 
 function main() {
+  let parsed;
+  try {
+    parsed = parseArgs({
+      args: process.argv.slice(2),
+      strict: true,
+      allowPositionals: true,
+      tokens: true,
+      options: {
+        help: { type: 'boolean', short: 'h', default: false },
+        workspace: { type: 'string', short: 'w' }
+      }
+    });
+  } catch (err) {
+    console.error(`Error: ${err.message}`);
+    process.exit(1);
+  }
+
+  if (parsed.values.help) {
+    console.log('Usage: node bin/pull.js [team|private|all|<team-slug>] [--workspace <path>]');
+    process.exit(0);
+  }
+
   let workspaceRoot = process.cwd();
-  const posArgs = [];
-  const rawArgs = process.argv.slice(2);
-  for (let i = 0; i < rawArgs.length; i++) {
-    const a = rawArgs[i];
-    if (a === '--help' || a === '-h') {
-      console.log('Usage: node bin/pull.js [team|private|all|<team-slug>] [--workspace <path>]');
-      process.exit(0);
-    } else if (a === '--workspace' || a === '-w') {
-      if (i + 1 >= rawArgs.length || !rawArgs[i + 1] || rawArgs[i + 1].startsWith('-')) {
-        console.error(`Error: Missing path value for ${a}.`);
+  for (const token of parsed.tokens) {
+    if (token.kind === 'option' && token.name === 'workspace') {
+      if (!token.value || (!token.inlineValue && token.value.startsWith('-'))) {
+        console.error(`Error: Missing path value for ${token.rawName}.`);
         process.exit(1);
       }
-      workspaceRoot = path.resolve(rawArgs[++i]);
-    } else if (a.startsWith('--workspace=') || a.startsWith('-w=')) {
-      const val = a.slice(a.indexOf('=') + 1);
-      if (!val) {
-        console.error(`Error: Missing path value for ${a}.`);
-        process.exit(1);
-      }
-      workspaceRoot = path.resolve(val);
-    } else if (a.startsWith('-')) {
-      console.error(`Error: Unknown flag '${a}'.`);
-      process.exit(1);
-    } else {
-      posArgs.push(a);
+      workspaceRoot = path.resolve(token.value);
     }
   }
+  const posArgs = parsed.positionals;
 
   const paths = resolveStoragePaths(workspaceRoot);
   const settings = paths.settings || {};

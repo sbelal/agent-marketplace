@@ -5087,6 +5087,58 @@ related: [keep-target-53]
       assert.equal(deepYaml57.frontmatter.service?.config?.nested?.tier, 'gold', 'Vendored js-yaml must support deep nested maps and YAML anchors/aliases');
       assert.deepEqual(deepYaml57.frontmatter.service?.config?.nested?.tags, ['a', 'b']);
       assert.equal(deepYaml57.frontmatter.service?.keepBlock, 'line1\n\n', 'Vendored js-yaml must preserve explicit |+ keep chomping');
+
+      // 57.7 Vendored MCP SDK + Zod runtime schema validation & util.parseArgs CLIs
+      const vendorManifest57 = JSON.parse(
+        fs.readFileSync(path.resolve('plugins/knowledge-capture/mcp-server/vendor/vendor-manifest.json'), 'utf8')
+      );
+      const mcpSdkEntry57 = vendorManifest57.bundles.find(b => b.id === 'mcp-sdk');
+      assert.ok(mcpSdkEntry57 && mcpSdkEntry57.packages['@modelcontextprotocol/sdk'] && mcpSdkEntry57.packages.zod, 'vendor-manifest.json must track mcp-sdk (@modelcontextprotocol/sdk + zod)');
+
+      const mcpZodInput57 = [
+        JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+        JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'search_memories', arguments: { query: 'test', limit: 'not-a-number', workspaceRoot: ws57 } } }),
+        JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'render_visual_memory_studio', arguments: { mode: 'bogus-mode', workspaceRoot: ws57 } } })
+      ].join('\n') + '\n';
+      const mcpZodRun57 = spawnSync(process.execPath, [mcpPath57], {
+        input: mcpZodInput57,
+        env: { ...process.env, KC_STORAGE_DIR: storage57, KC_EMBEDDING_ENGINE: 'heuristic' },
+        encoding: 'utf8',
+        timeout: 15000
+      });
+      assert.equal(mcpZodRun57.status, 0, `MCP Zod validation run failed: ${mcpZodRun57.stderr}`);
+      const mcpZodLines57 = mcpZodRun57.stdout.trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
+      const toolsList57 = mcpZodLines57.find(r => r.id === 1)?.result?.tools || [];
+      assert.equal(toolsList57.length, 27, 'MCP tools/list must expose all 27 registered tools');
+      for (const toolDef of toolsList57) {
+        assert.equal(toolDef.inputSchema?.type, 'object', `Tool ${toolDef.name} inputSchema must be a valid JSON Schema object`);
+        assert.equal(toolDef.inputSchema?.$schema, undefined, `Tool ${toolDef.name} inputSchema must omit $schema header`);
+      }
+      const badLimitRes57 = mcpZodLines57.find(r => r.id === 2)?.result;
+      assert.equal(badLimitRes57?.isError, true, 'Zod validation must reject non-numeric limit in search_memories');
+      const badModeRes57 = mcpZodLines57.find(r => r.id === 3)?.result;
+      assert.equal(badModeRes57?.isError, true, 'Zod validation must reject invalid enum mode in render_visual_memory_studio');
+
+      // util.parseArgs CLI checks across studio.js, status.js, pull.js
+      const parsedStudio57 = parseCliArgs([`--workspace=${ws57}`, '--port=0', '--no-open', '--strict-port']);
+      assert.equal(parsedStudio57.workspace, path.resolve(ws57));
+      assert.equal(parsedStudio57.port, 0);
+      assert.equal(parsedStudio57.autoOpen, false);
+      assert.equal(parsedStudio57.strictPort, true);
+      assert.throws(() => parseCliArgs(['--unknown-flag']), /Unknown option|Unknown flag/i);
+
+      const statusInline57 = spawnSync(process.execPath, [path.resolve('plugins/knowledge-capture/bin/status.js'), `--workspace=${ws57}`, '--json'], {
+        env: { ...process.env, KC_STORAGE_DIR: storage57 },
+        encoding: 'utf8'
+      });
+      assert.equal(statusInline57.status, 0, `status.js --workspace=<path> --json failed: ${statusInline57.stderr}`);
+      assert.doesNotThrow(() => JSON.parse(statusInline57.stdout), 'status.js --json must emit valid JSON');
+
+      const pullBadFlag57 = spawnSync(process.execPath, [path.resolve('plugins/knowledge-capture/bin/pull.js'), '--bogus-flag'], {
+        env: { ...process.env, KC_STORAGE_DIR: storage57 },
+        encoding: 'utf8'
+      });
+      assert.equal(pullBadFlag57.status, 1, 'pull.js must reject unknown flags via util.parseArgs');
     } finally {
       process.env.KC_STORAGE_DIR = savedStorage57;
       if (savedEngine57 === undefined) delete process.env.KC_EMBEDDING_ENGINE;

@@ -31,11 +31,13 @@
     "node": ">=20.0.0"
   },
   "devDependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "d3-drag": "^3.0.1",
     "d3-force": "^3.0.1",
     "d3-selection": "^3.0.1",
     "d3-zoom": "^3.0.1",
     "esbuild": "^0.28.2",
-    "js-yaml": "^5.5.0"
+    "js-yaml": "^5.5.0",
+    "zod": "^4.6.7"
   }
 }

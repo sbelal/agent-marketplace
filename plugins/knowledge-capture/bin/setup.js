@@ -5,6 +5,7 @@ import path from 'node:path';
 import os from 'node:os';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
 import { execFileSync } from 'node:child_process';
 
 /**
@@ -502,45 +503,60 @@ Options:
   let hasFlags = false;
   let parseError = null;
 
-  const valueFlags = new Map([
-    ['--private-url', 'privateRepoUrl'],
-    ['--team-url', 'teamRepoUrl'],
-    ['--embedding-engine', 'embeddingEngine'],
-    ['--team-repo-slug', 'teamRepoSlug'],
-    ['--team-repo-url', 'teamRepoUrl'],
-    ['--activate-team', 'activateTeamSlug'],
-    ['--deactivate-team', 'deactivateTeamSlug'],
-    ['--remove-team', 'removeTeamSlug']
-  ]);
+  const flagToOptionKey = {
+    'private-url': 'privateRepoUrl',
+    'team-url': 'teamRepoUrl',
+    'embedding-engine': 'embeddingEngine',
+    'team-repo-slug': 'teamRepoSlug',
+    'team-repo-url': 'teamRepoUrl',
+    'activate-team': 'activateTeamSlug',
+    'deactivate-team': 'deactivateTeamSlug',
+    'remove-team': 'removeTeamSlug'
+  };
 
   try {
-    for (let i = 0; i < args.length; i++) {
-      const arg = args[i];
-      if (arg === '--no-install') {
+    const parsed = parseArgs({
+      args,
+      strict: true,
+      allowPositionals: false,
+      tokens: true,
+      options: {
+        'private-url': { type: 'string' },
+        'team-url': { type: 'string' },
+        'embedding-engine': { type: 'string' },
+        'team-repo-slug': { type: 'string' },
+        'team-repo-url': { type: 'string' },
+        'activate-team': { type: 'string' },
+        'deactivate-team': { type: 'string' },
+        'remove-team': { type: 'string' },
+        'no-install': { type: 'boolean', default: false },
+        help: { type: 'boolean', short: 'h', default: false }
+      }
+    });
+
+    for (const token of parsed.tokens) {
+      if (token.kind !== 'option') continue;
+      if (token.name === 'no-install') {
         options.installDependencies = false;
         hasFlags = true;
         continue;
       }
-
-      const eqIdx = arg.indexOf('=');
-      const flagName = eqIdx !== -1 ? arg.slice(0, eqIdx) : arg;
-      const optionKey = valueFlags.get(flagName);
+      const optionKey = flagToOptionKey[token.name];
       if (optionKey) {
-        if (eqIdx !== -1) {
-          options[optionKey] = arg.slice(eqIdx + 1);
-        } else {
-          if (i + 1 >= args.length || (args[i + 1].startsWith('-') && args[i + 1].length > 1)) {
-            throw new Error(`Missing value for flag ${flagName}`);
-          }
-          options[optionKey] = args[++i];
+        if (!token.inlineValue && token.value.startsWith('-') && token.value.length > 1) {
+          throw new Error(`Missing value for flag ${token.rawName}`);
         }
+        options[optionKey] = token.value;
         hasFlags = true;
-      } else {
-        throw new Error(`Unknown argument: ${arg}. Run --help for usage.`);
       }
     }
   } catch (err) {
-    parseError = err;
+    if (err && err.code === 'ERR_PARSE_ARGS_INVALID_OPTION_VALUE') {
+      const m = String(err.message || '').match(/(--[a-z0-9-]+)/i);
+      parseError = new Error(`Missing value for flag ${m ? m[1] : ''}`.trim());
+    } else {
+      parseError = err;
+    }
   }
 
   try {

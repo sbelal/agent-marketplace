@@ -2,6 +2,7 @@
 
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
 import { getLayerStatistics } from '../mcp-server/memory-service.js';
 
 /**
@@ -9,36 +10,40 @@ import { getLayerStatistics } from '../mcp-server/memory-service.js';
  */
 
 export function main(rawArgs = process.argv.slice(2)) {
+  let parsed;
+  try {
+    parsed = parseArgs({
+      args: rawArgs,
+      strict: true,
+      allowPositionals: false,
+      tokens: true,
+      options: {
+        help: { type: 'boolean', short: 'h', default: false },
+        json: { type: 'boolean', default: false },
+        workspace: { type: 'string', short: 'w' }
+      }
+    });
+  } catch (err) {
+    console.error(`Error: ${err.message}`);
+    process.exit(1);
+  }
+
+  if (parsed.values.help) {
+    console.log('Usage: node bin/status.js [--workspace <path>] [--json]');
+    return 0;
+  }
+
   let workspaceRoot = process.cwd();
-  let jsonOutput = false;
-  for (let i = 0; i < rawArgs.length; i++) {
-    const a = rawArgs[i];
-    if (a === '--help' || a === '-h') {
-      console.log('Usage: node bin/status.js [--workspace <path>] [--json]');
-      return 0;
-    } else if (a === '--workspace' || a === '-w') {
-      if (i + 1 >= rawArgs.length || !rawArgs[i + 1] || rawArgs[i + 1].startsWith('-')) {
-        console.error(`Error: Missing path value for ${a}.`);
+  for (const token of parsed.tokens) {
+    if (token.kind === 'option' && token.name === 'workspace') {
+      if (!token.value || (!token.inlineValue && token.value.startsWith('-'))) {
+        console.error(`Error: Missing path value for ${token.rawName}.`);
         process.exit(1);
       }
-      workspaceRoot = path.resolve(rawArgs[++i]);
-    } else if (a.startsWith('--workspace=') || a.startsWith('-w=')) {
-      const val = a.slice(a.indexOf('=') + 1);
-      if (!val) {
-        console.error(`Error: Missing path value for ${a}.`);
-        process.exit(1);
-      }
-      workspaceRoot = path.resolve(val);
-    } else if (a === '--json') {
-      jsonOutput = true;
-    } else if (a.startsWith('-')) {
-      console.error(`Error: Unknown flag '${a}'.`);
-      process.exit(1);
-    } else {
-      console.error(`Error: Unexpected positional argument '${a}'.`);
-      process.exit(1);
+      workspaceRoot = path.resolve(token.value);
     }
   }
+  const jsonOutput = Boolean(parsed.values.json);
 
   const stats = getLayerStatistics(workspaceRoot);
   if (jsonOutput) {
