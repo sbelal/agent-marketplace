@@ -5312,6 +5312,193 @@ related: [keep-target-53]
   }
   console.log('  ✔ Passed: Non-blocking ONNX background auto-installer safeguards, lockfile, cooldown, worker, and chat notice verified.\n');
 
+  // ==========================================
+  // TEST 59: Per-Domain always_load Caps, Bounded Multi-Query search_memories, Size-Aware SessionStart & Dream Governance
+  // ==========================================
+  console.log('Test 59: Per-Domain always_load Caps, Bounded Multi-Query search_memories, Size-Aware SessionStart & Dream Governance...');
+  {
+    const {
+      MAX_ALWAYS_LOAD_PER_DOMAIN,
+      MAX_ALWAYS_LOAD_GENERAL,
+      SIZE_AWARE_SUMMARY_THRESHOLD,
+      getAlwaysLoadLimitForDomain,
+      getAlwaysLoadSummary
+    } = await import('../plugins/knowledge-capture/mcp-server/memory-service.js');
+    const { searchMemoriesBounded } = await import('../plugins/knowledge-capture/mcp-server/sqlite-index.js');
+
+    assert.equal(MAX_ALWAYS_LOAD_PER_DOMAIN, 20);
+    assert.equal(MAX_ALWAYS_LOAD_GENERAL, 10);
+    assert.equal(SIZE_AWARE_SUMMARY_THRESHOLD, 50);
+    assert.equal(getAlwaysLoadLimitForDomain('general'), 10);
+    assert.equal(getAlwaysLoadLimitForDomain('go'), 20);
+
+    // Verify rules/AGENTS.md remains strictly under Claude Code's 10,000-char hook limit
+    const agentsMdLen59 = fs.readFileSync(path.resolve('plugins/knowledge-capture/rules/AGENTS.md'), 'utf8').length;
+    assert.ok(agentsMdLen59 < 10000, `plugins/knowledge-capture/rules/AGENTS.md (${agentsMdLen59} chars) must stay under 10,000 chars`);
+
+    const savedStorage59 = process.env.KC_STORAGE_DIR;
+    const storage59 = path.join(tempRoot, 'kc-storage-59');
+    const ws59 = path.join(tempRoot, 'ws-59');
+    fs.mkdirSync(path.join(ws59, '.agents', 'rules', 'memory'), { recursive: true });
+    fs.mkdirSync(path.join(storage59, 'private'), { recursive: true });
+    process.env.KC_STORAGE_DIR = storage59;
+    try {
+      // 59.1 Enforce 10-entry cap on domain: general
+      for (let i = 1; i <= 10; i++) {
+        saveMemoryEntry(ws59, {
+          layer: 'workspace',
+          slug: `gen-core-${i}`,
+          domain: 'general',
+          always_load: true,
+          description: `Universal guardrail ${i}`,
+          why: 'Core standard',
+          howToApply: `Apply universal guardrail ${i}.`
+        });
+      }
+      assert.throws(
+        () => saveMemoryEntry(ws59, {
+          layer: 'workspace',
+          slug: 'gen-core-11',
+          domain: 'general',
+          always_load: true,
+          description: 'Overflow guardrail 11',
+          why: 'Should exceed cap',
+          howToApply: 'Should fail.'
+        }),
+        /Always-load cap reached for domain 'general' \(10\/10\)/,
+        'Must reject 11th always_load entry in domain: general'
+      );
+
+      // Updating an existing always_load entry at cap must succeed
+      const updAtCap = saveMemoryEntry(ws59, {
+        layer: 'workspace',
+        slug: 'gen-core-1',
+        domain: 'general',
+        always_load: true,
+        description: 'Updated universal guardrail 1',
+        why: 'Updated standard',
+        howToApply: 'Apply updated universal guardrail 1.'
+      });
+      assert.equal(updAtCap.success, true, 'Updating an existing always_load entry at cap must succeed');
+
+      // Merging two always_load entries at cap must succeed and inherit always_load: true
+      const mergedAtCap = mergeMemoryEntries(ws59, {
+        layer: 'workspace',
+        targetSlug: 'gen-core-merged',
+        sourceSlugs: ['gen-core-9', 'gen-core-10'],
+        domain: 'general',
+        description: 'Consolidated universal guardrails 9 and 10',
+        why: 'Consolidation at cap',
+        howToApply: 'Apply consolidated guardrails 9 and 10.'
+      });
+      assert.equal(mergedAtCap.success, true, 'Merging always_load entries at cap must succeed');
+      const mergedParsed = parseYamlFrontmatter(fs.readFileSync(mergedAtCap.path, 'utf8'));
+      assert.equal(mergedParsed.frontmatter.always_load, true, 'Merged entry must inherit always_load: true when omitted');
+
+      // 59.2 Per-domain always_load + bounded multi-query search_memories
+      saveMemoryEntry(ws59, {
+        layer: 'workspace',
+        slug: 'go-error-invariants',
+        domain: 'go',
+        always_load: true,
+        description: 'When writing Go services and wrapping errors',
+        why: 'Go domain invariant',
+        howToApply: 'Always wrap errors with %w.'
+      });
+      saveMemoryEntry(ws59, {
+        layer: 'workspace',
+        slug: 'go-context-timeouts',
+        domain: 'go',
+        always_load: false,
+        description: 'When propagating context deadlines in Go HTTP handlers',
+        why: 'Prevent goroutine leaks',
+        howToApply: 'Pass req.Context() into repository calls.'
+      });
+      saveMemoryEntry(ws59, {
+        layer: 'workspace',
+        slug: 'py-uvicorn-workers',
+        domain: 'python',
+        always_load: true,
+        description: 'When configuring FastAPI Uvicorn workers',
+        why: 'Python invariant',
+        howToApply: 'Configure worker count cleanly.'
+      });
+
+      const alSummary59 = getAlwaysLoadSummary(ws59, { domains: ['go'] });
+      assert.equal(alSummary59.total, 1);
+      assert.equal(alSummary59.entries[0].slug, 'go-error-invariants');
+
+      const alOnlyMd59 = getMemorySummary(ws59, 'all', { domain: 'go', alwaysLoadOnly: true, format: 'compact' });
+      assert.ok(alOnlyMd59.includes('go-error-invariants') && alOnlyMd59.includes('[always-load]'));
+      assert.equal(alOnlyMd59.includes('go-context-timeouts'), false, 'alwaysLoadOnly must omit non-always_load entries');
+
+      await syncSqliteIndex(ws59);
+      const bounded59 = await searchMemoriesBounded(ws59, {
+        queries: ['context deadlines HTTP handlers', 'error wrapping'],
+        domains: ['go'],
+        limit: 12,
+        format: 'compact'
+      });
+      assert.ok(bounded59.alwaysLoad.some(e => e.slug === 'go-error-invariants'), 'Bounded search must list go always_load entries');
+      assert.ok(bounded59.alwaysLoad.some(e => e.slug === 'gen-core-1'), 'Bounded search must include general always_load guardrails');
+      assert.equal(bounded59.alwaysLoad.some(e => e.slug === 'py-uvicorn-workers'), false, 'Bounded search must not load unrelated python always_load entries');
+      assert.equal(bounded59.matches.some(m => m.slug === 'go-error-invariants'), false, 'Ranked matches must deduplicate slugs already listed in alwaysLoad');
+      assert.ok(bounded59.matches.some(m => m.slug === 'go-context-timeouts'), 'Bounded search must return non-always_load RRF matches');
+      assert.equal(typeof bounded59.totalMatched, 'number');
+      assert.equal(typeof bounded59.truncated, 'boolean');
+
+      // 59.3 Dream always_load promote / demote / overCapDomains recommendations
+      saveMemoryEntry(ws59, {
+        layer: 'workspace',
+        slug: 'go-stale-always',
+        domain: 'go',
+        always_load: true,
+        verified: '2024-01-01',
+        description: 'Old Go rule that should be demoted',
+        why: 'Stale test',
+        howToApply: 'Demote me.'
+      });
+      for (let k = 0; k < 5; k++) {
+        recordMemoryEfficacy('go-context-timeouts', 'apply', { workspaceRoot: ws59, layer: 'workspace' });
+      }
+      const dream59 = dreamMemoryConsolidation(ws59);
+      assert.ok(dream59.alwaysLoadRecommendations, 'Dream output must include alwaysLoadRecommendations');
+      assert.ok(dream59.alwaysLoadRecommendations.promote.some(p => p.slug === 'go-context-timeouts'), 'Dream must recommend promoting high-usage high-efficacy rule');
+      assert.ok(dream59.alwaysLoadRecommendations.demote.some(d => d.slug === 'go-stale-always'), 'Dream must recommend demoting stale always_load rule');
+      assert.ok(dream59.alwaysLoadRecommendations.overCapDomains.some(o => o.domain === 'general'), 'Dream must flag general domain at >=80% cap');
+
+      // 59.4 Size-aware SessionStart banner (<= 50 compact mode vs > 50 bounded mode)
+      const sessionStartBin59 = path.resolve('plugins/knowledge-capture/bin/session-start.js');
+      const smallStart59 = JSON.parse(execFileSync(process.execPath, [sessionStartBin59], {
+        cwd: ws59,
+        encoding: 'utf8',
+        env: { ...process.env, WORKSPACE_DIR: ws59, KC_STORAGE_DIR: storage59, KC_ONNX_AUTO_INSTALL: '0' }
+      })).injectSteps[0].systemMessage.systemMessage;
+      assert.ok(smallStart59.includes('Core Always-Load Guardrails'), 'SessionStart must surface general always_load guardrails');
+      assert.ok(smallStart59.includes('<= 50 active'), 'SessionStart must use compact summary mode when active <= 50');
+
+      for (let i = 1; i <= 42; i++) {
+        saveMemoryEntry(ws59, {
+          layer: 'workspace',
+          slug: `scale-rule-${i}`,
+          domain: 'scale',
+          description: `Scale rule ${i}`,
+          why: 'Scale test',
+          howToApply: `Apply scale rule ${i}.`
+        });
+      }
+      const largeStart59 = JSON.parse(execFileSync(process.execPath, [sessionStartBin59], {
+        cwd: ws59,
+        encoding: 'utf8',
+        env: { ...process.env, WORKSPACE_DIR: ws59, KC_STORAGE_DIR: storage59, KC_ONNX_AUTO_INSTALL: '0' }
+      })).injectSteps[0].systemMessage.systemMessage;
+      assert.ok(largeStart59.includes('> 50 active — Bounded Mode'), 'SessionStart must switch to bounded mode when active > 50');
+    } finally {
+      process.env.KC_STORAGE_DIR = savedStorage59;
+    }
+  }
+  console.log('  ✔ Passed: Per-domain always_load caps, bounded multi-query search, size-aware SessionStart, and dream governance verified.\n');
+
   console.log('============================================================');
   console.log('🎉 ALL TESTS PASSED SUCCESSFULLY!');
   console.log('============================================================\n');

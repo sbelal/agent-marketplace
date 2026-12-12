@@ -636,3 +636,116 @@ export async function searchMemoriesHybrid(workspaceRoot, queryText, options = {
   return topResults;
 }
 
+/**
+ * Bounded multi-query & domain always_load retrieval.
+ * Fuses multiple orthogonal queries via highest-confidence deduplication,
+ * lists active always_load compact cards for requested domains (+ general),
+ * applies optional minConfidence floor, and reports totalMatched/truncated.
+ */
+export async function searchMemoriesBounded(workspaceRoot, options = {}) {
+  const {
+    query = '',
+    queries = [],
+    domains = [],
+    limit = 12,
+    minConfidence = null,
+    mode = 'hybrid',
+    format = 'compact',
+    includeGeneralAlwaysLoad = true
+  } = options || {};
+
+  const safeLimit = Math.max(1, Math.min(50, Number(limit) || 12));
+  const normDomains = Array.from(
+    new Set(
+      (Array.isArray(domains) ? domains : [domains])
+        .map(d => String(d || '').trim().toLowerCase())
+        .filter(Boolean)
+    )
+  );
+  const alwaysLoadDomainSet = new Set(normDomains);
+  if (normDomains.length > 0 && includeGeneralAlwaysLoad) {
+    alwaysLoadDomainSet.add('general');
+  }
+
+  const alwaysLoad = [];
+  const alwaysLoadSlugs = new Set();
+  if (alwaysLoadDomainSet.size > 0) {
+    const { activeEntries } = scanLayerEntries(workspaceRoot, 'all');
+    const selected = activeEntries.filter(
+      e => e.alwaysLoad && alwaysLoadDomainSet.has((e.domain || 'general').toLowerCase())
+    );
+    selected.sort((a, b) => {
+      const aGen = a.domain === 'general' ? 1 : 0;
+      const bGen = b.domain === 'general' ? 1 : 0;
+      if (aGen !== bGen) return aGen - bGen;
+      return a.domain.localeCompare(b.domain) || a.slug.localeCompare(b.slug);
+    });
+    for (const row of selected) {
+      const key = row.slug.toLowerCase();
+      if (alwaysLoadSlugs.has(key)) continue;
+      alwaysLoadSlugs.add(key);
+      alwaysLoad.push({
+        slug: row.slug,
+        layer: row.layerKey,
+        teamSlug: row.teamSlug || null,
+        domain: row.domain,
+        type: row.type,
+        alwaysLoad: true,
+        description: row.trigger,
+        related: row.related || []
+      });
+    }
+  }
+
+  const queryList = Array.from(
+    new Set(
+      [query, ...(Array.isArray(queries) ? queries : [])]
+        .map(q => (typeof q === 'string' ? q.trim() : ''))
+        .filter(Boolean)
+    )
+  );
+
+  const fusedMap = new Map();
+  const fetchLimit = Math.max(safeLimit * 2, 30);
+  for (const q of queryList) {
+    const hits = await searchMemoriesHybrid(workspaceRoot, q, {
+      limit: fetchLimit,
+      mode,
+      format
+    });
+    for (const hit of hits) {
+      const key = String(hit.slug || '').toLowerCase();
+      if (!key || alwaysLoadSlugs.has(key)) continue;
+      const prev = fusedMap.get(key);
+      if (!prev || hit.confidence > prev.confidence) {
+        fusedMap.set(key, hit);
+      }
+    }
+  }
+
+  let thresholdDecimal = null;
+  if (typeof minConfidence === 'number' && Number.isFinite(minConfidence) && minConfidence > 0) {
+    thresholdDecimal = minConfidence > 1 ? minConfidence / 100 : minConfidence;
+  }
+
+  let fused = Array.from(fusedMap.values());
+  if (thresholdDecimal !== null) {
+    fused = fused.filter(item => (item.confidenceDecimal ?? (item.confidence / 100)) >= thresholdDecimal);
+  }
+  fused.sort((a, b) => {
+    if (b.confidence !== a.confidence) return b.confidence - a.confidence;
+    return (b.precedenceTier || 0) - (a.precedenceTier || 0);
+  });
+
+  const totalMatched = fused.length;
+  const matches = fused.slice(0, safeLimit);
+
+  return {
+    alwaysLoad,
+    matches,
+    totalMatched,
+    truncated: totalMatched > safeLimit,
+    domainsQueried: Array.from(alwaysLoadDomainSet)
+  };
+}
+

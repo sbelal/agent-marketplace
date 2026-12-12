@@ -32,9 +32,10 @@ The dreaming engine performs:
 1. **Multi-Vector Semantic Profiling:** Computes dense vector embeddings across trigger descriptions, rule content, and entity tags for all active memories.
 2. **Dense Cosine Clustering:** Groups entries sharing semantic intent, overlapping triggers, or fragmented sub-rules of the same architectural subsystem.
 3. **Synthesis & Deduplication:** Generates a unified trigger description, merged guidelines body, and calculates projected token savings.
+4. **Always-Load Governance (`alwaysLoadRecommendations`):** Evaluates telemetry (`recalled_count`, `applied_count`, `efficacy_score`) and staleness to recommend promoting high-value rules to `always_load: true`, demoting stale/unused `always_load` rules, or merging `always_load` entries when a domain approaches its cap (20/domain, 10 for `general`).
 
 ### 3. Review Proposed Dream Consolidations
-Present the discovered clusters and synthesized candidate proposals clearly to the user:
+Present the discovered clusters, `alwaysLoadRecommendations` (promotions, demotions, and over-cap domain merges), and synthesized candidate proposals clearly to the user:
 
 ```markdown
 ### 🌙 Autonomous Memory Dreaming & Synthesis Report

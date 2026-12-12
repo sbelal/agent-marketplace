@@ -42,6 +42,7 @@ import {
 import {
   syncSqliteIndex,
   searchMemoriesHybrid,
+  searchMemoriesBounded,
   getKnowledgeGraphData,
   generateKnowledgeGraphHtml,
   detectContradictionsAndDriftAsync,
@@ -107,6 +108,7 @@ const TOOL_DEFINITIONS = [
       layer: z.string().optional().describe("Optional filter for memory layer ('all', 'workspace', 'private', 'team', or a specific team repository slug). Defaults to 'all'."),
       domain: z.string().optional().describe("Optional category filter (e.g., 'kubernetes', 'terraform', 'go', 'ci-cd', 'general')."),
       query: z.string().optional().describe('Optional keyword filter matched case-insensitively against slug, domain, type, overrides, related, or trigger description.'),
+      alwaysLoadOnly: z.boolean().optional().describe('When true, returns only entries marked with always_load: true.'),
       format: z.enum(['standard', 'compact']).optional().describe("Summary format. 'standard' (default) returns markdown tables, 'compact' returns low-token index cards (~15 tokens/rule) for hierarchical recall."),
       workspaceRoot: workspaceRootField
     }),
@@ -114,6 +116,7 @@ const TOOL_DEFINITIONS = [
       getMemorySummary(workspaceRoot, args.layer || 'all', {
         domain: args.domain,
         query: args.query,
+        alwaysLoadOnly: args.alwaysLoadOnly,
         format: args.format || 'standard'
       })
   },
@@ -122,18 +125,40 @@ const TOOL_DEFINITIONS = [
     description:
       'High-performance Multi-Vector Hybrid Semantic Retrieval combining local SQLite FTS5 BM25 with multi-facet dense embeddings (trigger intent, content rule, entity) fused via Reciprocal Rank Fusion (RRF). Returns ranked memory cards with match confidence percentages.',
     schema: z.object({
-      query: z.string().describe('Natural language search query (e.g., "how to prevent container oom kills" or "terraform lock timeout").'),
-      limit: z.number().optional().describe('Maximum number of results to return (default: 5).'),
+      query: z.string().optional().describe('Natural language search query (e.g., "how to prevent container oom kills" or "terraform lock timeout").'),
+      queries: z.array(z.string()).optional().describe('Optional batch of 2-3 orthogonal aspect queries fused via RRF in a single call.'),
+      domains: z.array(z.string()).optional().describe('Optional detected task domains whose always_load: true compact cards (plus general) are listed automatically alongside ranked matches.'),
+      limit: z.number().optional().describe('Maximum number of ranked search matches to return (default: 5; up to 15 recommended for compact bounded recall).'),
+      minConfidence: z.number().optional().describe('Optional minimum confidence floor (0.0 to 1.0) applied to ranked matches.'),
       mode: z.enum(['hybrid', 'multi_vector', 'lexical']).optional().describe("Search retrieval strategy ('hybrid' via RRF, 'multi_vector' semantic only, or 'lexical' BM25 only). Defaults to 'hybrid'."),
       format: z.enum(['compact', 'full']).optional().describe("Recall format. 'compact' (default) returns indexed metadata and trigger to conserve tokens; 'full' includes full markdown guideline body."),
       workspaceRoot: workspaceRootField
     }),
-    handler: async (args, workspaceRoot) =>
-      searchMemoriesHybrid(workspaceRoot, args.query, {
+    handler: async (args, workspaceRoot) => {
+      const useBounded =
+        (Array.isArray(args.queries) && args.queries.length > 0) ||
+        (Array.isArray(args.domains) && args.domains.length > 0) ||
+        args.minConfidence !== undefined;
+      if (useBounded) {
+        return searchMemoriesBounded(workspaceRoot, {
+          query: args.query || '',
+          queries: args.queries || [],
+          domains: args.domains || [],
+          limit: args.limit ?? 12,
+          minConfidence: args.minConfidence,
+          mode: args.mode || 'hybrid',
+          format: args.format || 'compact'
+        });
+      }
+      if (!args.query || !args.query.trim()) {
+        throw new Error('search_memories requires at least one of query, queries, or domains.');
+      }
+      return searchMemoriesHybrid(workspaceRoot, args.query, {
         limit: args.limit ?? 5,
         mode: args.mode || 'hybrid',
         format: args.format || 'compact'
-      })
+      });
+    }
   },
   {
     name: 'get_layer_statistics',
@@ -253,6 +278,7 @@ const TOOL_DEFINITIONS = [
       body: z.string().optional().describe('Alternative full raw Markdown body (if not using title/why/howToApply).'),
       type: z.enum(['convention', 'platform-fact', 'tool-gotcha', 'preference']).optional().describe('Classification type.'),
       domain: z.string().optional().describe("Taxonomic domain (e.g., 'kubernetes', 'terraform', 'go', 'ci-cd', 'general')."),
+      always_load: z.boolean().optional().describe('When true, marks this memory as always-load within its domain (hard cap: 20 per domain, 10 for general).'),
       description: z.string().describe('One-line trigger condition describing WHEN this memory must be recalled.'),
       verified: z.string().optional().describe('Verification date in YYYY-MM-DD format (defaults to today).'),
       related: z.array(z.string()).optional().describe('Array of related memory slugs.'),
@@ -279,6 +305,7 @@ const TOOL_DEFINITIONS = [
       body: z.string().optional().describe('Alternative full body.'),
       type: z.enum(['convention', 'tool-gotcha', 'platform-fact', 'preference']).optional().describe('Guideline type.'),
       domain: z.string().optional().describe('Taxonomic category.'),
+      always_load: z.boolean().optional().describe('Optional explicit always_load flag (if omitted, inherits true when any merged source was always_load).'),
       description: z.string().describe('Expanded trigger description covering both scenarios.'),
       verified: z.string().optional().describe('Verification date (YYYY-MM-DD).'),
       related: z.array(z.string()).optional(),

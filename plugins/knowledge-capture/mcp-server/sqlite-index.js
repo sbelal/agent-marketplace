@@ -47,7 +47,8 @@ export {
   isIndexDirty,
   syncSqliteIndex,
   searchMemoriesFileBasedFallback,
-  searchMemoriesHybrid
+  searchMemoriesHybrid,
+  searchMemoriesBounded
 } from './retrieval/hybrid-search.js';
 
 export {

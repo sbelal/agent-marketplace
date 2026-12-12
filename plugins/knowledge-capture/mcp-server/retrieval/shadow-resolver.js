@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { resolveStoragePaths, stripMdExt } from '../core/storage-paths.js';
-import { parseYamlFrontmatter, parseInlineArrayOrList } from '../core/yaml-parser.js';
+import { parseYamlFrontmatter, parseInlineArrayOrList, parseBooleanFlag } from '../core/yaml-parser.js';
 
 function coerceScalarString(val, fallback = '') {
   if (val === undefined || val === null) return fallback;
@@ -118,6 +118,7 @@ export function scanLayerEntries(workspaceRoot, targetLayer = 'all') {
         const overridesList = parseInlineArrayOrList(overridesRaw).map(s => stripMdExt(s)).filter(Boolean);
         const related = parseInlineArrayOrList(parsed.frontmatter.related).map(s => stripMdExt(s)).filter(Boolean);
         const verified = coerceScalarString(parsed.frontmatter.verified, '');
+        const alwaysLoad = parseBooleanFlag(parsed.frontmatter.always_load);
         const rawTrigger =
           coerceScalarString(parsed.frontmatter.description) ||
           coerceScalarString(parsed.frontmatter.trigger) ||
@@ -131,6 +132,7 @@ export function scanLayerEntries(workspaceRoot, targetLayer = 'all') {
           slug,
           type,
           domain,
+          alwaysLoad,
           overrides: overridesList.join(', '),
           overridesList,
           related,

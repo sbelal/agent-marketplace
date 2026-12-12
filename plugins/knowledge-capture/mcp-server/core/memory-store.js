@@ -4,14 +4,59 @@ import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { resolveStoragePaths, getGitExecEnv, getHomeDir, stripMdExt } from './storage-paths.js';
 import { createLayerProvider } from './layer-provider.js';
-import { parseYamlFrontmatter, serializeYamlFrontmatter, parseInlineArrayOrList } from './yaml-parser.js';
+import { parseYamlFrontmatter, serializeYamlFrontmatter, parseInlineArrayOrList, parseBooleanFlag } from './yaml-parser.js';
 import { findMarkdownFiles, scanLayerEntries } from '../retrieval/shadow-resolver.js';
 import { getMemorySpanningTree } from '../graph/graph-service.js';
 import { emitTelemetryEvent } from '../db/telemetry.js';
 import { getActiveEmbeddingConfig } from '../embeddings/onnx-provider.js';
 
 const STALE_THRESHOLD_DAYS = 180;
+export const MAX_ALWAYS_LOAD_PER_DOMAIN = 20;
+export const MAX_ALWAYS_LOAD_GENERAL = 10;
+export const SIZE_AWARE_SUMMARY_THRESHOLD = 50;
 let atomicWriteSeq = 0;
+
+export function getAlwaysLoadLimitForDomain(domain = 'general') {
+  const norm = String(domain || 'general').trim().toLowerCase() || 'general';
+  return norm === 'general' ? MAX_ALWAYS_LOAD_GENERAL : MAX_ALWAYS_LOAD_PER_DOMAIN;
+}
+
+export function getAlwaysLoadSummary(workspaceRoot, options = {}) {
+  const { layer = 'all', domains = null } = options || {};
+  const { activeEntries } = scanLayerEntries(workspaceRoot, layer);
+  const domainSet = Array.isArray(domains) && domains.length > 0
+    ? new Set(domains.map(d => String(d || '').trim().toLowerCase()).filter(Boolean))
+    : null;
+
+  const byDomain = {};
+  const entries = [];
+  for (const row of activeEntries) {
+    if (!row.alwaysLoad) continue;
+    const dom = (row.domain || 'general').toLowerCase();
+    if (domainSet && !domainSet.has(dom)) continue;
+    if (!byDomain[dom]) {
+      byDomain[dom] = { count: 0, limit: getAlwaysLoadLimitForDomain(dom), slugs: [] };
+    }
+    byDomain[dom].count++;
+    byDomain[dom].slugs.push(row.slug);
+    entries.push({
+      slug: row.slug,
+      layer: row.layerKey,
+      teamSlug: row.teamSlug || null,
+      domain: dom,
+      type: row.type,
+      alwaysLoad: true,
+      description: row.trigger,
+      related: row.related || []
+    });
+  }
+
+  return {
+    total: entries.length,
+    byDomain,
+    entries
+  };
+}
 
 export function validateSafeSlug(slug, label = 'memory slug') {
   if (!slug || typeof slug !== 'string') {
@@ -229,6 +274,7 @@ export function getMemorySummary(workspaceRoot, targetLayer = 'all', filterOptio
 
   const domainFilter = typeof opts.domain === 'string' && opts.domain.trim() ? opts.domain.trim().toLowerCase() : null;
   const queryFilter = typeof opts.query === 'string' && opts.query.trim() ? opts.query.trim().toLowerCase() : null;
+  const alwaysLoadOnly = Boolean(opts.alwaysLoadOnly || opts.always_load_only);
   const format = opts.format || 'standard';
 
   const { activeEntries } = scanLayerEntries(workspaceRoot, layerArg);
@@ -238,6 +284,9 @@ export function getMemorySummary(workspaceRoot, targetLayer = 'all', filterOptio
   }
 
   const filtered = activeEntries.filter((row) => {
+    if (alwaysLoadOnly && !row.alwaysLoad) {
+      return false;
+    }
     if (domainFilter && row.domain.toLowerCase() !== domainFilter) {
       return false;
     }
@@ -274,7 +323,8 @@ export function getMemorySummary(workspaceRoot, targetLayer = 'all', filterOptio
     for (const dom of sortedDomains) {
       output += `#### Domain: ${dom}\n`;
       for (const row of domainGroups.get(dom)) {
-        output += `- **[${row.layerKey}] ${row.slug}** (${row.type}): ${row.trigger}\n`;
+        const badge = row.alwaysLoad ? ' [always-load]' : '';
+        output += `- **[${row.layerKey}] ${row.slug}** (${row.type})${badge}: ${row.trigger}\n`;
       }
       output += '\n';
     }
@@ -292,7 +342,8 @@ export function getMemorySummary(workspaceRoot, targetLayer = 'all', filterOptio
     for (const row of domainGroups.get(dom)) {
       const relatedStr = (row.related && row.related.length > 0) ? `\`[${row.related.map(escapeMdCell).join(', ')}]\`` : '-';
       const overridesStr = row.overrides ? `\`${escapeMdCell(row.overrides)}\`` : '-';
-      output += `| \`${escapeMdCell(row.slug)}\` | **${escapeMdCell(row.layerKey)}** | \`${escapeMdCell(row.type)}\` | ${overridesStr} | ${relatedStr} | ${escapeMdCell(row.trigger)} |\n`;
+      const alwaysBadge = row.alwaysLoad ? ' ⭐' : '';
+      output += `| \`${escapeMdCell(row.slug)}\`${alwaysBadge} | **${escapeMdCell(row.layerKey)}** | \`${escapeMdCell(row.type)}\` | ${overridesStr} | ${relatedStr} | ${escapeMdCell(row.trigger)} |\n`;
     }
     output += '\n';
   }
@@ -406,6 +457,19 @@ export function getLayerStatistics(workspaceRoot) {
 
   const totalFiles = workspaceFiles.length + privateFiles.length + teamFiles.length;
 
+  const alwaysLoadByDomain = {};
+  let alwaysLoadTotal = 0;
+  for (const entry of activeEntries) {
+    if (!entry.alwaysLoad) continue;
+    const dom = (entry.domain || 'general').toLowerCase();
+    if (!alwaysLoadByDomain[dom]) {
+      alwaysLoadByDomain[dom] = { count: 0, limit: getAlwaysLoadLimitForDomain(dom), slugs: [] };
+    }
+    alwaysLoadByDomain[dom].count++;
+    alwaysLoadByDomain[dom].slugs.push(entry.slug);
+    alwaysLoadTotal++;
+  }
+
   return {
     counts: {
       workspace: workspaceFiles.length,
@@ -423,6 +487,10 @@ export function getLayerStatistics(workspaceRoot) {
     },
     domains,
     domainSummary,
+    alwaysLoad: {
+      total: alwaysLoadTotal,
+      byDomain: alwaysLoadByDomain
+    },
     staleCount: staleEntries.length,
     staleEntries,
     staleness: {
@@ -788,6 +856,9 @@ export function saveMemoryEntry(workspaceRoot, params = {}) {
     body,
     type = 'convention',
     domain = 'general',
+    alwaysLoad,
+    always_load,
+    excludeSlugsFromCap = [],
     description,
     trigger,
     verified,
@@ -828,14 +899,40 @@ export function saveMemoryEntry(workspaceRoot, params = {}) {
   }
 
   const normalizedType = type === 'personal-preference' ? 'preference' : (type || 'convention');
+  const normalizedDomain = String(domain || 'general').trim().toLowerCase() || 'general';
+  const resolvedAlwaysLoad = alwaysLoad !== undefined
+    ? parseBooleanFlag(alwaysLoad)
+    : (always_load !== undefined ? parseBooleanFlag(always_load) : false);
+
+  if (resolvedAlwaysLoad) {
+    const cap = getAlwaysLoadLimitForDomain(normalizedDomain);
+    const excluded = new Set(
+      [cleanSlug, cleanOldSlug, ...(Array.isArray(excludeSlugsFromCap) ? excludeSlugsFromCap : [])]
+        .filter(Boolean)
+        .map(s => String(s).trim().replace(/\.md$/i, '').toLowerCase())
+    );
+    const { activeEntries } = scanLayerEntries(workspaceRoot, 'all');
+    const existingCount = activeEntries.filter(
+      e => e.alwaysLoad && (e.domain || 'general').toLowerCase() === normalizedDomain && !excluded.has(e.slug.toLowerCase())
+    ).length;
+    if (existingCount >= cap) {
+      throw new Error(
+        `Always-load cap reached for domain '${normalizedDomain}' (${existingCount}/${cap}). Demote or merge existing always_load memories in '${normalizedDomain}' before marking '${cleanSlug}' as always_load.`
+      );
+    }
+  }
+
   const frontmatter = {
     name: cleanSlug,
     type: normalizedType,
-    domain: String(domain || 'general').trim().toLowerCase() || 'general',
+    domain: normalizedDomain,
     description: description || trigger || 'Engineering guideline',
     verified: verified || new Date().toISOString().slice(0, 10),
     related: parseInlineArrayOrList(related)
   };
+  if (resolvedAlwaysLoad) {
+    frontmatter.always_load = true;
+  }
 
   if (overrides && (!Array.isArray(overrides) || overrides.length > 0)) {
     frontmatter.overrides = overrides;
@@ -909,6 +1006,8 @@ export function mergeMemoryEntries(workspaceRoot, params = {}) {
     body,
     type = 'convention',
     domain = 'general',
+    alwaysLoad,
+    always_load,
     description,
     verified,
     related = [],
@@ -938,6 +1037,21 @@ export function mergeMemoryEntries(workspaceRoot, params = {}) {
     match: lp.findMemoryFile(cleanSrc, normLayer)
   }));
 
+  let effectiveAlwaysLoad = alwaysLoad !== undefined
+    ? parseBooleanFlag(alwaysLoad)
+    : (always_load !== undefined ? parseBooleanFlag(always_load) : undefined);
+  if (effectiveAlwaysLoad === undefined) {
+    effectiveAlwaysLoad = resolvedSources.some(({ match }) => {
+      if (!match || !fs.existsSync(match.path)) return false;
+      try {
+        const parsed = parseYamlFrontmatter(fs.readFileSync(match.path, 'utf8'));
+        return parseBooleanFlag(parsed.frontmatter.always_load);
+      } catch {
+        return false;
+      }
+    });
+  }
+
   const saveRes = saveMemoryEntry(workspaceRoot, {
     layer: normLayer,
     slug: targetSlug,
@@ -947,6 +1061,8 @@ export function mergeMemoryEntries(workspaceRoot, params = {}) {
     body,
     type,
     domain,
+    alwaysLoad: effectiveAlwaysLoad,
+    excludeSlugsFromCap: validatedSourceSlugs,
     description,
     verified,
     related,
