@@ -77,8 +77,9 @@ Syran provides a stdio JSON-RPC 2.0 MCP server (`mcp-server/index.js`) available
 Syran operates in two complementary ways:
 
 - **Ambient Operation (Default):** You do not need to type any slash commands. Simply speak to the agent normally. The persona directives are active from session start: Syran addresses you as Captain, uses no contractions, and autonomously calls MCP tools in the background during debates or risk assessments.
-- **Explicit Skills (Optional):** Use `/syran-consult` when you want a dedicated, structured logical analysis of a specific proposal, or `/syran-status` to inspect operational readiness.
+- **Explicit Skills (Optional):** Use `/syran-consult` when you want a dedicated, structured logical analysis of a specific proposal, `/syran-status` to inspect operational readiness, or `/syran-sync-repos` to clean merged local branches and sync all workspace repositories to their default branch.
 
 ### Available Slash Commands
 - **`/syran-consult`**: Solicits formal logical analysis, fallacy checking, and objective counsel for an architectural dilemma, code change, or decision.
 - **`/syran-status`**: Inspects the operational readiness and tool health of the Syran Logic Officer persona.
+- **`/syran-sync-repos`**: Deletes merged local branches, switches all workspace repositories to `main`/`master`, fast-forwards to latest `origin`, and lists remaining local branches.
