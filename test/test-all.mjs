@@ -83,6 +83,10 @@ import {
   evaluateArchitecturalTradeoffs
 } from '../plugins/syran-persona/mcp-server/logic-service.js';
 
+import {
+  syncWorkspaceRepos
+} from '../plugins/syran-persona/skills/syran-clean-repos/scripts/clean-repos.mjs';
+
 async function teardown() {
   try {
     await stopStudioService();
@@ -5498,6 +5502,103 @@ related: [keep-target-53]
     }
   }
   console.log('  ✔ Passed: Per-domain always_load caps, bounded multi-query search, size-aware SessionStart, and dream governance verified.\n');
+
+  // ==========================================
+  // TEST 60: syran-clean-repos Skill & Helper
+  // ==========================================
+  console.log('Test 60: syran-clean-repos Skill & Branch Cleanup...');
+  {
+    const skillMdPath = path.resolve('plugins/syran-persona/skills/syran-clean-repos/SKILL.md');
+    assert.ok(fs.existsSync(skillMdPath), 'syran-clean-repos/SKILL.md must exist');
+    const skillParsed = parseYamlFrontmatter(fs.readFileSync(skillMdPath, 'utf8'));
+    assert.equal(skillParsed.frontmatter.name, 'syran-clean-repos');
+    assert.equal(String(skillParsed.frontmatter['user-invocable']), 'true');
+
+    const runGit = (cwd, args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+    const tRoot = path.join(tempRoot, 'syran-sync-test');
+    fs.mkdirSync(tRoot, { recursive: true });
+
+    // Repo A: main default, upstream advances, 1 merged branch + 1 unmerged branch
+    const bareA = path.join(tRoot, 'bare-a.git');
+    const cloneA1 = path.join(tRoot, 'repo-a');
+    const cloneA2 = path.join(tRoot, 'repo-a-remote-writer');
+    fs.mkdirSync(bareA, { recursive: true });
+    runGit(bareA, ['init', '--bare']);
+    runGit(tRoot, ['clone', bareA, cloneA1]);
+    runGit(cloneA1, ['checkout', '-b', 'main']);
+    runGit(cloneA1, ['config', 'user.email', 'test@example.com']);
+    runGit(cloneA1, ['config', 'user.name', 'Test']);
+    fs.writeFileSync(path.join(cloneA1, 'README.md'), 'init\n');
+    runGit(cloneA1, ['add', 'README.md']);
+    runGit(cloneA1, ['commit', '-m', 'init']);
+    runGit(cloneA1, ['push', '-u', 'origin', 'main']);
+    runGit(bareA, ['symbolic-ref', 'HEAD', 'refs/heads/main']);
+
+    runGit(cloneA1, ['checkout', '-b', 'feat-merged']);
+    fs.writeFileSync(path.join(cloneA1, 'merged.txt'), 'done\n');
+    runGit(cloneA1, ['add', 'merged.txt']);
+    runGit(cloneA1, ['commit', '-m', 'merged work']);
+    runGit(cloneA1, ['checkout', 'main']);
+    runGit(cloneA1, ['merge', '--no-ff', 'feat-merged', '-m', 'merge feat-merged']);
+    runGit(cloneA1, ['push', 'origin', 'main']);
+
+    runGit(cloneA1, ['checkout', '-b', 'feat-unmerged']);
+    fs.writeFileSync(path.join(cloneA1, 'wip.txt'), 'wip\n');
+    runGit(cloneA1, ['add', 'wip.txt']);
+    runGit(cloneA1, ['commit', '-m', 'wip']);
+
+    // Advance origin/main from another clone while local repo-a is on feat-unmerged
+    runGit(tRoot, ['clone', '-b', 'main', bareA, cloneA2]);
+    runGit(cloneA2, ['config', 'user.email', 'test@example.com']);
+    runGit(cloneA2, ['config', 'user.name', 'Test']);
+    fs.writeFileSync(path.join(cloneA2, 'upstream.txt'), 'new commit\n');
+    runGit(cloneA2, ['add', 'upstream.txt']);
+    runGit(cloneA2, ['commit', '-m', 'upstream advance']);
+    runGit(cloneA2, ['push', 'origin', 'main']);
+
+    // Repo B: dirty tree must be skipped without discarding edits
+    const repoB = path.join(tRoot, 'repo-b-dirty');
+    fs.mkdirSync(repoB, { recursive: true });
+    runGit(repoB, ['init', '-b', 'main']);
+    runGit(repoB, ['config', 'user.email', 'test@example.com']);
+    runGit(repoB, ['config', 'user.name', 'Test']);
+    fs.writeFileSync(path.join(repoB, 'a.txt'), 'clean\n');
+    runGit(repoB, ['add', 'a.txt']);
+    runGit(repoB, ['commit', '-m', 'init']);
+    runGit(repoB, ['checkout', '-b', 'feature-dirty']);
+    fs.writeFileSync(path.join(repoB, 'a.txt'), 'modified\n');
+
+    // Repo C: master default branch
+    const repoC = path.join(tRoot, 'repo-c-master');
+    fs.mkdirSync(repoC, { recursive: true });
+    runGit(repoC, ['init', '-b', 'master']);
+    runGit(repoC, ['config', 'user.email', 'test@example.com']);
+    runGit(repoC, ['config', 'user.name', 'Test']);
+    fs.writeFileSync(path.join(repoC, 'm.txt'), 'master\n');
+    runGit(repoC, ['add', 'm.txt']);
+    runGit(repoC, ['commit', '-m', 'init master']);
+
+    const dry = syncWorkspaceRepos([cloneA1, repoB, repoC], { dryRun: true });
+    assert.equal(dry[0].status, 'dry_run');
+    assert.equal(dry[0].currentBranch, 'feat-unmerged', 'dry-run must not switch branches');
+    assert.deepEqual(dry[0].wouldDeleteBranches, ['feat-merged']);
+
+    const real = syncWorkspaceRepos([cloneA1, repoB, repoC]);
+    assert.equal(real[0].status, 'synced');
+    assert.equal(real[0].currentBranch, 'main');
+    assert.deepEqual(real[0].deletedBranches, ['feat-merged']);
+    assert.deepEqual(real[0].remainingBranches.sort(), ['feat-unmerged', 'main']);
+    assert.ok(fs.existsSync(path.join(cloneA1, 'upstream.txt')), 'pull --ff-only must pull upstream commit');
+
+    assert.equal(real[1].status, 'skipped_dirty');
+    assert.equal(real[1].currentBranch, 'feature-dirty');
+    assert.equal(fs.readFileSync(path.join(repoB, 'a.txt'), 'utf8'), 'modified\n');
+
+    assert.equal(real[2].status, 'synced_no_remote');
+    assert.equal(real[2].currentBranch, 'master');
+    assert.deepEqual(real[2].remainingBranches, ['master']);
+  }
+  console.log('  ✔ Passed: syran-clean-repos cleans merged branches, pulls latest, skips dirty repos, and preserves unmerged work.\n');
 
   console.log('============================================================');
   console.log('🎉 ALL TESTS PASSED SUCCESSFULLY!');
