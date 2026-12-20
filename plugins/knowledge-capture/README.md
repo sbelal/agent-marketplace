@@ -127,7 +127,7 @@ The plugin includes a lightweight, zero-dependency Node.js stdio **Model Context
 2. **`SessionEnd` Sentinel (`bin/session-end.js`):**
    - Fires exclusively upon session wrap-up / termination (mapped to `SessionEnd` to eliminate alert fatigue during normal user interrupts).
    - Audits uncommitted workspace modifications.
-   - If files were changed without new memory recorded, injects an auto-elicitation reminder prompting the agent to preserve tacit decisions via `/kc-elicit` or `save_memory_entry`.
+   - If files were changed without new memory recorded, injects an auto-elicitation reminder prompting the agent to preserve tacit decisions via `/kc-capture` or `save_memory_entry`.
 
 ---
 
@@ -142,7 +142,7 @@ These skills appear directly in the user's slash command palette:
 | :--- | :--- | :--- |
 | **`/kc-init`** | None | Scaffolds directory layout, tests remote Git connectivity (`git ls-remote`), and configures multi-team repositories and private stores in `settings.json`. |
 | **`/kc-bootstrap`** | None | Scans project ADRs, CI workflows, linters, Dockerfiles, and contribution guides to auto-discover and bootstrap Workspace memory rules. |
-| **`/kc-elicit`** | None | Audits uncommitted workspace diffs to auto-synthesize and propose session-end memories before closing. |
+| **`/kc-capture`** | None | Captures and elicits durable session learnings, auditing uncommitted diffs when invoked manually or when edits exist, with Full-Envelope Repurposing (`EXTEND` / `REPURPOSE-SLUG` / `MERGE`). |
 | **`/kc-drift`** | `[domain]` | Runs the Semantic Contradiction & Codebase Drift Detection Engine across memories to discover conflicting directives and outdated rules. |
 | **`/kc-dream`** | `[domain] [threshold]` | Clusters semantically overlapping memories using multi-vector embeddings and proposes consolidated master architectural guidelines. |
 | **`/kc-studio`** | `[port]` | Launches the interactive standalone Knowledge Capture Studio and visual memory graph in your local browser with D3 force physics, Connect Mode, Quick Edit Drawer, and direct 1-click browser-to-disk auto-save persistence (`POST /api/patch`). |
@@ -192,15 +192,16 @@ When running `node ./bin/studio.js`:
 - **Real-Time Endpoint (`POST /api/patch`):** Clicking "Save to Disk" fires a JSON patch request directly to the local server. The server invokes `applyMemoryPatch()` to atomically mutate markdown files on disk (`atomicWriteFileSync`) and triggers an immediate SQLite FTS5 re-index (`syncSqliteIndex()`) with instant visual toast feedback.
 - **Real-Time Graph Endpoint (`GET /api/graph`):** Exposes live graph datasets for developer tools and extensions.
 
-### Autonomous Agent-Only Skills (`user-invocable: false`)
-These skills are hidden from the user's slash command palette and run autonomously during agent execution:
+### Dual-Mode & Autonomous Lifecycle Capabilities
+These capabilities run autonomously during agent execution (with `kc-capture` also directly invocable via `/kc-capture`, while `kc-recall` remains hidden from the slash command palette with `user-invocable: false`):
 
-- **`kc-capture` (Full-Envelope Repurposing & Co-Triggered Defragmentation):**
-  - Always runs a mandatory `get_memory_summary(layer="all")` pre-scan before proposing candidates.
+- **`kc-capture` (`/kc-capture`, Dual-Mode — Full-Envelope Repurposing & Co-Triggered Defragmentation):**
+  - Invocable manually via `/kc-capture` for session-end sweeps (with conditional `git status`/`git diff` inspection) or autonomously via the `Stop` Capture Gate.
+  - Runs a mandatory size-aware pre-scan (`get_memory_summary(layer="all", format="compact")` when `totalActive <= 50`, or bounded `search_memories` + domain summary at scale) before proposing candidates.
   - Prioritizes **Full-Envelope Repurposing** (`EXTEND` / `REPURPOSE-SLUG` / `MERGE`) over creating fragmented sibling files or blindly appending body paragraphs—evolving the **slug** (`old-slug -> new-slug`), expanding the **trigger description** (`description:`), and synthesizing the **Markdown body** together.
   - Performs **Co-Triggered Fragmentation Detection** during candidate determination: if 2+ memories from the same `domain` or layer were recalled together during the session (or address tightly coupled facets of one concept in the index), proposes merging them (`MERGE`) into a single unified guide with an expanded trigger description.
   - Automatically re-wires `related: [...]` and `overrides:` references across `Workspace` and `Private` when renaming/merging a slug (or sets `overrides: <team-slug>` in `Private` when expanding a read-only `Team` rule).
-- **`kc-recall` (Bounded Domain Filtering & 1-Hop Graph Traversal):**
+- **`kc-recall` (Agent-Only, `user-invocable: false` — Bounded Domain Filtering & 1-Hop Graph Traversal):**
   - Consults `get_memory_summary` (server-side paginated at default `50` entries/page, max `100`, via `limit`/`offset`) when `totalActive <= 50`, or `search_memories` (enforcing per-domain `20`/`10` and aggregate `alwaysLoadLimit` default `30`, max `50` read caps with priority ranking and round-robin fairness) at scale, and traverses the 1-hop `Related Memories Available` footer returned by `get_memory_content` with zero mid-task token overhead.
 - **Cross-Platform `Stop` Capture Gate (`bin/stop-capture-gate.js`):**
   - Runs natively on the `Stop` lifecycle event in both Antigravity (`{"decision":"continue"}`) and Claude Code (`{"decision":"block"}`).

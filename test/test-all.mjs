@@ -3185,9 +3185,12 @@ meta:
     assert.ok(studioHtml52.includes('isReadOnlyTeam'), 'Studio HTML must disable controls for Team nodes');
     assert.equal(studioHtml52.includes('<option value="general">general</option>'), false, 'Studio HTML must not offer legacy general option in type selector');
 
-    const elicitSkill = fs.readFileSync(path.resolve(process.cwd(), 'plugins', 'knowledge-capture', 'skills', 'kc-elicit', 'SKILL.md'), 'utf8');
+    const captureSkill = fs.readFileSync(path.resolve(process.cwd(), 'plugins', 'knowledge-capture', 'skills', 'kc-capture', 'SKILL.md'), 'utf8');
     const promoteSkill = fs.readFileSync(path.resolve(process.cwd(), 'plugins', 'knowledge-capture', 'skills', 'kc-promote', 'SKILL.md'), 'utf8');
-    assert.equal(/`gotcha`/.test(elicitSkill), false, 'kc-elicit must not reference stale `gotcha` type');
+    assert.equal(/`gotcha`/.test(captureSkill), false, 'kc-capture must not reference stale `gotcha` type');
+    assert.equal(/user-invocable:\s*true/.test(captureSkill), true, 'kc-capture must be user-invocable');
+    assert.equal(/disable-slash-command:\s*true/.test(captureSkill), false, 'kc-capture must not disable slash command invocation');
+    assert.equal(fs.existsSync(path.resolve(process.cwd(), 'plugins', 'knowledge-capture', 'skills', 'kc-elicit')), false, 'legacy kc-elicit skill directory must be removed');
     assert.ok(promoteSkill.includes('teamSlug'), 'kc-promote must document teamSlug targeting');
 
     // 52.3 Workspace-partitioned telemetry & schema v3 migration

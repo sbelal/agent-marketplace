@@ -1,26 +1,27 @@
 ---
 name: kc-capture
 description: >
-  Capture durable lessons, operational patterns, conventions, tool quirks, and team facts
+  Capture and elicit durable lessons, operational patterns, conventions, tool quirks, and team facts
   into persistent memory using Full-Envelope Repurposing (evolving slugs, trigger descriptions,
   and content together). Triggers autonomously at the end of non-trivial coding, debugging, or
-  architectural investigation tasks when high-value learnings emerge, or explicitly when asked
-  to remember something.
-user-invocable: false
-disable-slash-command: true
+  architectural investigation tasks when high-value learnings emerge, or explicitly via /kc-capture
+  or requests like "elicit session memories", "wrap up session knowledge", or "remember this".
+user-invocable: true
 ---
 
-# Skill: Knowledge Capture (`kc-capture`)
+# Skill: Knowledge Capture (`/kc-capture`)
 
-Execute knowledge elicitation at the conclusion of coding, debugging, or zero-code root-cause/architectural analysis tasks in compliance with the Knowledge Capture Protocol in `AGENTS.md`.
+Execute knowledge elicitation at the conclusion of coding, debugging, or zero-code root-cause/architectural analysis tasks—or on demand before session wrap-up or context compaction—in compliance with the Knowledge Capture Protocol in `AGENTS.md`.
 
 ## Workflow
 
-### 1. Mandatory Size-Aware Pre-Scan
-Before formulating or proposing any memory candidate:
-- **If `totalActive <= 50`:** Call `get_memory_summary(layer="all", format="compact")`.
-- **If `totalActive > 50`:** Call `search_memories(queries=[...], domains=[<target-domains>], format="compact", limit=15)` plus `get_memory_summary(domain="<target-domain>", format="compact")`.
-Inspect matching memories across `Workspace`, `Private`, and `Team` layers (including their `domain`, `slug`, `always_load`, `overrides`, `related`, and `description` trigger conditions).
+### 1. Gather Context & Mandatory Size-Aware Pre-Scan
+1. **Conditional Working-Tree Audit:** When invoked manually via `/kc-capture` (session-end sweep) or when uncommitted working-tree edits are present, inspect `git status --short` and `git diff --stat` (plus `git diff` on key changed files). Skip redundant Git diff scans on pure zero-code debugging or Q&A captures.
+2. **Session Review:** Review the current conversation for durable user corrections, workflow preferences ("ways of working"), and tool/environment breakthroughs.
+3. **Size-Aware Memory Pre-Scan:** Before formulating or proposing any memory candidate:
+   - **If `totalActive <= 50`:** Call `get_memory_summary(layer="all", format="compact")`.
+   - **If `totalActive > 50`:** Call `search_memories(queries=[...], domains=[<target-domains>], format="compact", limit=15)` plus `get_memory_summary(domain="<target-domain>", format="compact")`.
+   Inspect matching memories across `Workspace`, `Private`, and `Team` layers (including their `domain`, `slug`, `always_load`, `overrides`, `related`, and `description` trigger conditions).
 
 ### 2. Determine Candidates: Full-Envelope Repurposing & Co-Triggered Fragmentation Detection
 Review the current session for reusable insights meeting the qualification criteria in `AGENTS.md` (**Durable**, **Actionable**, **Specific**, **Novel**), and audit any memories that were recalled during the session against the `get_memory_summary(layer="all")` index.
@@ -78,4 +79,4 @@ Upon developer approval:
    - For `CREATE` or `EXTEND` / `REPURPOSE-SLUG`: Call the MCP tool `save_memory_entry(layer, slug, oldSlug, title, why, howToApply, type, domain, always_load, description, related, overrides)`. If `oldSlug` is provided, the tool automatically deletes the old file and re-wires all incoming references atomically!
    - For `MERGE`: Call the MCP tool `merge_memory_entries(layer, targetSlug, sourceSlugs, title, why, howToApply, type, domain, always_load, description, related, overrides)`. The tool writes the target file, deletes all source files, and re-wires all incoming references automatically.
 2. **Expanding or Merging a Read-Only `Team` Rule:** If any memory being extended or merged lives in read-only `Team` (`<old-team-slug>`), write `<new-slug>` to `Private` with `overrides: <old-team-slug>` so the team rule is shadowed until `/kc-promote`.
-3. **No Auto-Commit:** Do not run `git commit` or `git push` during capture. Inform the developer that the changes are saved locally and can be committed/pushed anytime via `/kc-commit`.
+3. **No Auto-Commit:** Do not run `git commit` or `git push` during capture. Confirm persistence and remind the developer that changes are saved locally—run `/kc-commit` (for Private memory) or stage `.agents/rules/memory/` (for Workspace memory).
