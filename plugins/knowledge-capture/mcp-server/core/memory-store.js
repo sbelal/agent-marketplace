@@ -15,11 +15,57 @@ const STALE_THRESHOLD_DAYS = 180;
 export const MAX_ALWAYS_LOAD_PER_DOMAIN = 20;
 export const MAX_ALWAYS_LOAD_GENERAL = 10;
 export const SIZE_AWARE_SUMMARY_THRESHOLD = 50;
+export const DEFAULT_SUMMARY_LIMIT = 50;
+export const MAX_SUMMARY_LIMIT = 100;
+export const DEFAULT_ALWAYS_LOAD_READ_LIMIT = 30;
+export const MAX_ALWAYS_LOAD_READ_LIMIT = 50;
+const LAYER_PRECEDENCE_RANK = { workspace: 3, private: 2, team: 1 };
 let atomicWriteSeq = 0;
 
 export function getAlwaysLoadLimitForDomain(domain = 'general') {
   const norm = String(domain || 'general').trim().toLowerCase() || 'general';
   return norm === 'general' ? MAX_ALWAYS_LOAD_GENERAL : MAX_ALWAYS_LOAD_PER_DOMAIN;
+}
+
+/**
+ * Pure deterministic comparator for prioritizing always_load entries before applying read caps:
+ * 1. Layer precedence (Workspace > Private > Team)
+ * 2. Freshness (non-stale <= 180d before stale/unverified)
+ * 3. Verified efficacy health (non-failing ahead of < 0.6; higher verified score ahead of lower/unverified)
+ * 4. Verification date recency (newer verified date first)
+ * 5. Deterministic alphabetical slug tie-breaker
+ */
+export function compareAlwaysLoadPriority(a, b, options = {}) {
+  const nowMs = options.nowMs ?? Date.now();
+  const getEfficacy = typeof options.getEfficacy === 'function' ? options.getEfficacy : null;
+
+  const precA = LAYER_PRECEDENCE_RANK[a?.layerKey || a?.layer] || 0;
+  const precB = LAYER_PRECEDENCE_RANK[b?.layerKey || b?.layer] || 0;
+  if (precB !== precA) return precB - precA;
+
+  const staleA = evaluateEntryStaleness(a?.verified, nowMs).isStale ? 1 : 0;
+  const staleB = evaluateEntryStaleness(b?.verified, nowMs).isStale ? 1 : 0;
+  if (staleA !== staleB) return staleA - staleB;
+
+  if (getEfficacy) {
+    const effA = getEfficacy(a);
+    const effB = getEfficacy(b);
+    const lowA = (effA?.efficacyStatus === 'verified' && typeof effA.efficacyScore === 'number' && effA.efficacyScore < 0.6) ? 1 : 0;
+    const lowB = (effB?.efficacyStatus === 'verified' && typeof effB.efficacyScore === 'number' && effB.efficacyScore < 0.6) ? 1 : 0;
+    if (lowA !== lowB) return lowA - lowB;
+
+    const rankA = (effA?.efficacyStatus === 'verified' && typeof effA.efficacyScore === 'number') ? effA.efficacyScore : 0.6;
+    const rankB = (effB?.efficacyStatus === 'verified' && typeof effB.efficacyScore === 'number') ? effB.efficacyScore : 0.6;
+    if (Math.abs(rankB - rankA) > 1e-9) return rankB - rankA;
+  }
+
+  const verA = a?.verified ? Date.parse(String(a.verified).trim()) : NaN;
+  const verB = b?.verified ? Date.parse(String(b.verified).trim()) : NaN;
+  const verMsA = Number.isFinite(verA) ? verA : 0;
+  const verMsB = Number.isFinite(verB) ? verB : 0;
+  if (verMsB !== verMsA) return verMsB - verMsA;
+
+  return String(a?.slug || '').localeCompare(String(b?.slug || ''));
 }
 
 export function getAlwaysLoadSummary(workspaceRoot, options = {}) {
@@ -29,12 +75,30 @@ export function getAlwaysLoadSummary(workspaceRoot, options = {}) {
     ? new Set(domains.map(d => String(d || '').trim().toLowerCase()).filter(Boolean))
     : null;
 
-  const byDomain = {};
-  const entries = [];
+  const nowMs = Date.now();
+  const filteredRows = [];
   for (const row of activeEntries) {
     if (!row.alwaysLoad) continue;
     const dom = (row.domain || 'general').toLowerCase();
     if (domainSet && !domainSet.has(dom)) continue;
+    filteredRows.push(row);
+  }
+
+  filteredRows.sort((a, b) => {
+    const domA = (a.domain || 'general').toLowerCase();
+    const domB = (b.domain || 'general').toLowerCase();
+    if (domA !== domB) {
+      if (domA === 'general') return 1;
+      if (domB === 'general') return -1;
+      return domA.localeCompare(domB);
+    }
+    return compareAlwaysLoadPriority(a, b, { nowMs });
+  });
+
+  const byDomain = {};
+  const entries = [];
+  for (const row of filteredRows) {
+    const dom = (row.domain || 'general').toLowerCase();
     if (!byDomain[dom]) {
       byDomain[dom] = { count: 0, limit: getAlwaysLoadLimitForDomain(dom), slugs: [] };
     }
@@ -262,7 +326,8 @@ export function queryGitRepoStatus(repoDir, excludeDirs = []) {
 
 /**
  * Returns summary of persistent memory entries grouped by domain.
- * Supports hierarchical recall with 'compact' format (~15 tokens per entry).
+ * Supports hierarchical recall with 'compact' format (~15 tokens per entry)
+ * and deterministic server-side pagination (limit default 50, max 100; offset default 0).
  */
 export function getMemorySummary(workspaceRoot, targetLayer = 'all', filterOptions = {}) {
   let layerArg = targetLayer;
@@ -277,6 +342,22 @@ export function getMemorySummary(workspaceRoot, targetLayer = 'all', filterOptio
   const queryFilter = typeof opts.query === 'string' && opts.query.trim() ? opts.query.trim().toLowerCase() : null;
   const alwaysLoadOnly = Boolean(opts.alwaysLoadOnly || opts.always_load_only);
   const format = opts.format || 'standard';
+
+  let limit = DEFAULT_SUMMARY_LIMIT;
+  if (opts.limit !== undefined && opts.limit !== null) {
+    if (typeof opts.limit !== 'number' || !Number.isInteger(opts.limit) || opts.limit < 1 || opts.limit > MAX_SUMMARY_LIMIT) {
+      throw new Error(`Invalid limit: must be an integer between 1 and ${MAX_SUMMARY_LIMIT}.`);
+    }
+    limit = opts.limit;
+  }
+
+  let offset = 0;
+  if (opts.offset !== undefined && opts.offset !== null) {
+    if (typeof opts.offset !== 'number' || !Number.isInteger(opts.offset) || opts.offset < 0) {
+      throw new Error('Invalid offset: must be a non-negative integer.');
+    }
+    offset = opts.offset;
+  }
 
   const { activeEntries } = scanLayerEntries(workspaceRoot, layerArg);
 
@@ -305,18 +386,58 @@ export function getMemorySummary(workspaceRoot, targetLayer = 'all', filterOptio
     return 'No persistent memory entries matched the specified filter criteria.';
   }
 
-  const domainGroups = new Map();
+  const allDomainGroups = new Map();
   for (const row of filtered) {
+    const dom = row.domain || 'general';
+    if (!allDomainGroups.has(dom)) allDomainGroups.set(dom, []);
+    allDomainGroups.get(dom).push(row);
+  }
+
+  const allSortedDomains = Array.from(allDomainGroups.keys()).sort((a, b) => {
+    if (a === 'general' && b !== 'general') return 1;
+    if (b === 'general' && a !== 'general') return -1;
+    return a.localeCompare(b);
+  });
+
+  const orderedEntries = [];
+  for (const dom of allSortedDomains) {
+    const rows = allDomainGroups.get(dom);
+    rows.sort((a, b) => {
+      const alDiff = (a.alwaysLoad ? 0 : 1) - (b.alwaysLoad ? 0 : 1);
+      if (alDiff !== 0) return alDiff;
+      const precDiff = (LAYER_PRECEDENCE_RANK[b.layerKey] || 0) - (LAYER_PRECEDENCE_RANK[a.layerKey] || 0);
+      if (precDiff !== 0) return precDiff;
+      return String(a.slug || '').localeCompare(String(b.slug || ''));
+    });
+    orderedEntries.push(...rows);
+  }
+
+  const totalMatching = orderedEntries.length;
+  if (offset >= totalMatching) {
+    return `No persistent memory entries at offset ${offset} (${totalMatching} total matching entries).`;
+  }
+
+  const pageRows = orderedEntries.slice(offset, offset + limit);
+  const isPaginated = offset > 0 || (offset + pageRows.length) < totalMatching;
+  const hasMore = (offset + pageRows.length) < totalMatching;
+
+  const domainGroups = new Map();
+  for (const row of pageRows) {
     const dom = row.domain || 'general';
     if (!domainGroups.has(dom)) domainGroups.set(dom, []);
     domainGroups.get(dom).push(row);
   }
 
-  const sortedDomains = Array.from(domainGroups.keys()).sort((a, b) => {
-    if (a === 'general' && b !== 'general') return 1;
-    if (b === 'general' && a !== 'general') return -1;
-    return a.localeCompare(b);
-  });
+  const sortedDomains = allSortedDomains.filter((d) => domainGroups.has(d));
+
+  const paginationFooter = isPaginated
+    ? (
+        `\n\n---\n*Showing ${offset + 1}–${offset + pageRows.length} of ${totalMatching} matching entries (limit=${limit}, offset=${offset}, truncated=${hasMore}).` +
+        (hasMore
+          ? ` Pass \`offset: ${offset + pageRows.length}\` for the next page, or prefer \`search_memories(queries=[...], domains=[...], format="compact")\` / \`domain\` filter to avoid context bloat.*`
+          : '*')
+      )
+    : '';
 
   // Token-Budgeted Hierarchical Recall: 'compact' format
   if (format === 'compact') {
@@ -330,6 +451,7 @@ export function getMemorySummary(workspaceRoot, targetLayer = 'all', filterOptio
       output += '\n';
     }
     output += `*Use \`get_memory_content(slug="...")\` to expand full instructions and code.*`;
+    output += paginationFooter;
     return output.trim();
   }
 
@@ -349,7 +471,7 @@ export function getMemorySummary(workspaceRoot, targetLayer = 'all', filterOptio
     output += '\n';
   }
 
-  return output.trim();
+  return (output.trim() + paginationFooter).trim();
 }
 
 function readLivePluginVersion() {

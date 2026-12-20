@@ -2,6 +2,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { getDatabase } from '../db/connection.js';
 import { normalizeWorkspaceId, stripMdExt } from '../core/storage-paths.js';
+import {
+  MAX_ALWAYS_LOAD_PER_DOMAIN,
+  MAX_ALWAYS_LOAD_GENERAL,
+  DEFAULT_ALWAYS_LOAD_READ_LIMIT,
+  MAX_ALWAYS_LOAD_READ_LIMIT,
+  compareAlwaysLoadPriority
+} from '../core/memory-store.js';
 import { parseYamlFrontmatter, parseInlineArrayOrList } from '../core/yaml-parser.js';
 import { findMarkdownFiles, scanLayerEntries } from './shadow-resolver.js';
 import { tokenizeText, computeCosineSimilarity } from '../embeddings/heuristic-provider.js';
@@ -668,10 +675,20 @@ export async function searchMemoriesHybrid(workspaceRoot, queryText, options = {
   return topResults;
 }
 
+function resolveAlwaysLoadLimit(rawLimit, defaultLimit = DEFAULT_ALWAYS_LOAD_READ_LIMIT) {
+  if (rawLimit === undefined || rawLimit === null) return defaultLimit;
+  if (typeof rawLimit !== 'number' || !Number.isInteger(rawLimit) || rawLimit < 0 || rawLimit > MAX_ALWAYS_LOAD_READ_LIMIT) {
+    throw new Error(`Invalid alwaysLoadLimit: must be an integer between 0 and ${MAX_ALWAYS_LOAD_READ_LIMIT}.`);
+  }
+  return rawLimit;
+}
+
 /**
  * Bounded multi-query & domain always_load retrieval.
  * Fuses multiple orthogonal queries via highest-confidence deduplication,
- * lists active always_load compact cards for requested domains (+ general),
+ * enforces per-domain (20/domain, 10 general) and aggregate always_load read caps
+ * with deterministic priority ranking and round-robin multi-domain fairness,
+ * allows cap-trimmed always_load entries to re-enter ranked matches,
  * applies optional minConfidence floor in [0, 1], and surfaces embedding provenance.
  */
 export async function searchMemoriesBounded(workspaceRoot, options = {}) {
@@ -680,6 +697,7 @@ export async function searchMemoriesBounded(workspaceRoot, options = {}) {
     queries = [],
     domains = [],
     limit,
+    alwaysLoadLimit,
     minConfidence = null,
     mode = 'hybrid',
     format = 'compact',
@@ -688,6 +706,7 @@ export async function searchMemoriesBounded(workspaceRoot, options = {}) {
   } = options || {};
 
   const safeLimit = resolveSearchLimit(limit, 10);
+  const safeAlwaysLoadLimit = resolveAlwaysLoadLimit(alwaysLoadLimit, DEFAULT_ALWAYS_LOAD_READ_LIMIT);
   if (minConfidence !== null && minConfidence !== undefined) {
     if (typeof minConfidence !== 'number' || !Number.isFinite(minConfidence) || minConfidence < 0 || minConfidence > 1) {
       throw new Error('Invalid minConfidence: must be a finite number between 0 and 1.');
@@ -703,37 +722,111 @@ export async function searchMemoriesBounded(workspaceRoot, options = {}) {
     )
   );
   const alwaysLoadDomainSet = new Set(normDomains);
+  const explicitGeneralRequested = normDomains.includes('general');
   if (normDomains.length > 0 && includeGeneralAlwaysLoad) {
     alwaysLoadDomainSet.add('general');
   }
 
   const alwaysLoad = [];
   const alwaysLoadSlugs = new Set();
+  let alwaysLoadTotal = 0;
+
   if (alwaysLoadDomainSet.size > 0) {
     const { activeEntries } = scanLayerEntries(workspaceRoot, 'all');
-    const selected = activeEntries.filter(
-      e => e.alwaysLoad && alwaysLoadDomainSet.has((e.domain || 'general').toLowerCase())
-    );
-    selected.sort((a, b) => {
-      const aGen = a.domain === 'general' ? 1 : 0;
-      const bGen = b.domain === 'general' ? 1 : 0;
-      if (aGen !== bGen) return aGen - bGen;
-      return a.domain.localeCompare(b.domain) || a.slug.localeCompare(b.slug);
-    });
-    for (const row of selected) {
-      const key = row.slug.toLowerCase();
-      if (alwaysLoadSlugs.has(key)) continue;
-      alwaysLoadSlugs.add(key);
-      alwaysLoad.push({
-        slug: row.slug,
-        layer: row.layerKey,
-        teamSlug: row.teamSlug || null,
-        domain: row.domain,
-        type: row.type,
-        alwaysLoad: true,
-        description: row.trigger,
-        related: row.related || []
+    const eligible = [];
+    const seenEligible = new Set();
+    for (const row of activeEntries) {
+      if (!row.alwaysLoad) continue;
+      const dom = (row.domain || 'general').toLowerCase();
+      if (!alwaysLoadDomainSet.has(dom)) continue;
+      const slugKey = String(row.slug || '').toLowerCase();
+      if (!slugKey || seenEligible.has(slugKey)) continue;
+      seenEligible.add(slugKey);
+      eligible.push(row);
+    }
+
+    alwaysLoadTotal = eligible.length;
+
+    if (eligible.length > 0 && safeAlwaysLoadLimit > 0) {
+      const currentWsId = normalizeWorkspaceId(path.resolve(workspaceRoot || process.cwd()));
+      const teleLookup = loadScopedTelemetryMap(workspaceRoot, getDatabase());
+      const nowMs = Date.now();
+      const getEfficacy = (row) => {
+        const entryWsId = row.layerKey === 'workspace' ? currentWsId : 'global';
+        const tEntry = pickTelemetryEntry(teleLookup, entryWsId, row.layerKey, row.teamSlug || '', row.slug);
+        return resolveEfficacyMetadata(tEntry);
+      };
+
+      // Group eligible entries by domain, rank deterministically, and apply per-domain read caps
+      const buckets = new Map();
+      for (const row of eligible) {
+        const dom = (row.domain || 'general').toLowerCase();
+        if (!buckets.has(dom)) buckets.set(dom, []);
+        buckets.get(dom).push(row);
+      }
+
+      for (const [dom, rows] of buckets.entries()) {
+        rows.sort((a, b) => compareAlwaysLoadPriority(a, b, { nowMs, getEfficacy }));
+        const domainCap = dom === 'general' ? MAX_ALWAYS_LOAD_GENERAL : MAX_ALWAYS_LOAD_PER_DOMAIN;
+        if (rows.length > domainCap) {
+          buckets.set(dom, rows.slice(0, domainCap));
+        }
+      }
+
+      // Round-robin fairness across explicitly requested domains first, then remaining slots to 'general'
+      const primaryDomains = normDomains.filter((d) => buckets.has(d) && (d !== 'general' || explicitGeneralRequested));
+      const picked = [];
+      const cursors = new Map(primaryDomains.map((d) => [d, 0]));
+
+      while (picked.length < safeAlwaysLoadLimit) {
+        let progressed = false;
+        for (const dom of primaryDomains) {
+          if (picked.length >= safeAlwaysLoadLimit) break;
+          const queue = buckets.get(dom);
+          const idx = cursors.get(dom);
+          if (idx < queue.length) {
+            picked.push(queue[idx]);
+            cursors.set(dom, idx + 1);
+            progressed = true;
+          }
+        }
+        if (!progressed) break;
+      }
+
+      // Allocate remaining slots (up to general cap) to auto-included 'general' guardrails
+      if (!explicitGeneralRequested && includeGeneralAlwaysLoad && buckets.has('general') && picked.length < safeAlwaysLoadLimit) {
+        const genQueue = buckets.get('general');
+        const remaining = safeAlwaysLoadLimit - picked.length;
+        picked.push(...genQueue.slice(0, Math.min(remaining, MAX_ALWAYS_LOAD_GENERAL)));
+      }
+
+      // Group output cleanly by domain (non-general alphabetical, general last) preserving priority order within each domain
+      picked.sort((a, b) => {
+        const domA = (a.domain || 'general').toLowerCase();
+        const domB = (b.domain || 'general').toLowerCase();
+        if (domA !== domB) {
+          if (domA === 'general') return 1;
+          if (domB === 'general') return -1;
+          return domA.localeCompare(domB);
+        }
+        return compareAlwaysLoadPriority(a, b, { nowMs, getEfficacy });
       });
+
+      for (const row of picked) {
+        const key = row.slug.toLowerCase();
+        if (alwaysLoadSlugs.has(key)) continue;
+        alwaysLoadSlugs.add(key);
+        alwaysLoad.push({
+          slug: row.slug,
+          layer: row.layerKey,
+          teamSlug: row.teamSlug || null,
+          domain: row.domain,
+          type: row.type,
+          alwaysLoad: true,
+          description: row.trigger,
+          related: row.related || []
+        });
+      }
     }
   }
 
@@ -792,6 +885,14 @@ export async function searchMemoriesBounded(workspaceRoot, options = {}) {
 
   return {
     alwaysLoad,
+    alwaysLoadTotal,
+    alwaysLoadTruncated: alwaysLoadTotal > alwaysLoad.length,
+    alwaysLoadLimit: safeAlwaysLoadLimit,
+    alwaysLoadCaps: {
+      perDomain: MAX_ALWAYS_LOAD_PER_DOMAIN,
+      general: MAX_ALWAYS_LOAD_GENERAL,
+      aggregate: safeAlwaysLoadLimit
+    },
     matches,
     totalMatched,
     truncated: totalMatched > safeLimit,
