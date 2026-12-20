@@ -202,6 +202,9 @@ These skills are hidden from the user's slash command palette and run autonomous
   - Automatically re-wires `related: [...]` and `overrides:` references across `Workspace` and `Private` when renaming/merging a slug (or sets `overrides: <team-slug>` in `Private` when expanding a read-only `Team` rule).
 - **`kc-recall` (Domain Filtering & 1-Hop Graph Traversal):**
   - Consults `get_memory_summary` (with optional `domain` and `query` filters) before complex tasks and traverses the 1-hop `Related Memories Available` footer returned by `get_memory_content` with zero mid-task token overhead.
+- **Cross-Platform `Stop` Capture Gate (`bin/stop-capture-gate.js`):**
+  - Runs natively on the `Stop` lifecycle event in both Antigravity (`{"decision":"continue"}`) and Claude Code (`{"decision":"block"}`).
+  - Tracks per-conversation `SessionStart` baselines (Git `HEAD`, dirty-tree fingerprint, memory `mtime`, and structured JSONL tool-step count) to trigger at most one `kc-capture` review pass after substantive committed, uncommitted, or zero-code multi-step work — staying silent on trivial Q&A turns and always requiring explicit human consent before persisting memories. Configure via `KC_STOP_GATE_ENABLED=0` (opt-out) or `KC_STOP_GATE_MIN_TOOL_STEPS` (default `6`).
 
 ---
 

@@ -23,6 +23,14 @@ const path = require('path');
 
 const REPO_ROOT = path.resolve(__dirname, '..');
 const VALID_PLATFORMS = new Set(['antigravity', 'claude-code']);
+const VALID_ANTIGRAVITY_HOOK_EVENTS = new Set([
+  'SessionStart',
+  'PreToolUse',
+  'PostToolUse',
+  'PreInvocation',
+  'PostInvocation',
+  'Stop'
+]);
 
 function extractPluginRootRefs(str) {
   if (typeof str !== 'string') return [];
@@ -97,6 +105,12 @@ function validateCanonicalManifest(pluginId, pluginDir, manifest, options = {}) 
           if (!Array.isArray(h.platforms) || h.platforms.some(p => !VALID_PLATFORMS.has(p))) {
             errors.push(`[${pluginId}] hooks.${event} has invalid platforms: ${JSON.stringify(h.platforms)}`);
           }
+        }
+        const targetsAntigravity = !h.platforms || (Array.isArray(h.platforms) && h.platforms.includes('antigravity'));
+        if (targetsAntigravity && !VALID_ANTIGRAVITY_HOOK_EVENTS.has(event)) {
+          errors.push(
+            `[${pluginId}] hooks.${event} targets Antigravity, but '${event}' is not a supported Antigravity hook event (supported: ${Array.from(VALID_ANTIGRAVITY_HOOK_EVENTS).join(', ')}).`
+          );
         }
         for (const rel of extractPluginRootRefs(h.command)) {
           referencedPaths.add(rel);

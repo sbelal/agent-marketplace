@@ -1,8 +1,8 @@
 {
   "name": "knowledge-capture",
   "displayName": "Knowledge Capture",
-  "version": "3.0.0",
-  "description": "Multi-layered persistent memory system with strict CQS deterministic stdio MCP server, local SQLite FTS5 hybrid search with provenance transparency, Memory Studio, and Git synchronization.",
+  "version": "3.1.0",
+  "description": "Multi-layered persistent memory system with strict CQS deterministic stdio MCP server, cross-platform Stop Capture Gate, local SQLite FTS5 hybrid search with provenance transparency, Memory Studio, and Git synchronization.",
   "author": "Sal Belal",
   "repository": "https://github.com/sbelal/agent-marketplace",
   "mcpServers": {
@@ -29,10 +29,10 @@
         "timeout": 5
       }
     ],
-    "SessionEnd": [
+    "Stop": [
       {
         "type": "command",
-        "command": "node \"${CLAUDE_PLUGIN_ROOT}/bin/session-end.js\"",
+        "command": "node \"${CLAUDE_PLUGIN_ROOT}/bin/stop-capture-gate.js\"",
         "timeout": 10
       }
     ]

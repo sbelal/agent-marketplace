@@ -60,6 +60,17 @@ export {
 } from './core/session-sentinel.js';
 
 export {
+  getCaptureGateDir,
+  resolveConversationKey,
+  readCaptureGateState,
+  countTranscriptToolSteps,
+  recordSessionBaseline,
+  recordStopGatePrompt,
+  pruneStaleCaptureGateStates,
+  evaluateStopCaptureGate
+} from './core/capture-gate.js';
+
+export {
   findMarkdownFiles,
   scanLayerEntries
 } from './retrieval/shadow-resolver.js';

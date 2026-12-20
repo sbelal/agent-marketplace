@@ -24,6 +24,12 @@ import {
   bootstrapRepoMemories,
   mineGitHistoryMemories,
   getWorkspaceSessionSnapshot,
+  recordSessionBaseline,
+  evaluateStopCaptureGate,
+  recordStopGatePrompt,
+  readCaptureGateState,
+  countTranscriptToolSteps,
+  pruneStaleCaptureGateStates,
   atomicWriteFileSync,
   getMemoryContent,
   prepareTeamPromotion,
@@ -5705,6 +5711,153 @@ related: [keep-target-53]
     assert.ok(kcAgentsLen61 < 9500, `knowledge-capture AGENTS.md must stay under 9500 chars (got ${kcAgentsLen61})`);
   }
   console.log('  ✔ Passed: Deterministic MCP contracts, zero-default guards, bounded Zod schemas, and strict CQS verified.\n');
+
+  // ==========================================
+  // TEST 62: Cross-Platform Deterministic Stop Capture Gate (Antigravity + Claude Code)
+  // ==========================================
+  console.log('Test 62: Cross-Platform Deterministic Stop Capture Gate & Antigravity Hook Validation...');
+  {
+    const prevGateStorage62 = process.env.KC_STORAGE_DIR;
+    const gateStorage62 = path.join(tempRoot, 'kc-stop-gate-storage-62');
+    const gateWs62 = path.join(tempRoot, 'kc-stop-gate-ws-62');
+    fs.mkdirSync(gateStorage62, { recursive: true });
+    fs.mkdirSync(path.join(gateWs62, '.agents', 'rules', 'memory'), { recursive: true });
+    process.env.KC_STORAGE_DIR = gateStorage62;
+
+    try {
+      execFileSync('git', ['init', '-b', 'main'], { cwd: gateWs62, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: gateWs62, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: gateWs62, stdio: 'ignore' });
+      fs.writeFileSync(path.join(gateWs62, 'README.md'), '# Repo\n', 'utf8');
+      execFileSync('git', ['add', '.'], { cwd: gateWs62, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'chore: initial commit'], { cwd: gateWs62, stdio: 'ignore' });
+      // Pre-existing dirty file present BEFORE session start
+      fs.writeFileSync(path.join(gateWs62, 'preexisting-dirty.txt'), 'already dirty\n', 'utf8');
+
+      const agPayloadBase62 = {
+        conversationId: 'conv-stop-gate-62',
+        workspacePaths: [gateWs62],
+        terminationReason: 'NO_TOOL_CALL',
+        fullyIdle: true,
+        continuationActive: false
+      };
+
+      // 62.1 SessionStart baseline & trivial Q&A turn in pre-existing dirty repo => ALLOW STOP (zero noise)
+      recordSessionBaseline(gateWs62, agPayloadBase62);
+      const trivialEval62 = evaluateStopCaptureGate(gateWs62, agPayloadBase62);
+      assert.equal(trivialEval62.shouldContinue, false, 'Trivial Q&A turn in pre-existing dirty repo must allow stop');
+      assert.equal(trivialEval62.skipReason, 'no_substantive_signals');
+
+      // 62.2 Committed work (HEAD moved forward, clean working tree!) => TRIGGER ONCE, then debounce
+      fs.unlinkSync(path.join(gateWs62, 'preexisting-dirty.txt'));
+      fs.writeFileSync(path.join(gateWs62, 'feature.js'), 'export const a = 1;\n', 'utf8');
+      execFileSync('git', ['add', '.'], { cwd: gateWs62, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'feat: add deterministic engine'], { cwd: gateWs62, stdio: 'ignore' });
+
+      const stopScript62 = path.resolve('plugins/knowledge-capture/bin/stop-capture-gate.js');
+      const agCommitRun1 = spawnSync(process.execPath, [stopScript62], {
+        input: JSON.stringify(agPayloadBase62),
+        env: { ...process.env, KC_STORAGE_DIR: gateStorage62, WORKSPACE_DIR: gateWs62 },
+        encoding: 'utf8'
+      });
+      assert.equal(agCommitRun1.status, 0, `stop-capture-gate.js failed: ${agCommitRun1.stderr}`);
+      const agCommitJson1 = JSON.parse(agCommitRun1.stdout.trim());
+      assert.equal(agCommitJson1.decision, 'continue', 'Antigravity Stop gate must emit decision="continue" after committed work');
+      assert.ok(agCommitJson1.reason.includes('commits_advanced'), 'Reason must mention commits_advanced signal');
+      assert.ok(agCommitJson1.reason.includes('kc-capture'), 'Reason must instruct host agent to run kc-capture');
+
+      // Immediate second Stop with same milestone => DEBOUNCED (allow)
+      const agCommitRun2 = spawnSync(process.execPath, [stopScript62], {
+        input: JSON.stringify(agPayloadBase62),
+        env: { ...process.env, KC_STORAGE_DIR: gateStorage62, WORKSPACE_DIR: gateWs62 },
+        encoding: 'utf8'
+      });
+      assert.deepEqual(JSON.parse(agCommitRun2.stdout.trim()), { decision: 'allow' }, 'Identical milestone must debounce and allow stop');
+
+      // 62.3 Loop & non-idle guards (Antigravity + Claude Code)
+      assert.equal(evaluateStopCaptureGate(gateWs62, { ...agPayloadBase62, continuationActive: true }).shouldContinue, false);
+      assert.equal(evaluateStopCaptureGate(gateWs62, { ...agPayloadBase62, fullyIdle: false }).shouldContinue, false);
+      assert.equal(evaluateStopCaptureGate(gateWs62, { ...agPayloadBase62, terminationReason: 'ERROR' }).shouldContinue, false);
+      assert.equal(evaluateStopCaptureGate(gateWs62, { session_id: 'cc-loop-62', stop_hook_active: true }).shouldContinue, false);
+
+      // 62.4 Zero-code multi-step investigation (JSONL tool count >= 6, zero git changes) on Claude Code => {"decision":"block"}
+      const transcript62 = path.join(tempRoot, 'kc-stop-transcript-62.jsonl');
+      fs.writeFileSync(transcript62, [
+        JSON.stringify({ type: 'user', message: { role: 'user', content: 'Audit MCP tools' } }),
+        JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name: 'read_file' }, { type: 'tool_use', name: 'read_file' }] } }),
+        JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name: 'run_command' }, { type: 'tool_use', name: 'read_file' }] } }),
+        JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name: 'read_file' }, { type: 'tool_use', name: 'read_file' }] } })
+      ].join('\n') + '\n', 'utf8');
+      assert.equal(countTranscriptToolSteps(transcript62), 6, 'countTranscriptToolSteps must count structured tool_use blocks accurately');
+
+      const ccPayload62 = {
+        session_id: 'cc-zerocode-62',
+        cwd: gateWs62,
+        transcript_path: transcript62,
+        stop_hook_active: false,
+        hook_event_name: 'Stop'
+      };
+      recordSessionBaseline(gateWs62, { session_id: 'cc-zerocode-62', cwd: gateWs62 });
+      const ccRun62 = spawnSync(process.execPath, [stopScript62], {
+        input: JSON.stringify(ccPayload62),
+        env: { ...process.env, KC_STORAGE_DIR: gateStorage62, CLAUDE_CODE: '1', WORKSPACE_DIR: gateWs62 },
+        encoding: 'utf8'
+      });
+      assert.equal(ccRun62.status, 0, `Claude Code stop-capture-gate failed: ${ccRun62.stderr}`);
+      const ccJson62 = JSON.parse(ccRun62.stdout.trim());
+      assert.equal(ccJson62.decision, 'block', 'Claude Code Stop gate must emit decision="block" on zero-code substantive investigation');
+      assert.ok(ccJson62.reason.includes('substantive_investigation'));
+
+      // 62.5 Memory saved after baseline suppresses Stop prompt completely
+      const capturedConv62 = { ...agPayloadBase62, conversationId: 'conv-already-captured-62' };
+      recordSessionBaseline(gateWs62, capturedConv62);
+      // Wait 20ms so memory file mtimeMs is strictly greater than startedAtMs
+      await new Promise((r) => setTimeout(r, 20));
+      fs.writeFileSync(path.join(gateWs62, 'new-edit.js'), 'export const b = 2;\n', 'utf8');
+      saveMemoryEntry(gateWs62, {
+        layer: 'workspace',
+        slug: 'captured-during-turn-62',
+        type: 'convention',
+        domain: 'testing',
+        description: 'When verifying stop-gate capture suppression',
+        body: '# Captured\nSaved during turn.'
+      });
+      const suppressedEval62 = evaluateStopCaptureGate(gateWs62, capturedConv62);
+      assert.equal(suppressedEval62.shouldContinue, false, 'Saving a memory after baseline must suppress Stop gate');
+      assert.equal(suppressedEval62.skipReason, 'memory_already_captured');
+
+      // 62.6 Kill switch via KC_STOP_GATE_ENABLED=0
+      const killRun62 = spawnSync(process.execPath, [stopScript62], {
+        input: JSON.stringify({ ...agPayloadBase62, conversationId: 'conv-kill-62' }),
+        env: { ...process.env, KC_STORAGE_DIR: gateStorage62, WORKSPACE_DIR: gateWs62, KC_STOP_GATE_ENABLED: '0' },
+        encoding: 'utf8'
+      });
+      assert.deepEqual(JSON.parse(killRun62.stdout.trim()), { decision: 'allow' }, 'KC_STOP_GATE_ENABLED=0 must disable Stop gate');
+
+      // 62.7 sync-manifests validator rejects unsupported SessionEnd hook targeting Antigravity
+      const badAgEventErrors62 = validateCanonicalManifest('demo-plugin', mockPluginDir, {
+        name: 'demo-plugin',
+        version: '1.0.0',
+        hooks: {
+          SessionEnd: [
+            { type: 'command', command: 'node "${CLAUDE_PLUGIN_ROOT}/bin/start.js"' }
+          ]
+        }
+      });
+      assert.ok(
+        badAgEventErrors62.some(e => e.includes('SessionEnd') && e.includes('not a supported Antigravity hook event')),
+        'validateCanonicalManifest must reject unsupported SessionEnd hook event targeting Antigravity'
+      );
+
+      // Verify state persisted & pruning helper works cleanly
+      assert.ok(readCaptureGateState('conv-stop-gate-62')?.promptCount >= 1);
+      assert.equal(typeof pruneStaleCaptureGateStates(0), 'number');
+    } finally {
+      if (prevGateStorage62 === undefined) delete process.env.KC_STORAGE_DIR;
+      else process.env.KC_STORAGE_DIR = prevGateStorage62;
+    }
+  }
+  console.log('  ✔ Passed: Cross-platform Stop Capture Gate (Antigravity + Claude Code), loop/debounce guards, suppression, and Antigravity event validation verified.\n');
 
   console.log('============================================================');
   console.log('🎉 ALL TESTS PASSED SUCCESSFULLY!');

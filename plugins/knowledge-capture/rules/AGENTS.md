@@ -43,7 +43,7 @@ related: [<related-slug-1>, <related-slug-2>]
 
 ## 3. End-of-Task Elicitation & Repurposing (`kc-capture`)
 
-Run at task conclusion (including zero-code investigations or user preference corrections):
+Run at task conclusion — including zero-code investigations, user preference corrections, or turns concluding on an external blocker (e.g., auth mismatch, CI wait, user handoff) after substantive work occurred. Backed by the cross-platform deterministic `Stop` Capture Gate (`bin/stop-capture-gate.js`), which prompts once per work milestone while always requiring explicit human approval:
 * **Criteria:** Durable, Actionable, Specific, Novel, Zero-Code Breakthroughs (runtime/tool debugging requiring 0 file edits), or User Preferences/Ways of Working (captured as `preference` or `convention`).
 * **Repurposing & Defragmentation Protocol:**
   1. **Size-Aware Pre-Scan:** If `totalActive <= 50`, invoke `get_memory_summary(layer="all", format="compact")`. If `totalActive > 50`, use `search_memories(queries=[...], domains=[...], format="compact", limit=15)` + `get_memory_summary(domain="<target>", format="compact")`.

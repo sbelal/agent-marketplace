@@ -17,13 +17,13 @@
         ]
       }
     ],
-    "SessionEnd": [
+    "Stop": [
       {
         "matcher": "",
         "hooks": [
           {
             "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/bin/session-end.js\"",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/bin/stop-capture-gate.js\"",
             "timeout": 10
           }
         ]

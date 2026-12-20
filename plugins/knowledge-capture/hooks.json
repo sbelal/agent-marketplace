@@ -7,10 +7,10 @@
         "timeout": 15
       }
     ],
-    "SessionEnd": [
+    "Stop": [
       {
         "type": "command",
-        "command": "node \"./bin/session-end.js\"",
+        "command": "node \"./bin/stop-capture-gate.js\"",
         "timeout": 10
       }
     ]
