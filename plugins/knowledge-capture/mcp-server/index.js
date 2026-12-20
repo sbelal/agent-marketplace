@@ -100,13 +100,15 @@ const TOOL_DEFINITIONS = [
   {
     name: 'get_memory_summary',
     description:
-      'Scans persistent memory markdown files across layers (Workspace, Private, Team), parses YAML frontmatters, and returns Markdown tables grouped by ### Domain: <domain>. Respects precedence hierarchy: Workspace > Private > Team and deterministic overrides shadowing.',
+      'Scans persistent memory markdown files across layers (Workspace, Private, Team), parses YAML frontmatters, and returns Markdown tables or compact index cards grouped by domain. Respects Workspace > Private > Team precedence and deterministic server-side pagination (default limit: 50, max: 100) to prevent context bloat.',
     schema: z.object({
       layer: z.string().optional().describe("Optional filter for memory layer ('all', 'workspace', 'private', 'team', or a specific team repository slug). Defaults to 'all'."),
       domain: z.string().optional().describe("Optional category filter (e.g., 'kubernetes', 'terraform', 'go', 'ci-cd', 'general')."),
       query: z.string().optional().describe('Optional keyword filter matched case-insensitively against slug, domain, type, overrides, related, or trigger description.'),
       alwaysLoadOnly: z.boolean().optional().describe('When true, returns only entries marked with always_load: true.'),
       format: z.enum(['standard', 'compact']).optional().describe("Summary format. 'standard' (default) returns markdown tables, 'compact' returns low-token index cards (~15 tokens/rule) for hierarchical recall."),
+      limit: z.number().int().min(1).max(100).optional().describe('Maximum entries returned per page (integer 1..100, default: 50).'),
+      offset: z.number().int().min(0).optional().describe('Zero-based pagination offset for subsequent pages (integer >= 0, default: 0).'),
       workspaceRoot: workspaceRootField
     }),
     handler: async (args, workspaceRoot) =>
@@ -114,18 +116,22 @@ const TOOL_DEFINITIONS = [
         domain: args.domain,
         query: args.query,
         alwaysLoadOnly: args.alwaysLoadOnly,
-        format: args.format || 'standard'
+        format: args.format || 'standard',
+        limit: args.limit,
+        offset: args.offset
       })
   },
   {
     name: 'search_memories',
     description:
-      'Multi-Vector Hybrid Retrieval combining local SQLite FTS5 BM25 with multi-facet embeddings fused via Reciprocal Rank Fusion (RRF). Surfaces embeddingProvider provenance, raw score components, and verified vs. unverified efficacy status. Strictly CQS side-effect free unless recordRecall is explicitly true.',
+      'Multi-Vector Hybrid Retrieval combining local SQLite FTS5 BM25 with multi-facet embeddings fused via Reciprocal Rank Fusion (RRF). Enforces deterministic per-domain and aggregate always_load read caps with round-robin fairness, surfaces embeddingProvider provenance and verified vs. unverified efficacy status, and stays strictly CQS side-effect free unless recordRecall is explicitly true.',
     schema: z.object({
       query: z.string().optional().describe('Natural language search query (e.g., "how to prevent container oom kills" or "terraform lock timeout").'),
       queries: z.array(z.string()).optional().describe('Optional batch of 2-3 orthogonal aspect queries fused via RRF in a single call.'),
       domains: z.array(z.string()).optional().describe('Optional detected task domains whose always_load: true compact cards (plus general) are listed automatically alongside ranked matches.'),
       limit: z.number().int().min(1).max(50).optional().describe('Maximum number of ranked search matches to return (integer 1..50, default: 10).'),
+      alwaysLoadLimit: z.number().int().min(0).max(50).optional().describe('Aggregate read cap for always_load cards across queried domains (integer 0..50, default: 30; pass 0 to omit always_load cards).'),
+      includeGeneralAlwaysLoad: z.boolean().optional().describe('When true (default), auto-includes up to 10 general always_load guardrails within remaining alwaysLoadLimit slots.'),
       minConfidence: z.number().min(0).max(1).optional().describe('Optional minimum confidence floor strictly in [0.0, 1.0] applied to ranked matches.'),
       mode: z.enum(['hybrid', 'multi_vector', 'lexical']).optional().describe("Search retrieval strategy ('hybrid' via RRF, 'multi_vector' semantic only, or 'lexical' BM25 only). Defaults to 'hybrid'."),
       format: z.enum(['compact', 'full']).optional().describe("Recall format. 'compact' (default) returns indexed metadata and trigger to conserve tokens; 'full' includes full markdown guideline body."),
@@ -136,13 +142,17 @@ const TOOL_DEFINITIONS = [
       const useBounded =
         (Array.isArray(args.queries) && args.queries.length > 0) ||
         (Array.isArray(args.domains) && args.domains.length > 0) ||
-        args.minConfidence !== undefined;
+        args.minConfidence !== undefined ||
+        args.alwaysLoadLimit !== undefined ||
+        args.includeGeneralAlwaysLoad !== undefined;
       if (useBounded) {
         return searchMemoriesBounded(workspaceRoot, {
           query: args.query || '',
           queries: args.queries || [],
           domains: args.domains || [],
           limit: args.limit ?? 10,
+          alwaysLoadLimit: args.alwaysLoadLimit,
+          includeGeneralAlwaysLoad: args.includeGeneralAlwaysLoad,
           minConfidence: args.minConfidence,
           mode: args.mode || 'hybrid',
           format: args.format || 'compact',

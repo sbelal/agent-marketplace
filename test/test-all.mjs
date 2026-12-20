@@ -5977,6 +5977,181 @@ related: [keep-target-53]
   }
   console.log('  ✔ Passed: Cross-platform Stop Capture Gate (Antigravity + Claude Code), loop/debounce guards, suppression, and Antigravity event validation verified.\n');
 
+  // ==========================================
+  // TEST 63: Deterministic Server-Side Read & Token-Budget Caps (get_memory_summary Pagination + search_memories always_load Caps)
+  // ==========================================
+  console.log('Test 63: Deterministic Server-Side Pagination & Aggregate always_load Read Caps...');
+  {
+    const { searchMemoriesBounded } = await import('../plugins/knowledge-capture/mcp-server/sqlite-index.js');
+    const { getAlwaysLoadSummary } = await import('../plugins/knowledge-capture/mcp-server/memory-service.js');
+    const prevStorage63 = process.env.KC_STORAGE_DIR;
+    const storage63 = path.join(tempRoot, 'kc-bounded-caps-storage-63');
+    const ws63 = path.join(tempRoot, 'kc-bounded-caps-ws-63');
+    const wsMem63 = path.join(ws63, '.agents', 'rules', 'memory');
+    const privMem63 = path.join(storage63, 'private');
+    const teamMem63 = path.join(storage63, 'team');
+    fs.mkdirSync(wsMem63, { recursive: true });
+    fs.mkdirSync(privMem63, { recursive: true });
+    fs.mkdirSync(teamMem63, { recursive: true });
+    process.env.KC_STORAGE_DIR = storage63;
+
+    const today63 = new Date().toISOString().slice(0, 10);
+    const writeMd63 = (dir, slug, { domain, type = 'convention', alwaysLoad = false, verified = today63, desc = `Trigger for ${slug}` }) => {
+      const alLine = alwaysLoad ? 'always_load: true\n' : '';
+      fs.writeFileSync(
+        path.join(dir, `${slug}.md`),
+        `---\nname: ${slug}\ntype: ${type}\ndomain: ${domain}\n${alLine}description: ${desc}\nverified: ${verified}\n---\n# ${slug}\n${desc}\n`,
+        'utf8'
+      );
+    };
+
+    try {
+      // 63.1 get_memory_summary server-side pagination (65 entries -> default 50 + page 2 of 15)
+      const wsPage63 = path.join(tempRoot, 'kc-bounded-page-ws-63');
+      const wsPageMem63 = path.join(wsPage63, '.agents', 'rules', 'memory');
+      fs.mkdirSync(wsPageMem63, { recursive: true });
+      for (let i = 1; i <= 20; i++) {
+        writeMd63(wsPageMem63, `alpha-${String(i).padStart(2, '0')}`, { domain: 'alpha' });
+      }
+      for (let i = 1; i <= 45; i++) {
+        writeMd63(wsPageMem63, `beta-${String(i).padStart(2, '0')}`, { domain: 'beta' });
+      }
+
+      const page1Md = getMemorySummary(wsPage63, 'workspace', { format: 'compact' });
+      const page1Slugs = Array.from(page1Md.matchAll(/^- \*\*\[workspace\] ([^*]+)\*\*/gm), m => m[1]);
+      assert.equal(page1Slugs.length, 50, 'Default get_memory_summary must cap output at 50 entries');
+      assert.ok(page1Md.includes('Showing 1–50 of 65 matching entries'), 'Truncated summary must report exact range and total');
+      assert.ok(page1Md.includes('truncated=true') && page1Md.includes('offset: 50') && page1Md.includes('search_memories'));
+
+      const page2Md = getMemorySummary(wsPage63, 'workspace', { format: 'compact', limit: 50, offset: 50 });
+      const page2Slugs = Array.from(page2Md.matchAll(/^- \*\*\[workspace\] ([^*]+)\*\*/gm), m => m[1]);
+      assert.equal(page2Slugs.length, 15, 'Second page must return remaining 15 entries');
+      assert.ok(page2Md.includes('Showing 51–65 of 65 matching entries') && page2Md.includes('truncated=false'));
+      assert.equal(new Set([...page1Slugs, ...page2Slugs]).size, 65, 'Paginated slices must cover all 65 entries with zero duplicates');
+
+      const outOfRangeMd = getMemorySummary(wsPage63, 'workspace', { offset: 100 });
+      assert.ok(outOfRangeMd.includes('No persistent memory entries at offset 100 (65 total matching entries)'));
+
+      // <= 50 filtered results must omit truncation footer (100% backward compatible)
+      const smallAlphaMd = getMemorySummary(wsPage63, 'workspace', { domain: 'alpha', format: 'compact' });
+      assert.equal(smallAlphaMd.includes('truncated='), false, 'Summaries with <= 50 entries must not emit pagination footer');
+
+      assert.throws(() => getMemorySummary(wsPage63, 'workspace', { limit: 0 }), /Invalid limit/);
+      assert.throws(() => getMemorySummary(wsPage63, 'workspace', { limit: 101 }), /Invalid limit/);
+      assert.throws(() => getMemorySummary(wsPage63, 'workspace', { offset: -1 }), /Invalid offset/);
+
+      // 63.2 Per-domain read cap (20/domain) + priority ranking (Workspace > Private > Team, fresh > stale, efficacy)
+      writeMd63(wsMem63, 'z-ws-critical', { domain: 'k8s', alwaysLoad: true, verified: today63 });
+      writeMd63(wsMem63, 'a-ws-stale', { domain: 'k8s', alwaysLoad: true, verified: '2023-01-01' });
+      writeMd63(privMem63, 'z-priv-high-eff', { domain: 'k8s', alwaysLoad: true, verified: today63 });
+      writeMd63(privMem63, 'a-priv-low-eff', { domain: 'k8s', alwaysLoad: true, verified: today63 });
+      for (let i = 1; i <= 20; i++) {
+        writeMd63(teamMem63, `a-team-${String(i).padStart(2, '0')}`, { domain: 'k8s', alwaysLoad: true, verified: today63 });
+      }
+      // Record verified high vs low efficacy on the two Private rules
+      recordMemoryEfficacy('z-priv-high-eff', 'test_pass', { workspaceRoot: ws63, layer: 'private' });
+      recordMemoryEfficacy('z-priv-high-eff', 'test_pass', { workspaceRoot: ws63, layer: 'private' });
+      recordMemoryEfficacy('a-priv-low-eff', 'test_fail', { workspaceRoot: ws63, layer: 'private' });
+      recordMemoryEfficacy('a-priv-low-eff', 'test_fail', { workspaceRoot: ws63, layer: 'private' });
+
+      const k8sRes = await searchMemoriesBounded(ws63, {
+        domains: ['k8s'],
+        includeGeneralAlwaysLoad: false
+      });
+      assert.equal(k8sRes.alwaysLoadTotal, 24, 'Must report total eligible always_load entries before capping');
+      assert.equal(k8sRes.alwaysLoad.length, 20, 'Per-domain read cap must enforce strictly 20 entries for hand-edited domains');
+      assert.equal(k8sRes.alwaysLoadTruncated, true);
+      assert.equal(k8sRes.alwaysLoad[0].slug, 'z-ws-critical', 'Fresh Workspace entry must rank first regardless of alphabetical slug');
+      assert.equal(k8sRes.alwaysLoad[1].slug, 'a-ws-stale', 'Workspace tier must still outrank Private/Team');
+      assert.equal(k8sRes.alwaysLoad[2].slug, 'z-priv-high-eff', 'Verified high-efficacy Private entry must outrank low-efficacy Private entry');
+      assert.equal(k8sRes.alwaysLoad[3].slug, 'a-priv-low-eff', 'Private tier must outrank Team tier');
+      // Verify getAlwaysLoadSummary shares the same priority ordering (used by SessionStart)
+      const k8sSummary63 = getAlwaysLoadSummary(ws63, { domains: ['k8s'] });
+      assert.equal(k8sSummary63.entries[0].slug, 'z-ws-critical', 'getAlwaysLoadSummary must prioritize fresh Workspace entries');
+
+      // 63.3 Multi-domain round-robin fairness + aggregate cap (default 30) + overflow re-entry into ranked matches
+      for (const dom of ['dom-a', 'dom-b', 'dom-c']) {
+        for (let i = 1; i <= 15; i++) {
+          const slug = `${dom}-${String(i).padStart(2, '0')}`;
+          const desc = slug === 'dom-a-15'
+            ? 'When resolving hyperquantum-canary-overflow-99 edge case'
+            : `Standard invariant ${i} for ${dom}`;
+          writeMd63(wsMem63, slug, { domain: dom, alwaysLoad: true, verified: today63, desc });
+        }
+      }
+      for (let i = 1; i <= 8; i++) {
+        writeMd63(wsMem63, `gen-guard-${String(i).padStart(2, '0')}`, { domain: 'general', alwaysLoad: true, verified: today63 });
+      }
+      await syncSqliteIndex(ws63);
+
+      const multiDomRes = await searchMemoriesBounded(ws63, {
+        domains: ['dom-a', 'dom-b', 'dom-c'],
+        queries: ['hyperquantum-canary-overflow-99'],
+        limit: 10,
+        format: 'compact'
+      });
+      assert.equal(multiDomRes.alwaysLoadTotal, 53, 'Total eligible across 3 domains (45) + general (8) must equal 53');
+      assert.equal(multiDomRes.alwaysLoad.length, 30, 'Default aggregate alwaysLoadLimit must cap output at 30');
+      assert.equal(multiDomRes.alwaysLoadTruncated, true);
+      assert.equal(multiDomRes.alwaysLoadLimit, 30);
+      assert.deepEqual(multiDomRes.alwaysLoadCaps, { perDomain: 20, general: 10, aggregate: 30 });
+
+      const countByDom63 = multiDomRes.alwaysLoad.reduce((acc, e) => {
+        acc[e.domain] = (acc[e.domain] || 0) + 1;
+        return acc;
+      }, {});
+      assert.equal(countByDom63['dom-a'], 10, 'Round-robin fairness must allocate 10 slots to dom-a');
+      assert.equal(countByDom63['dom-b'], 10, 'Round-robin fairness must allocate 10 slots to dom-b');
+      assert.equal(countByDom63['dom-c'], 10, 'Round-robin fairness must allocate 10 slots to dom-c');
+
+      // Overflow re-entry: dom-a-15 was trimmed from alwaysLoad, so it MUST remain eligible to surface in ranked matches
+      assert.equal(multiDomRes.alwaysLoad.some(e => e.slug === 'dom-a-15'), false, 'dom-a-15 should be trimmed from alwaysLoad');
+      assert.ok(multiDomRes.matches.some(m => m.slug === 'dom-a-15'), 'Cap-trimmed always_load entry must re-enter ranked matches when relevant');
+
+      // alwaysLoadLimit: 0 skips always_load cards cleanly while returning ranked matches
+      const zeroAlRes = await searchMemoriesBounded(ws63, {
+        domains: ['dom-a', 'dom-b'],
+        queries: ['hyperquantum-canary-overflow-99'],
+        alwaysLoadLimit: 0,
+        limit: 5
+      });
+      assert.equal(zeroAlRes.alwaysLoad.length, 0);
+      assert.equal(zeroAlRes.alwaysLoadTruncated, true);
+      assert.ok(zeroAlRes.matches.some(m => m.slug === 'dom-a-15'));
+
+      // 63.4 MCP stdio JSON-RPC schema bounds verification
+      const kcMcp63 = path.resolve(process.cwd(), 'plugins', 'knowledge-capture', 'mcp-server', 'index.js');
+      const mcpCalls63 = [
+        JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'get_memory_summary', arguments: { limit: 101, workspaceRoot: wsPage63 } } }),
+        JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'get_memory_summary', arguments: { offset: -1, workspaceRoot: wsPage63 } } }),
+        JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'search_memories', arguments: { domains: ['dom-a'], alwaysLoadLimit: 51, workspaceRoot: ws63 } } }),
+        JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'search_memories', arguments: { domains: ['dom-a'], alwaysLoadLimit: -1, workspaceRoot: ws63 } } }),
+        JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'search_memories', arguments: { domains: ['dom-a', 'dom-b', 'dom-c'], query: 'hyperquantum-canary-overflow-99', alwaysLoadLimit: 9, workspaceRoot: ws63 } } })
+      ].join('\n') + '\n';
+
+      const mcpRun63 = spawnSync(process.execPath, [kcMcp63], {
+        input: mcpCalls63,
+        env: { ...process.env, KC_STORAGE_DIR: storage63, KC_EMBEDDING_ENGINE: 'heuristic' },
+        encoding: 'utf8'
+      });
+      assert.equal(mcpRun63.status, 0, `KC MCP stdio run failed: ${mcpRun63.stderr}`);
+      const mcpMsgs63 = mcpRun63.stdout.trim().split('\n').map(l => JSON.parse(l));
+      assert.equal(mcpMsgs63[0].result.isError, true, 'get_memory_summary with limit > 100 must fail Zod validation');
+      assert.equal(mcpMsgs63[1].result.isError, true, 'get_memory_summary with offset < 0 must fail Zod validation');
+      assert.equal(mcpMsgs63[2].result.isError, true, 'search_memories with alwaysLoadLimit > 50 must fail Zod validation');
+      assert.equal(mcpMsgs63[3].result.isError, true, 'search_memories with alwaysLoadLimit < 0 must fail Zod validation');
+
+      const boundedMcpPayload63 = JSON.parse(mcpMsgs63[4].result.content[0].text);
+      assert.equal(boundedMcpPayload63.alwaysLoad.length, 9, 'MCP search_memories must enforce alwaysLoadLimit=9');
+      assert.equal(boundedMcpPayload63.alwaysLoadTruncated, true);
+      assert.ok(boundedMcpPayload63.matches.some(m => m.slug === 'dom-a-15'), 'MCP search_memories must allow overflow re-entry into matches');
+    } finally {
+      if (prevStorage63 === undefined) delete process.env.KC_STORAGE_DIR;
+      else process.env.KC_STORAGE_DIR = prevStorage63;
+    }
+  }
+  console.log('  ✔ Passed: Deterministic get_memory_summary pagination, per-domain & aggregate always_load read caps, round-robin fairness, and overflow re-entry verified.\n');
+
   console.log('============================================================');
   console.log('🎉 ALL TESTS PASSED SUCCESSFULLY!');
   console.log('============================================================\n');

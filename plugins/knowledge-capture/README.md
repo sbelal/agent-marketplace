@@ -200,8 +200,8 @@ These skills are hidden from the user's slash command palette and run autonomous
   - Prioritizes **Full-Envelope Repurposing** (`EXTEND` / `REPURPOSE-SLUG` / `MERGE`) over creating fragmented sibling files or blindly appending body paragraphs—evolving the **slug** (`old-slug -> new-slug`), expanding the **trigger description** (`description:`), and synthesizing the **Markdown body** together.
   - Performs **Co-Triggered Fragmentation Detection** during candidate determination: if 2+ memories from the same `domain` or layer were recalled together during the session (or address tightly coupled facets of one concept in the index), proposes merging them (`MERGE`) into a single unified guide with an expanded trigger description.
   - Automatically re-wires `related: [...]` and `overrides:` references across `Workspace` and `Private` when renaming/merging a slug (or sets `overrides: <team-slug>` in `Private` when expanding a read-only `Team` rule).
-- **`kc-recall` (Domain Filtering & 1-Hop Graph Traversal):**
-  - Consults `get_memory_summary` (with optional `domain` and `query` filters) before complex tasks and traverses the 1-hop `Related Memories Available` footer returned by `get_memory_content` with zero mid-task token overhead.
+- **`kc-recall` (Bounded Domain Filtering & 1-Hop Graph Traversal):**
+  - Consults `get_memory_summary` (server-side paginated at default `50` entries/page, max `100`, via `limit`/`offset`) when `totalActive <= 50`, or `search_memories` (enforcing per-domain `20`/`10` and aggregate `alwaysLoadLimit` default `30`, max `50` read caps with priority ranking and round-robin fairness) at scale, and traverses the 1-hop `Related Memories Available` footer returned by `get_memory_content` with zero mid-task token overhead.
 - **Cross-Platform `Stop` Capture Gate (`bin/stop-capture-gate.js`):**
   - Runs natively on the `Stop` lifecycle event in both Antigravity (`{"decision":"continue"}`) and Claude Code (`{"decision":"block"}`).
   - Completely silent during pure read-only Q&A exploration turns (any number of read/search calls with zero file mutations, zero Git deltas, and zero tool errors).
