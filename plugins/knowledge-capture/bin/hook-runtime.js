@@ -114,6 +114,25 @@ export function emitHookMessage(message, { isAntigravity, stdout = process.stdou
   }
 }
 
+/**
+ * Emits a strict platform-native Stop hook decision JSON payload:
+ * - Antigravity: {"decision":"continue","reason":"..."} or {"decision":"allow"}
+ * - Claude Code: {"decision":"block","reason":"..."} or {}
+ */
+export function emitStopDecision({ shouldContinue = false, reason = '', isAntigravity = true, stdout = process.stdout } = {}) {
+  if (isAntigravity) {
+    const payload = shouldContinue
+      ? { decision: 'continue', ...(reason ? { reason } : {}) }
+      : { decision: 'allow' };
+    stdout.write(JSON.stringify(payload) + '\n');
+  } else {
+    const payload = shouldContinue
+      ? { decision: 'block', ...(reason ? { reason } : {}) }
+      : {};
+    stdout.write(JSON.stringify(payload) + '\n');
+  }
+}
+
 export function flushAndExit(code = 0) {
   let done = false;
   const finish = () => {

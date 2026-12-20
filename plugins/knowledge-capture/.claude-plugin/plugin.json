@@ -1,7 +1,7 @@
 {
   "name": "knowledge-capture",
-  "version": "3.0.0",
-  "description": "Multi-layered persistent memory system with strict CQS deterministic stdio MCP server, local SQLite FTS5 hybrid search with provenance transparency, Memory Studio, and Git synchronization.",
+  "version": "3.1.0",
+  "description": "Multi-layered persistent memory system with strict CQS deterministic stdio MCP server, cross-platform Stop Capture Gate, local SQLite FTS5 hybrid search with provenance transparency, Memory Studio, and Git synchronization.",
   "author": {
     "name": "Sal Belal"
   },

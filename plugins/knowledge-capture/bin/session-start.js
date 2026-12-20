@@ -4,7 +4,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync, execFile } from 'node:child_process';
-import { getLayerStatistics, getAlwaysLoadSummary, SIZE_AWARE_SUMMARY_THRESHOLD } from '../mcp-server/memory-service.js';
+import {
+  getLayerStatistics,
+  getAlwaysLoadSummary,
+  SIZE_AWARE_SUMMARY_THRESHOLD,
+  recordSessionBaseline,
+  pruneStaleCaptureGateStates
+} from '../mcp-server/memory-service.js';
 import { resolveStoragePaths, getHomeDir, getGitExecEnv } from '../mcp-server/core/storage-paths.js';
 import { parsePorcelainZ, filterDirtyEntriesForSubdirs } from '../mcp-server/core/memory-store.js';
 import { findMarkdownFiles } from '../mcp-server/retrieval/shadow-resolver.js';
@@ -316,6 +322,12 @@ async function main(hookState = {}) {
   } else if (settings?.teamRepoUrl) {
     teamSyncStatus = 'Offline / Remote unavailable';
   }
+
+  // Record deterministic per-conversation baseline AFTER startup pulls so Stop Capture Gate measures true post-start deltas
+  try {
+    pruneStaleCaptureGateStates();
+    recordSessionBaseline(workspaceRoot, payload);
+  } catch {}
 
   // Retrieve comprehensive layer statistics using pure query service
   const stats = getLayerStatistics(workspaceRoot);

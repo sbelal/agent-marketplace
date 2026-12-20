@@ -14,9 +14,9 @@
     },
     {
       "name": "knowledge-capture",
-      "description": "Multi-layered persistent memory system with strict CQS deterministic stdio MCP server, local SQLite FTS5 hybrid search with provenance transparency, Memory Studio, and Git synchronization.",
+      "description": "Multi-layered persistent memory system with strict CQS deterministic stdio MCP server, cross-platform Stop Capture Gate, local SQLite FTS5 hybrid search with provenance transparency, Memory Studio, and Git synchronization.",
       "source": "./plugins/knowledge-capture",
-      "version": "3.0.0"
+      "version": "3.1.0"
     },
     {
       "name": "syran-persona",
