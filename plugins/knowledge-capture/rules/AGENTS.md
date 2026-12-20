@@ -43,8 +43,12 @@ related: [<related-slug-1>, <related-slug-2>]
 
 ## 3. End-of-Task Elicitation & Repurposing (`kc-capture`)
 
-Run at task conclusion — including zero-code investigations, user preference corrections, or turns concluding on an external blocker (e.g., auth mismatch, CI wait, user handoff) after substantive work occurred. Backed by the cross-platform deterministic `Stop` Capture Gate (`bin/stop-capture-gate.js`), which prompts once per work milestone while always requiring explicit human approval:
-* **Criteria:** Durable, Actionable, Specific, Novel, Zero-Code Breakthroughs (runtime/tool debugging requiring 0 file edits), or User Preferences/Ways of Working (captured as `preference` or `convention`).
+Backed by the Q&A-silent cross-platform deterministic `Stop` Capture Gate (`bin/stop-capture-gate.js`), which stays completely silent during read-only Q&A exploration turns and enforces a strict 3-tier capture priority while always requiring explicit human consent:
+* **Trigger Priority & Discipline:**
+  - **Tier 1 (Highest — Confirmed Corrections):** When the user provides corrective feedback, the agent revises the work, and the user confirms alignment (`post_work_user_followup`), prioritize capturing the durable lesson or preference. Do not propose capturing prematurely while still awaiting user verification.
+  - **Tier 2 (Targeted — Debugging Recovery):** When a structured tool or command error is resolved cleanly (`error_recovery_detected`), propose capture only if a generalizable root cause or workaround emerged.
+  - **Tier 3 (Lower — Task Discovery):** After committed/uncommitted edits or artifact mutations (`commits_advanced`, `uncommitted_changes`, `artifact_mutated`), apply a strict anti-fatigue bar: propose capture only when non-obvious discovery or process-streamlining insights emerged (including turns ending on an external blocker after substantive work). Skip routine edits with no reusable lesson.
+* **Criteria:** Durable, Actionable, Specific, Novel, Confirmed Corrections, Debugging Breakthroughs, or User Preferences/Ways of Working (`preference` or `convention`).
 * **Repurposing & Defragmentation Protocol:**
   1. **Size-Aware Pre-Scan:** If `totalActive <= 50`, invoke `get_memory_summary(layer="all", format="compact")`. If `totalActive > 50`, use `search_memories(queries=[...], domains=[...], format="compact", limit=15)` + `get_memory_summary(domain="<target>", format="compact")`.
   2. **Full-Envelope Repurposing (`EXTEND` / `REPURPOSE-SLUG`):** Broaden an existing rule instead of fragmenting: evolve slug, expand `description:`, refactor `# Title`/`## Why`/`## How to apply`, refresh `verified`, and optionally propose `always_load: true` for foundational domain invariants (cap: 20/domain, 10 for `general`).

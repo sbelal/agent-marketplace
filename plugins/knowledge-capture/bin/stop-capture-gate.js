@@ -2,7 +2,8 @@
 
 import {
   evaluateStopCaptureGate,
-  recordStopGatePrompt
+  recordStopGatePrompt,
+  clearCaptureGateFollowup
 } from '../mcp-server/memory-service.js';
 import {
   getStdinPayload,
@@ -16,8 +17,9 @@ import {
  * Cross-Platform Deterministic Stop Capture Gate for Knowledge Capture.
  *
  * Runs on the Stop lifecycle event (supported natively by both Antigravity and Claude Code).
- * Checks strictly deterministic work signals (HEAD advancement, new uncommitted changes,
- * structured transcript tool-step count, and recent memory writes) with loop and debounce guards.
+ * Strictly silent on read-only Q&A exploration turns. Checks deterministic Tier 1/2/3 signals
+ * (post-work user confirmation follow-up, structured tool-error recovery, Git HEAD/dirty deltas,
+ * and file-mutating tool calls) with loop, debounce, and already-captured suppression guards.
  * Never fabricates memory candidates or writes memory files without explicit user approval.
  */
 
@@ -33,6 +35,9 @@ async function main(state) {
 
   const evaluation = evaluateStopCaptureGate(workspaceRoot, payload);
   if (!evaluation.shouldContinue) {
+    if (evaluation.clearFollowup) {
+      clearCaptureGateFollowup(evaluation.conversationKey);
+    }
     emitStopDecision({ shouldContinue: false, isAntigravity });
     return;
   }

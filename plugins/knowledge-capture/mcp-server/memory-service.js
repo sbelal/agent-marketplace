@@ -63,9 +63,10 @@ export {
   getCaptureGateDir,
   resolveConversationKey,
   readCaptureGateState,
-  countTranscriptToolSteps,
+  inspectTranscriptSignals,
   recordSessionBaseline,
   recordStopGatePrompt,
+  clearCaptureGateFollowup,
   pruneStaleCaptureGateStates,
   evaluateStopCaptureGate
 } from './core/capture-gate.js';

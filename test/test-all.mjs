@@ -27,8 +27,9 @@ import {
   recordSessionBaseline,
   evaluateStopCaptureGate,
   recordStopGatePrompt,
+  clearCaptureGateFollowup,
   readCaptureGateState,
-  countTranscriptToolSteps,
+  inspectTranscriptSignals,
   pruneStaleCaptureGateStates,
   atomicWriteFileSync,
   getMemoryContent,
@@ -5737,24 +5738,50 @@ related: [keep-target-53]
       const agPayloadBase62 = {
         conversationId: 'conv-stop-gate-62',
         workspacePaths: [gateWs62],
+        lastUserInput: 'Explain how the module works',
         terminationReason: 'NO_TOOL_CALL',
         fullyIdle: true,
         continuationActive: false
       };
 
-      // 62.1 SessionStart baseline & trivial Q&A turn in pre-existing dirty repo => ALLOW STOP (zero noise)
-      recordSessionBaseline(gateWs62, agPayloadBase62);
-      const trivialEval62 = evaluateStopCaptureGate(gateWs62, agPayloadBase62);
-      assert.equal(trivialEval62.shouldContinue, false, 'Trivial Q&A turn in pre-existing dirty repo must allow stop');
-      assert.equal(trivialEval62.skipReason, 'no_substantive_signals');
+      const stopScript62 = path.resolve('plugins/knowledge-capture/bin/stop-capture-gate.js');
 
-      // 62.2 Committed work (HEAD moved forward, clean working tree!) => TRIGGER ONCE, then debounce
+      // 62.1 Pure Q&A session (10 read-only calls inside pre-existing dirty repo) => 100% SILENT
+      const qaTranscript62 = path.join(tempRoot, 'kc-stop-qa-62.jsonl');
+      fs.writeFileSync(qaTranscript62, [
+        JSON.stringify({ type: 'user', message: { role: 'user', content: 'Explain how module works' } }),
+        JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [
+          { type: 'tool_use', name: 'read_file' }, { type: 'tool_use', name: 'grep_search' },
+          { type: 'tool_use', name: 'find_by_name' }, { type: 'tool_use', name: 'list_dir' },
+          { type: 'tool_use', name: 'read_file' }, { type: 'tool_use', name: 'Read' }
+        ] } }),
+        JSON.stringify({ type: 'CORTEX_STEP_TYPE_VIEW_FILE', toolCall: { name: 'read_file' } }),
+        JSON.stringify({ type: 'CORTEX_STEP_TYPE_GREP_SEARCH', toolCall: { name: 'grep_search' } }),
+        JSON.stringify({ type: 'CORTEX_STEP_TYPE_FIND', toolCall: { name: 'find_by_name' } }),
+        JSON.stringify({ type: 'CORTEX_STEP_TYPE_SEARCH_WEB', toolCall: { name: 'search_web' } })
+      ].join('\n') + '\n', 'utf8');
+      const qaSignals62 = inspectTranscriptSignals(qaTranscript62);
+      assert.equal(qaSignals62.mutatingToolCount, 0, 'Read-only Q&A calls must yield mutatingToolCount === 0');
+      assert.equal(qaSignals62.toolErrorCount, 0, 'Clean Q&A calls must yield toolErrorCount === 0');
+      assert.ok(qaSignals62.sizeBytes > 0);
+
+      recordSessionBaseline(gateWs62, agPayloadBase62);
+      const trivialEval62 = evaluateStopCaptureGate(gateWs62, { ...agPayloadBase62, transcriptPath: qaTranscript62 });
+      assert.equal(trivialEval62.shouldContinue, false, 'Pure Q&A turn with 10 read-only calls in pre-existing dirty repo must stay silent');
+      assert.equal(trivialEval62.skipReason, 'no_substantive_signals');
+      const qaCliRun62 = spawnSync(process.execPath, [stopScript62], {
+        input: JSON.stringify({ ...agPayloadBase62, transcriptPath: qaTranscript62 }),
+        env: { ...process.env, KC_STORAGE_DIR: gateStorage62, WORKSPACE_DIR: gateWs62 },
+        encoding: 'utf8'
+      });
+      assert.deepEqual(JSON.parse(qaCliRun62.stdout.trim()), { decision: 'allow' }, 'CLI Stop hook must allow pure Q&A turn silently');
+
+      // 62.2 Tier 3 Committed work (HEAD moved forward, clean working tree) => TRIGGER ONCE, then debounce
       fs.unlinkSync(path.join(gateWs62, 'preexisting-dirty.txt'));
       fs.writeFileSync(path.join(gateWs62, 'feature.js'), 'export const a = 1;\n', 'utf8');
       execFileSync('git', ['add', '.'], { cwd: gateWs62, stdio: 'ignore' });
       execFileSync('git', ['commit', '-m', 'feat: add deterministic engine'], { cwd: gateWs62, stdio: 'ignore' });
 
-      const stopScript62 = path.resolve('plugins/knowledge-capture/bin/stop-capture-gate.js');
       const agCommitRun1 = spawnSync(process.execPath, [stopScript62], {
         input: JSON.stringify(agPayloadBase62),
         env: { ...process.env, KC_STORAGE_DIR: gateStorage62, WORKSPACE_DIR: gateWs62 },
@@ -5764,40 +5791,96 @@ related: [keep-target-53]
       const agCommitJson1 = JSON.parse(agCommitRun1.stdout.trim());
       assert.equal(agCommitJson1.decision, 'continue', 'Antigravity Stop gate must emit decision="continue" after committed work');
       assert.ok(agCommitJson1.reason.includes('commits_advanced'), 'Reason must mention commits_advanced signal');
-      assert.ok(agCommitJson1.reason.includes('kc-capture'), 'Reason must instruct host agent to run kc-capture');
+      assert.ok(agCommitJson1.reason.includes('Tier 3'), 'Reason must indicate Tier 3 anti-fatigue bar');
 
-      // Immediate second Stop with same milestone => DEBOUNCED (allow)
+      // Immediate second Stop with identical payload (no new user input / no transcript growth) => DEBOUNCED
       const agCommitRun2 = spawnSync(process.execPath, [stopScript62], {
         input: JSON.stringify(agPayloadBase62),
         env: { ...process.env, KC_STORAGE_DIR: gateStorage62, WORKSPACE_DIR: gateWs62 },
         encoding: 'utf8'
       });
-      assert.deepEqual(JSON.parse(agCommitRun2.stdout.trim()), { decision: 'allow' }, 'Identical milestone must debounce and allow stop');
+      assert.deepEqual(JSON.parse(agCommitRun2.stdout.trim()), { decision: 'allow' }, 'Identical milestone without new user turn must debounce');
 
-      // 62.3 Loop & non-idle guards (Antigravity + Claude Code)
+      // 62.3 Full 4-Turn Tier 1 Correction-and-Confirmation Loop:
+      // Implement -> User Corrects & Agent Revises Same File -> User Confirms Alignment (Tier 1) -> Next Turn Silent
+      const tier1ConvId = 'conv-tier1-loop-62';
+      const tier1Base = { ...agPayloadBase62, conversationId: tier1ConvId };
+      recordSessionBaseline(gateWs62, tier1Base);
+
+      // Turn 1: Initial implementation
+      fs.writeFileSync(path.join(gateWs62, 'app.js'), 'export const mode = "v1";\n', 'utf8');
+      const t1Run = spawnSync(process.execPath, [stopScript62], {
+        input: JSON.stringify({ ...tier1Base, lastUserInput: 'Implement mode setting' }),
+        env: { ...process.env, KC_STORAGE_DIR: gateStorage62, WORKSPACE_DIR: gateWs62 },
+        encoding: 'utf8'
+      });
+      const t1Json = JSON.parse(t1Run.stdout.trim());
+      assert.equal(t1Json.decision, 'continue', 'Turn 1 implementation must trigger Tier 3 gate');
+      assert.ok(t1Json.reason.includes('uncommitted_changes'));
+      assert.equal(readCaptureGateState(tier1ConvId)?.awaitingFollowupCheck, true, 'Turn 1 must arm awaitingFollowupCheck');
+
+      // Turn 2: User corrects, agent revises the EXACT SAME file (same byte length!)
+      fs.writeFileSync(path.join(gateWs62, 'app.js'), 'export const mode = "v2";\n', 'utf8');
+      const t2Run = spawnSync(process.execPath, [stopScript62], {
+        input: JSON.stringify({ ...tier1Base, lastUserInput: 'No, change mode to v2 instead' }),
+        env: { ...process.env, KC_STORAGE_DIR: gateStorage62, WORKSPACE_DIR: gateWs62 },
+        encoding: 'utf8'
+      });
+      const t2Json = JSON.parse(t2Run.stdout.trim());
+      assert.equal(t2Json.decision, 'continue', 'Turn 2 revision to same file must advance dirtyFingerprint and re-arm follow-up');
+      assert.ok(t2Json.reason.includes('uncommitted_changes'));
+      assert.equal(readCaptureGateState(tier1ConvId)?.awaitingFollowupCheck, true, 'Turn 2 revision must keep awaitingFollowupCheck armed');
+
+      // Turn 3: User confirms alignment with ZERO new file edits => Tier 1 post_work_user_followup fires ONCE
+      const t3Run = spawnSync(process.execPath, [stopScript62], {
+        input: JSON.stringify({ ...tier1Base, lastUserInput: 'Yes, that aligns with what I wanted' }),
+        env: { ...process.env, KC_STORAGE_DIR: gateStorage62, WORKSPACE_DIR: gateWs62 },
+        encoding: 'utf8'
+      });
+      const t3Json = JSON.parse(t3Run.stdout.trim());
+      assert.equal(t3Json.decision, 'continue', 'Turn 3 confirmation must trigger Tier 1 post_work_user_followup');
+      assert.ok(t3Json.reason.includes('Tier 1'), 'Turn 3 must emit Tier 1 Confirmation Gate');
+      assert.ok(t3Json.reason.includes('post_work_user_followup'));
+      assert.equal(readCaptureGateState(tier1ConvId)?.awaitingFollowupCheck, false, 'Tier 1 firing must immediately disarm awaitingFollowupCheck');
+      assert.equal(readCaptureGateState(tier1ConvId)?.followupCountForMilestone, 1);
+
+      // Turn 4: User shifts to unrelated Q&A with ZERO new edits => SILENT (zero re-trigger)
+      const t4Run = spawnSync(process.execPath, [stopScript62], {
+        input: JSON.stringify({ ...tier1Base, lastUserInput: 'Great, now explain another file' }),
+        env: { ...process.env, KC_STORAGE_DIR: gateStorage62, WORKSPACE_DIR: gateWs62 },
+        encoding: 'utf8'
+      });
+      assert.deepEqual(JSON.parse(t4Run.stdout.trim()), { decision: 'allow' }, 'Turn 4 after disarmed follow-up must allow stop cleanly');
+
+      // Clean up app.js before subsequent sub-tests
+      fs.unlinkSync(path.join(gateWs62, 'app.js'));
+
+      // 62.4 Loop & non-idle guards (Antigravity + Claude Code)
       assert.equal(evaluateStopCaptureGate(gateWs62, { ...agPayloadBase62, continuationActive: true }).shouldContinue, false);
       assert.equal(evaluateStopCaptureGate(gateWs62, { ...agPayloadBase62, fullyIdle: false }).shouldContinue, false);
       assert.equal(evaluateStopCaptureGate(gateWs62, { ...agPayloadBase62, terminationReason: 'ERROR' }).shouldContinue, false);
       assert.equal(evaluateStopCaptureGate(gateWs62, { session_id: 'cc-loop-62', stop_hook_active: true }).shouldContinue, false);
 
-      // 62.4 Zero-code multi-step investigation (JSONL tool count >= 6, zero git changes) on Claude Code => {"decision":"block"}
-      const transcript62 = path.join(tempRoot, 'kc-stop-transcript-62.jsonl');
-      fs.writeFileSync(transcript62, [
-        JSON.stringify({ type: 'user', message: { role: 'user', content: 'Audit MCP tools' } }),
-        JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name: 'read_file' }, { type: 'tool_use', name: 'read_file' }] } }),
-        JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name: 'run_command' }, { type: 'tool_use', name: 'read_file' }] } }),
-        JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name: 'read_file' }, { type: 'tool_use', name: 'read_file' }] } })
+      // 62.5 Tier 2 Zero-code debugging recovery (structured tool errors, zero git changes) on Claude Code => {"decision":"block"}
+      const errTranscript62 = path.join(tempRoot, 'kc-stop-error-62.jsonl');
+      fs.writeFileSync(errTranscript62, [
+        JSON.stringify({ type: 'user', message: { role: 'user', content: 'Debug auth failure' } }),
+        JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name: 'run_command' }] } }),
+        JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', is_error: true, content: '403 Forbidden' }] } }),
+        JSON.stringify({ type: 'CORTEX_STEP_TYPE_RUN_COMMAND', exitCode: 1 })
       ].join('\n') + '\n', 'utf8');
-      assert.equal(countTranscriptToolSteps(transcript62), 6, 'countTranscriptToolSteps must count structured tool_use blocks accurately');
+      const errSignals62 = inspectTranscriptSignals(errTranscript62);
+      assert.equal(errSignals62.mutatingToolCount, 0);
+      assert.equal(errSignals62.toolErrorCount, 2, 'inspectTranscriptSignals must count structured tool errors accurately');
 
       const ccPayload62 = {
-        session_id: 'cc-zerocode-62',
+        session_id: 'cc-err-recovery-62',
         cwd: gateWs62,
-        transcript_path: transcript62,
+        transcript_path: errTranscript62,
         stop_hook_active: false,
         hook_event_name: 'Stop'
       };
-      recordSessionBaseline(gateWs62, { session_id: 'cc-zerocode-62', cwd: gateWs62 });
+      recordSessionBaseline(gateWs62, { session_id: 'cc-err-recovery-62', cwd: gateWs62 });
       const ccRun62 = spawnSync(process.execPath, [stopScript62], {
         input: JSON.stringify(ccPayload62),
         env: { ...process.env, KC_STORAGE_DIR: gateStorage62, CLAUDE_CODE: '1', WORKSPACE_DIR: gateWs62 },
@@ -5805,15 +5888,40 @@ related: [keep-target-53]
       });
       assert.equal(ccRun62.status, 0, `Claude Code stop-capture-gate failed: ${ccRun62.stderr}`);
       const ccJson62 = JSON.parse(ccRun62.stdout.trim());
-      assert.equal(ccJson62.decision, 'block', 'Claude Code Stop gate must emit decision="block" on zero-code substantive investigation');
-      assert.ok(ccJson62.reason.includes('substantive_investigation'));
+      assert.equal(ccJson62.decision, 'block', 'Claude Code Stop gate must emit decision="block" on Tier 2 debugging recovery');
+      assert.ok(ccJson62.reason.includes('error_recovery_detected'));
+      assert.ok(ccJson62.reason.includes('Tier 2'));
 
-      // 62.5 Memory saved after baseline suppresses Stop prompt completely
-      const capturedConv62 = { ...agPayloadBase62, conversationId: 'conv-already-captured-62' };
+      // 62.6 Artifact/plan mutation outside Git repo (artifact_mutated via file-mutating tool calls)
+      const mutTranscript62 = path.join(tempRoot, 'kc-stop-artifact-62.jsonl');
+      fs.writeFileSync(mutTranscript62, [
+        JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name: 'write_file' }] } }),
+        JSON.stringify({ type: 'CORTEX_STEP_TYPE_EDIT_FILE', toolCall: { name: 'edit_file' } })
+      ].join('\n') + '\n', 'utf8');
+      assert.equal(inspectTranscriptSignals(mutTranscript62).mutatingToolCount, 2);
+      const artifactConv62 = { ...agPayloadBase62, conversationId: 'conv-artifact-62', transcriptPath: mutTranscript62 };
+      recordSessionBaseline(gateWs62, { ...agPayloadBase62, conversationId: 'conv-artifact-62' });
+      const artifactEval62 = evaluateStopCaptureGate(gateWs62, artifactConv62);
+      assert.equal(artifactEval62.shouldContinue, true, 'File-mutating tool calls must trigger artifact_mutated');
+      assert.equal(artifactEval62.priorityTier, 'tier3_task_discovery');
+      assert.ok(artifactEval62.signals.includes('artifact_mutated'));
+      assert.equal(artifactEval62.nextAwaitingFollowup, true);
+
+      // 62.7 Memory saved after baseline suppresses Stop prompt AND clears armed follow-up
+      const capturedConv62 = { ...agPayloadBase62, conversationId: 'conv-already-captured-62', lastUserInput: 'Edit file' };
       recordSessionBaseline(gateWs62, capturedConv62);
-      // Wait 20ms so memory file mtimeMs is strictly greater than startedAtMs
-      await new Promise((r) => setTimeout(r, 20));
       fs.writeFileSync(path.join(gateWs62, 'new-edit.js'), 'export const b = 2;\n', 'utf8');
+      // Arm follow-up via Turn 1 CLI run
+      const capArmRun = spawnSync(process.execPath, [stopScript62], {
+        input: JSON.stringify(capturedConv62),
+        env: { ...process.env, KC_STORAGE_DIR: gateStorage62, WORKSPACE_DIR: gateWs62 },
+        encoding: 'utf8'
+      });
+      assert.equal(JSON.parse(capArmRun.stdout.trim()).decision, 'continue');
+      assert.equal(readCaptureGateState('conv-already-captured-62')?.awaitingFollowupCheck, true);
+
+      // Wait 25ms so memory file mtimeMs is strictly greater than lastPromptedAtMs
+      await new Promise((r) => setTimeout(r, 25));
       saveMemoryEntry(gateWs62, {
         layer: 'workspace',
         slug: 'captured-during-turn-62',
@@ -5822,11 +5930,19 @@ related: [keep-target-53]
         description: 'When verifying stop-gate capture suppression',
         body: '# Captured\nSaved during turn.'
       });
-      const suppressedEval62 = evaluateStopCaptureGate(gateWs62, capturedConv62);
+      const suppressedEval62 = evaluateStopCaptureGate(gateWs62, { ...capturedConv62, lastUserInput: 'Approved, save it' });
       assert.equal(suppressedEval62.shouldContinue, false, 'Saving a memory after baseline must suppress Stop gate');
       assert.equal(suppressedEval62.skipReason, 'memory_already_captured');
+      assert.equal(suppressedEval62.clearFollowup, true, 'memory_already_captured must request clearing awaitingFollowupCheck');
+      const capFollowupCli = spawnSync(process.execPath, [stopScript62], {
+        input: JSON.stringify({ ...capturedConv62, lastUserInput: 'Approved, save it' }),
+        env: { ...process.env, KC_STORAGE_DIR: gateStorage62, WORKSPACE_DIR: gateWs62 },
+        encoding: 'utf8'
+      });
+      assert.deepEqual(JSON.parse(capFollowupCli.stdout.trim()), { decision: 'allow' });
+      assert.equal(readCaptureGateState('conv-already-captured-62')?.awaitingFollowupCheck, false, 'CLI must clear awaitingFollowupCheck once memory is captured');
 
-      // 62.6 Kill switch via KC_STOP_GATE_ENABLED=0
+      // 62.8 Kill switch via KC_STOP_GATE_ENABLED=0
       const killRun62 = spawnSync(process.execPath, [stopScript62], {
         input: JSON.stringify({ ...agPayloadBase62, conversationId: 'conv-kill-62' }),
         env: { ...process.env, KC_STORAGE_DIR: gateStorage62, WORKSPACE_DIR: gateWs62, KC_STOP_GATE_ENABLED: '0' },
@@ -5834,7 +5950,7 @@ related: [keep-target-53]
       });
       assert.deepEqual(JSON.parse(killRun62.stdout.trim()), { decision: 'allow' }, 'KC_STOP_GATE_ENABLED=0 must disable Stop gate');
 
-      // 62.7 sync-manifests validator rejects unsupported SessionEnd hook targeting Antigravity
+      // 62.9 sync-manifests validator rejects unsupported SessionEnd hook targeting Antigravity
       const badAgEventErrors62 = validateCanonicalManifest('demo-plugin', mockPluginDir, {
         name: 'demo-plugin',
         version: '1.0.0',
@@ -5849,8 +5965,10 @@ related: [keep-target-53]
         'validateCanonicalManifest must reject unsupported SessionEnd hook event targeting Antigravity'
       );
 
-      // Verify state persisted & pruning helper works cleanly
+      // Verify state persisted, explicit clearCaptureGateFollowup works, & pruning helper works cleanly
       assert.ok(readCaptureGateState('conv-stop-gate-62')?.promptCount >= 1);
+      clearCaptureGateFollowup('conv-stop-gate-62');
+      assert.equal(readCaptureGateState('conv-stop-gate-62')?.awaitingFollowupCheck, false);
       assert.equal(typeof pruneStaleCaptureGateStates(0), 'number');
     } finally {
       if (prevGateStorage62 === undefined) delete process.env.KC_STORAGE_DIR;

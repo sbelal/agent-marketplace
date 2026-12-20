@@ -220,7 +220,10 @@ function syncFile(targetPath, expectedContent, { checkMode = false, repoRoot = R
     currentContent = fs.readFileSync(targetPath, 'utf8');
   }
 
-  if (currentContent !== expectedContent) {
+  const normalizedCurrent = currentContent.replace(/\r\n/g, '\n');
+  const normalizedExpected = expectedContent.replace(/\r\n/g, '\n');
+
+  if (normalizedCurrent !== normalizedExpected) {
     if (checkMode) {
       console.warn(`[DRIFT] ${path.relative(repoRoot, targetPath)} is out of sync.`);
       return 1;
