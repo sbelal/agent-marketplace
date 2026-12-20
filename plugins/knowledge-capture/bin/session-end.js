@@ -15,7 +15,7 @@ import {
  * Pure deterministic sentinel triggered on session exit or compaction to:
  * 1. Inspect uncommitted workspace files via git status
  * 2. Count recent memory writes within the session window
- * 3. Emit a concise reminder to run /kc-elicit when code changed without new memory captures
+ * 3. Emit a concise reminder to run /kc-capture when code changed without new memory captures
  */
 
 async function main(state) {
@@ -43,7 +43,7 @@ async function main(state) {
   report += `> You have **${modifiedCount} uncommitted or modified file(s)** (${topFiles}${more}), and zero new memory entries were recorded in the last 3 hours.\n`;
   report += `>\n`;
   report += `> Before closing this session or compacting context, consider capturing durable lessons:\n`;
-  report += `> - Run \`/kc-elicit\` to review your working-tree diffs and session insights directly.\n`;
+  report += `> - Run \`/kc-capture\` to review your working-tree diffs and session insights directly.\n`;
   report += `> - Persist approved workspace conventions (\`workspace\`) or personal gotchas/preferences (\`private\`) via \`save_memory_entry\`.\n`;
 
   emitHookMessage(report, { isAntigravity });

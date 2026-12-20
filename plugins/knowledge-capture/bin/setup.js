@@ -472,8 +472,7 @@ async function runInteractiveWizard() {
   console.log('Commands to remember:');
   console.log('  • \x1b[36m/kc-status\x1b[0m   - Inspect memory layers, entry counts, and Git sync health');
   console.log('  • \x1b[36m/kc-commit\x1b[0m   - Review and push private memory updates to your remote');
-  console.log('  • \x1b[36m/kc-recall\x1b[0m   - Consult persistent memory before complex tasks');
-  console.log('  • \x1b[36m/kc-elicit\x1b[0m   - Elicit and record reusable learnings at the end of a session\n');
+  console.log('  • \x1b[36m/kc-capture\x1b[0m  - Capture and elicit reusable learnings at the end of a task or session\n');
 }
 
 function runSetupCli() {

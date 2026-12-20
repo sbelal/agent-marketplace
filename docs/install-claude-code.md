@@ -101,11 +101,12 @@ claude plugin marketplace remove agent-marketplace
 ### Knowledge Capture (`knowledge-capture`)
 - `/knowledge-capture:kc-status`: Inspects memory counts, layer health, uncommitted entries, and Git sync status.
 - `/knowledge-capture:kc-init`: Configures personal and team storage repositories.
+- `/knowledge-capture:kc-capture`: Captures and elicits durable session learnings (auditing uncommitted diffs when invoked manually or when edits exist) with Full-Envelope Repurposing.
 - `/knowledge-capture:kc-commit`: Stages and commits private memory entries.
 - `/knowledge-capture:kc-promote`: Promotes a private memory candidate to the team Git branch.
 - `/knowledge-capture:kc-consolidate`: Deduplicates overlapping entries and optimizes guidelines.
 - `/knowledge-capture:kc-pull`: Synchronizes upstream team memories.
-*Background capabilities (`kc-capture` and `kc-recall`) operate automatically via hook triggers and the MCP server.*
+*Automatic lifecycle triggers: `kc-capture` also runs autonomously via the `Stop` Capture Gate, while `kc-recall` (`user-invocable: false`) operates in the background via the MCP server.*
 
 ### Syran: The Logic Officer (`syran-persona`)
 - **Automatic Persona Injection:** The plugin's `SessionStart` hook (`hooks/hooks.json`) automatically injects the Syran persona directives into starting context upon launch.
