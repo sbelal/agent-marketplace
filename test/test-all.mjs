@@ -23,7 +23,7 @@ import {
   cleanDanglingReferences,
   bootstrapRepoMemories,
   mineGitHistoryMemories,
-  autoElicitSessionKnowledge,
+  getWorkspaceSessionSnapshot,
   atomicWriteFileSync,
   getMemoryContent,
   prepareTeamPromotion,
@@ -60,7 +60,6 @@ import {
   generateMultiVector,
   computeMultiVectorSimilarity,
   detectContradictionsAndDrift,
-  proactiveMemoryProbe,
   recordMemoryEfficacy,
   getMemoryGraphNeighbors,
   getMemorySpanningTree,
@@ -77,8 +76,7 @@ import {
 import { createLayerProvider } from '../plugins/knowledge-capture/mcp-server/core/layer-provider.js';
 
 import {
-  consultLogic,
-  analyzeLogicalFallacies,
+  getServerStatus,
   evaluateProbability,
   evaluateArchitecturalTradeoffs
 } from '../plugins/syran-persona/mcp-server/logic-service.js';
@@ -122,22 +120,24 @@ Never delete namespaces directly in production without cluster-admin verificatio
   assert.deepEqual(parsed.frontmatter.related, ['k8s-pod-governance']);
   assert.equal(parsed.frontmatter.applies_to, undefined, 'applies_to must not exist in clean schema');
 
-  // Test Proactive Recall Probe on temp workspace
+  // Test Hybrid Recall with Provenance on temp workspace
   const wsDir = path.join(tempRoot, 'ws1', '.agents', 'rules', 'memory');
   fs.mkdirSync(wsDir, { recursive: true });
   fs.writeFileSync(path.join(wsDir, 'k8s-delete-guard.md'), testYaml, 'utf8');
 
   await syncSqliteIndex(path.join(tempRoot, 'ws1'));
 
-  const probeResult = await proactiveMemoryProbe(
+  const recallMatches = await searchMemoriesHybrid(
     path.join(tempRoot, 'ws1'),
     'I want to delete production namespace',
-    { threshold: 0.20 }
+    { limit: 3 }
   );
-  assert.ok(probeResult.triggered, 'Proactive probe should trigger on matching prompt');
-  assert.ok(probeResult.matches.some(m => m.slug === 'k8s-delete-guard'), 'Probe must match k8s-delete-guard');
-  assert.ok(probeResult.advisoryMessage.includes('Proactive Knowledge Advisory'), 'Advisory banner must be generated');
-  console.log('  ✔ Passed: YAML parser validates clean schema and Proactive Recall Probe detects triggers in < 5ms.\n');
+  assert.ok(recallMatches.length >= 1, 'Hybrid recall should match on trigger prompt');
+  assert.ok(recallMatches.some(m => m.slug === 'k8s-delete-guard'), 'Recall must match k8s-delete-guard');
+  assert.ok(typeof recallMatches[0].embeddingProvider === 'string', 'Recall must surface embeddingProvider provenance');
+  assert.equal(recallMatches[0].efficacyStatus, 'unverified', 'Untested memory must report unverified efficacyStatus');
+  assert.equal(recallMatches[0].efficacyScore, null, 'Untested memory must report null efficacyScore instead of 1.0');
+  console.log('  ✔ Passed: YAML parser validates clean schema and Hybrid Recall surfaces provenance and unverified efficacy.\n');
 
   // ==========================================
   // TEST 2: Workspace-Partitioned SQLite Cache
@@ -220,32 +220,43 @@ description: Lower tier private rule that should be shadowed
   console.log('  ✔ Passed: Strict word boundaries prevent substring corruption in team promotion.\n');
 
   // ==========================================
-  // TEST 5: Syran Bayesian Probability Updating
+  // TEST 5: Syran Strict Zero-Default Bayesian Probability Updating
   // ==========================================
-  console.log('Test 5: Syran Logic Officer Bayesian Probability with Prior...');
-  const hypotheses = [
-    { label: 'Course Alpha', weight: 1.0, risk: 0.2 },
-    { label: 'Course Beta', weight: 1.0, risk: 0.2 }
-  ];
+  console.log('Test 5: Syran Logic Officer Strict Zero-Default Bayesian Probability...');
+  const highPriorRes = evaluateProbability([
+    { label: 'Course Alpha', weight: 1.0, risk: 0.2, prior: 0.85, provenance: 'measured' },
+    { label: 'Course Beta', weight: 1.0, risk: 0.2, prior: 0.15, provenance: 'measured' }
+  ]);
+  const lowPriorRes = evaluateProbability([
+    { label: 'Course Alpha', weight: 1.0, risk: 0.2, prior: 0.15, provenance: 'estimated' },
+    { label: 'Course Beta', weight: 1.0, risk: 0.2, prior: 0.85, provenance: 'estimated' }
+  ]);
 
-  const highPriorRes = evaluateProbability(hypotheses, 0.85);
-  const lowPriorRes = evaluateProbability(hypotheses, 0.15);
-
+  assert.equal(highPriorRes.status, 'COMPLETE');
   assert.equal(highPriorRes.optimal_hypothesis, 'Course Alpha', 'Alpha should win with high prior');
   assert.equal(lowPriorRes.optimal_hypothesis, 'Course Beta', 'Beta should win with low prior');
+  assert.equal(highPriorRes.provenance_summary.overall, 'measured');
+  assert.equal(highPriorRes.provenance_summary.epistemic_warning, null);
+  assert.equal(lowPriorRes.provenance_summary.overall, 'estimated');
+  assert.ok(typeof lowPriorRes.provenance_summary.epistemic_warning === 'string');
   const alphaHighProb = highPriorRes.evaluations.find(e => e.label === 'Course Alpha').probability;
   const alphaLowProb = lowPriorRes.evaluations.find(e => e.label === 'Course Alpha').probability;
   assert.notEqual(alphaHighProb, alphaLowProb, 'Alpha probability must change based on prior');
 
-  const zeroPriorRes = evaluateProbability(hypotheses, 0.0);
-  assert.equal(zeroPriorRes.prior_probability, 0.01, '0.0 prior should be safely clamped to 0.01');
+  const badSumPriorRes = evaluateProbability([
+    { label: 'H1', weight: 1.0, risk: 0.2, prior: 0.4, provenance: 'measured' },
+    { label: 'H2', weight: 1.0, risk: 0.2, prior: 0.4, provenance: 'measured' }
+  ]);
+  assert.equal(badSumPriorRes.status, 'error', 'Priors not summing to 1.0 must return structured error');
+  assert.ok(badSumPriorRes.errors.some(e => e.includes('sum to 1.0')));
 
   const zeroHypoPriorRes = evaluateProbability([
-    { label: 'Hypo 1', weight: 1.0, prior: 0.0 },
-    { label: 'Hypo 2', weight: 1.0 }
+    { label: 'Hypo 1', weight: 1.0, risk: 0.1, prior: 0.0, provenance: 'measured' },
+    { label: 'Hypo 2', weight: 1.0, risk: 0.1, prior: 1.0, provenance: 'measured' }
   ]);
-  assert.ok(zeroHypoPriorRes.evaluations, 'Hypothesis-level prior 0.0 must evaluate cleanly');
-  console.log('  ✔ Passed: Bayesian updating actively incorporates prior probability.\n');
+  assert.equal(zeroHypoPriorRes.status, 'COMPLETE', 'Explicit prior 0.0 alongside 1.0 must evaluate cleanly without clamping');
+  assert.equal(zeroHypoPriorRes.evaluations.find(e => e.label === 'Hypo 1').posterior_probability, 0);
+  console.log('  ✔ Passed: Strict zero-default Bayesian updating validates priors, risk, weight, and provenance accurately.\n');
 
   // ==========================================
   // TEST 6: D3 Knowledge Graph Referential Integrity & Interactive Memory Studio
@@ -286,10 +297,11 @@ description: Lower tier private rule that should be shadowed
   fs.writeFileSync(path.join(mockWfDir, 'test.yml'), 'name: Test\non: push', 'utf8');
 
   const bootstrapped = bootstrapRepoMemories(path.join(tempRoot, 'ws3'));
-  assert.ok(bootstrapped.length >= 2, 'Should discover both ADR and CI workflow');
-  assert.ok(bootstrapped.some(b => b.slug.includes('microservices')), 'Should extract ADR candidate');
-  assert.ok(bootstrapped.some(b => b.slug === 'ci-pipeline-conventions'), 'Should extract CI candidate');
-  console.log('  ✔ Passed: Bootstrapping scanner auto-discovers repository conventions.\n');
+  assert.ok(bootstrapped.discoveredArtifacts.length >= 2, 'Should discover both ADR and CI workflow');
+  assert.ok(bootstrapped.discoveredArtifacts.some(b => b.path.includes('0001-microservices.md') && b.category === 'adr'), 'Should inventory ADR file');
+  assert.ok(bootstrapped.discoveredArtifacts.some(b => b.path.includes('.github/workflows/test.yml') && b.category === 'ci-cd'), 'Should inventory CI workflow file');
+  assert.equal(bootstrapped.discoveredArtifacts.some(b => 'howToApply' in b), false, 'Bootstrap inventory must not fabricate hardcoded howToApply templates');
+  console.log('  ✔ Passed: Bootstrapping scanner returns deterministic repository governance inventory.\n');
 
   // ==========================================
   // TEST 8: Multi-Vector Embeddings & RRF Hybrid Retrieval
@@ -342,18 +354,19 @@ ${testEntry.body}
   console.log('  ✔ Passed: Multi-vector embeddings and Reciprocal Rank Fusion provide robust semantic matching.\n');
 
   // ==========================================
-  // TEST 9: Session-End Auto-Elicitation Sentinel
+  // TEST 9: Session-End Deterministic Workspace Snapshot Sentinel
   // ==========================================
-  console.log('Test 9: Session-End Auto-Elicitation Sentinel (/kc-elicit)...');
-  const elicitResult = autoElicitSessionKnowledge(process.cwd());
-  assert.ok(typeof elicitResult === 'object', 'autoElicitSessionKnowledge must return result object');
-  assert.ok(Array.isArray(elicitResult.modified_files), 'modified_files must be an array');
-  assert.ok(typeof elicitResult.elicitation_needed === 'boolean', 'elicitation_needed must be boolean');
+  console.log('Test 9: Session-End Deterministic Workspace Snapshot Sentinel...');
+  const snapshotResult = getWorkspaceSessionSnapshot(process.cwd());
+  assert.ok(typeof snapshotResult === 'object', 'getWorkspaceSessionSnapshot must return result object');
+  assert.ok(Array.isArray(snapshotResult.modified_files), 'modified_files must be an array');
+  assert.ok(typeof snapshotResult.elicitation_prompt_recommended === 'boolean', 'elicitation_prompt_recommended must be boolean');
+  assert.equal('suggested_candidates' in snapshotResult, false, 'Snapshot must not emit hardcoded boilerplate suggested_candidates');
 
   // Test bin/session-end.js execution
   const sessionEndPath = path.resolve('plugins/knowledge-capture/bin/session-end.js');
   assert.ok(fs.existsSync(sessionEndPath), 'bin/session-end.js must exist');
-  console.log('  ✔ Passed: Session-End Auto-Elicitation Sentinel audits workspace modifications.\n');
+  console.log('  ✔ Passed: Session-End deterministic snapshot sentinel audits workspace modifications without boilerplate.\n');
 
   // ==========================================
   // TEST 10: Semantic Contradiction & Drift Engine (/kc-drift)
@@ -400,9 +413,9 @@ Never use pnpm, always enforce npm install with package-lock.json.
 
   const driftAudit = detectContradictionsAndDrift(driftWs);
   assert.equal(driftAudit.status, 'DRIFT_DETECTED', 'Audit must detect issues in drift workspace');
-  assert.ok(driftAudit.contradictions.length >= 1, 'Must detect opposing toolchain contradiction between pnpm and npm');
-  assert.equal(driftAudit.contradictions[0].severity, 'high', 'Toolchain conflict must be high severity');
-  assert.ok(driftAudit.contradictions[0].conflict_reason.includes('pnpm'), 'Conflict reason must mention pnpm');
+  assert.ok(Array.isArray(driftAudit.overlapping_pairs) && driftAudit.overlapping_pairs.length >= 1, 'Must surface overlapping memory pairs for host-agent semantic contradiction adjudication');
+  assert.equal('contradictions' in driftAudit, false, 'Fragile regex contradictions array must be removed in favor of deterministic overlapping_pairs');
+  assert.ok(typeof driftAudit.embedding_provider === 'string', 'Drift audit must report embedding_provider');
 
   // Verify drift detection categories
   assert.ok(driftAudit.drifts.some(d => d.type === 'staleness_drift'), 'Must detect staleness drift (> 180 days)');
@@ -413,24 +426,24 @@ Never use pnpm, always enforce npm install with package-lock.json.
     false,
     'Valid rules must not trigger false dangling override drift'
   );
-  console.log('  ✔ Passed: Semantic Contradiction and Drift Engine accurately detects rule conflicts and codebase divergence.\n');
+  console.log('  ✔ Passed: Deterministic Drift & Overlap Engine detects codebase divergence and overlapping pairs accurately.\n');
 
   // ==========================================
-  // TEST 11: Historical Tacit Knowledge Archeology (/kc-archeology)
+  // TEST 11: Deterministic Git Commit Signal Scanner (/kc-archeology)
   // ==========================================
-  console.log('Test 11: Historical Tacit Knowledge Archeology (/kc-archeology)...');
+  console.log('Test 11: Deterministic Git Commit Signal Scanner (/kc-archeology)...');
   const archeologyResult = mineGitHistoryMemories(process.cwd(), { maxCommits: 50 });
   assert.equal(archeologyResult.status, 'SUCCESS', 'Archeology scan must return SUCCESS status');
   assert.ok(typeof archeologyResult.commits_analyzed === 'number', 'commits_analyzed must be a number');
-  assert.ok(Array.isArray(archeologyResult.candidates), 'candidates must be an array');
-  if (archeologyResult.candidates.length > 0) {
-    const firstCand = archeologyResult.candidates[0];
-    assert.ok(firstCand.slug, 'Candidate must have a slug');
-    assert.ok(firstCand.title, 'Candidate must have a title');
-    assert.ok(firstCand.domain, 'Candidate must have a domain');
-    assert.ok(firstCand.sourceCommit, 'Candidate must have sourceCommit metadata');
+  assert.ok(Array.isArray(archeologyResult.commits), 'commits must be an array');
+  if (archeologyResult.commits.length > 0) {
+    const firstCommit = archeologyResult.commits[0];
+    assert.ok(firstCommit.hash && firstCommit.shortHash, 'Commit must include hash and shortHash');
+    assert.ok(firstCommit.subject, 'Commit must include subject');
+    assert.ok(Array.isArray(firstCommit.matchedSignals) && firstCommit.matchedSignals.length >= 1, 'Commit must report matchedSignals');
+    assert.equal('howToApply' in firstCommit, false, 'Archeology scanner must not emit placeholder howToApply prose');
   }
-  console.log('  ✔ Passed: Git history archeology successfully discovers tacit knowledge candidates.\n');
+  console.log('  ✔ Passed: Git history scanner returns deterministic commit signal records.\n');
 
   // ==========================================
   // TEST 12: Memory Efficacy & Verification Scoring Telemetry
@@ -917,6 +930,7 @@ Local dev pods may use runAsNonRoot: false.
   const targetConflict = conflictAudit.conflicts.find(c => c.slug === 'k8s-pod-governance');
   assert.ok(targetConflict, 'Conflict list must contain k8s-pod-governance');
   assert.ok(targetConflict.diffSummary, 'Conflict must contain visual diffSummary');
+  assert.equal('recommendedResolution' in targetConflict, false, 'auditTeamConflicts must not guess recommendedResolution from timestamp math');
 
   // 23.3 Resolve via keep_private
   const keepRes = resolveTeamConflict(ws1Root, { slug: 'k8s-pod-governance', resolution: 'keep_private' });
@@ -995,16 +1009,19 @@ Set memory request equal to limit.
 
   await syncSqliteIndex(ws1Root);
 
-  const dreamResult = dreamMemoryConsolidation(ws1Root, { domain: 'kubernetes', threshold: 0.5 });
+  const dreamResult = dreamMemoryConsolidation(ws1Root, { domain: 'kubernetes', threshold: 0.45 });
   assert.ok(dreamResult.totalMemoriesAnalyzed >= 2, 'Should analyze at least 2 memories');
+  assert.ok(typeof dreamResult.embeddingProvider === 'string', 'Dream result must report embeddingProvider');
+  assert.equal(dreamResult.thresholdUsed, 0.45);
   assert.ok(Array.isArray(dreamResult.clusters), 'Dream result must contain clusters array');
   assert.ok(dreamResult.clusters.length >= 1, 'Should discover at least 1 consolidation cluster');
   const dreamCluster = dreamResult.clusters[0];
   assert.ok(dreamCluster.memberSlugs.length >= 2, 'Cluster must contain multiple member slugs');
-  assert.ok(dreamCluster.targetSlug, 'Cluster must propose a consolidated target slug');
-  assert.ok(dreamCluster.unifiedTrigger, 'Cluster must synthesize a unified trigger');
-  assert.ok(dreamCluster.synthesizedBody.includes('## How to apply'), 'Synthesized body must format structured guideline');
-  assert.ok(typeof dreamCluster.estimatedTokenSavingsPct === 'number', 'Token savings percentage must be calculated');
+  assert.ok(Array.isArray(dreamCluster.members) && dreamCluster.members.length >= 2, 'Cluster must include deterministic member metadata');
+  assert.ok(dreamCluster.similarityStats && typeof dreamCluster.similarityStats.maxTriggerSim === 'number', 'Cluster must report exact similarityStats');
+  assert.equal('estimatedTokenSavingsPct' in dreamCluster, false, 'Cluster must not emit fabricated estimatedTokenSavingsPct');
+  assert.equal('synthesizedBody' in dreamCluster, false, 'Cluster must not emit mechanical synthesizedBody concatenation');
+  assert.equal('consolidationPotential' in dreamResult, false, 'Dream result must not emit coarse hardcoded consolidationPotential');
 
   // Cleanup dream memories
   fs.unlinkSync(path.join(dreamDir, 'k8s-cpu-throttling.md'));
@@ -1104,10 +1121,10 @@ Always execute tests with timeout guards.
   ];
 
   const architecturalCriteria = [
-    { name: 'latency', weight: 3.0, direction: 'minimize', description: 'Query execution latency in milliseconds' },
-    { name: 'operational_overhead', weight: 2.0, direction: 'minimize', description: 'Infrastructure maintenance complexity' },
-    { name: 'implementation_cost', weight: 2.0, direction: 'minimize', description: 'Development effort in engineer-weeks' },
-    { name: 'extensibility', weight: 1.0, direction: 'maximize', description: 'Feature growth capacity' }
+    { name: 'latency', weight: 3.0, direction: 'minimize', provenance: 'measured', description: 'Query execution latency in milliseconds' },
+    { name: 'operational_overhead', weight: 2.0, direction: 'minimize', provenance: 'estimated', description: 'Infrastructure maintenance complexity' },
+    { name: 'implementation_cost', weight: 2.0, direction: 'minimize', provenance: 'estimated', description: 'Development effort in engineer-weeks' },
+    { name: 'extensibility', weight: 1.0, direction: 'maximize', provenance: 'estimated', description: 'Feature growth capacity' }
   ];
 
   const mautEvaluation = evaluateArchitecturalTradeoffs(architecturalOptions, architecturalCriteria);
@@ -1185,59 +1202,32 @@ Always execute tests with timeout guards.
   console.log('  ✔ Passed: GraphRAG Multi-Hop Spanning Tree traversed reference graph with cycle safety.\n');
 
   // ==========================================
-  // TEST 29: Trajectory-Based Zero-Code Debugging & User Preference Elicitation (Apply 💡 5)
+  // TEST 29: Deterministic Workspace Session Snapshot (Zero Boilerplate)
   // ==========================================
-  console.log('Test 29: Trajectory-Based Zero-Code Debugging & User Preference Elicitation...');
-  const proseElicitation = autoElicitSessionKnowledge(ws1Root, {
-    transcript: [
-      { role: 'user', content: 'I would rewrite that prose in this way that follows: focus on conclusions instead of detailed analysis, keep it concise.' }
-    ]
-  });
-  assert.equal(proseElicitation.elicitation_needed, true, 'Elicitation should trigger on user preference feedback');
-  const concisePref = proseElicitation.suggested_candidates.find(c => c.slug === 'user-preference-concise-conclusions');
-  assert.ok(concisePref, 'Should elicit user-preference-concise-conclusions');
-  assert.equal(concisePref.domain, 'workflow');
-  assert.equal(concisePref.elicited_from, 'user_feedback');
-
-  const debugElicitation = autoElicitSessionKnowledge(ws1Root, {
-    errorLogs: ['TypeError: Cannot read properties of undefined in auth-service']
-  });
-  assert.equal(debugElicitation.elicitation_needed, true, 'Elicitation should trigger on zero-code error logs');
-  assert.ok(debugElicitation.suggested_candidates.some(c => c.elicited_from === 'zero_code_debugging'), 'Should propose debugging gotcha candidate');
-
-  const arrayTranscriptDebug = autoElicitSessionKnowledge(ws1Root, {
-    transcript: [
-      { role: 'user', content: 'Run integration check' },
-      { role: 'assistant', content: 'Running command...' },
-      { role: 'tool', content: 'TypeError: Cannot access uninitialized variable in database-pool' }
-    ]
-  });
-  assert.equal(arrayTranscriptDebug.elicitation_needed, true, 'Array transcript with error message must trigger elicitation');
-  assert.ok(arrayTranscriptDebug.suggested_candidates.some(c => c.elicited_from === 'zero_code_debugging'));
-
-  const benignCmdElicitation = autoElicitSessionKnowledge(ws1Root, {
-    recentCommands: ['git status', 'ls -la', 'npm list']
-  });
-  assert.equal(benignCmdElicitation.suggested_candidates.some(c => c.elicited_from === 'zero_code_debugging'), false, 'Benign commands must not trigger zero-code debugging candidate');
-  console.log('  ✔ Passed: Trajectory-based zero-code debugging and user working preferences elicited accurately.\n');
+  console.log('Test 29: Deterministic Workspace Session Snapshot...');
+  const cleanSnapWs = path.join(tempRoot, 'clean-snap-ws');
+  fs.mkdirSync(cleanSnapWs, { recursive: true });
+  const cleanSnap = getWorkspaceSessionSnapshot(cleanSnapWs);
+  assert.equal(cleanSnap.has_uncommitted_changes, false);
+  assert.equal(cleanSnap.elicitation_prompt_recommended, false);
+  assert.deepEqual(cleanSnap.modified_files, []);
+  console.log('  ✔ Passed: Deterministic session snapshot reports working tree state cleanly with zero regex fabrication.\n');
 
   // ==========================================
-  // TEST 30: Execution-Driven False-Negative Mitigation & Event Telemetry (Fix 4, Fix 5, Apply B)
+  // TEST 30: Explicit-Only Efficacy Attribution & Strict CQS Search
   // ==========================================
-  console.log('Test 30: Execution-Driven False-Negative Mitigation & Event Telemetry...');
-  const coarseEfficacyRes = correlateTestExecutionEfficacy(ws1Root, {
+  console.log('Test 30: Explicit-Only Efficacy Attribution & Strict CQS Search...');
+  const missingSlugsRes = correlateTestExecutionEfficacy(ws1Root, {
     command: 'npm test',
-    exitCode: 1,
-    stderr: 'ECONNRESET unrelated socket drop',
-    slugs: ['k8s-delete-guard', 'slug-b', 'slug-c', 'slug-d']
+    exitCode: 0
   });
-  assert.equal(coarseEfficacyRes.correlated, false, 'Coarse multi-slug failure should skip unverified penalties');
-  assert.equal(coarseEfficacyRes.penalized, 0, 'No rules should be penalized under coarse ambiguity');
+  assert.equal(missingSlugsRes.status, 'error', 'correlateTestExecutionEfficacy must reject omitted slugs');
 
   const searchResults = await searchMemoriesHybrid(ws1Root, 'delete namespace');
   assert.ok(Array.isArray(searchResults), 'Hybrid search must return array');
   assert.ok(searchResults.length > 0, 'Should find memory result');
-  console.log('  ✔ Passed: Coarse false-negative penalties mitigated and async telemetry emitted.\n');
+  assert.ok(typeof searchResults[0].embeddingProvider === 'string', 'Hybrid search must surface embeddingProvider');
+  console.log('  ✔ Passed: Explicit-only efficacy attribution and strict CQS search verified.\n');
 
   // ==========================================
   // TEST 31: Visual Memory Studio In-Chat Generative UI & Claude Code Fallback (Apply 💡 6)
@@ -1435,11 +1425,10 @@ Use pnpm install --frozen-lockfile for reproducible builds.
 `, 'utf8');
 
   const cleanDriftRes = detectContradictionsAndDrift(driftFixWs);
-  assert.equal(cleanDriftRes.contradictions.length, 0, 'Negated npm alongside affirmative pnpm must NOT produce false toolchain contradiction');
   assert.equal(cleanDriftRes.drifts.some(d => d.type === 'runtime_engine_drift'), false, 'Migration phrase "from Node 18 to Node 22" must NOT trigger runtime engine drift');
   assert.equal(cleanDriftRes.drifts.some(d => d.type === 'referenced_file_missing'), false, 'Nested existing file and negated missing file must NOT trigger missing-file drift');
-  assert.ok(Array.isArray(cleanDriftRes.ambiguous_pairs), 'ambiguous_pairs array must be included for borderline semantic pairs');
-  console.log('  ✔ Passed: Drift detector eliminates negation/migration/nested-file false positives.\n');
+  assert.ok(Array.isArray(cleanDriftRes.overlapping_pairs), 'overlapping_pairs array must be included for host-agent semantic review');
+  console.log('  ✔ Passed: Drift detector eliminates migration and nested-file false positives.\n');
 
   // ==========================================
   // TEST 35: Memory Studio CSRF Protection, Body Limit, UI Escape & Browser Links
@@ -1614,20 +1603,17 @@ summary: >
   console.log('  ✔ Passed: parsePorcelainZ, dirty-repo guard, and non-main default branch promotion verified.\n');
 
   // ==========================================
-  // TEST 38: Session-End Transcript JSONL Reader & Signal Evidence
+  // TEST 38: Session-End Hook Deterministic Execution on Dirty Repo
   // ==========================================
-  console.log('Test 38: Session-End JSONL transcript_path Reader & Signal Evidence...');
-  const transcriptFile = path.join(tempRoot, 'claude-transcript.jsonl');
-  fs.writeFileSync(transcriptFile, [
-    JSON.stringify({ type: 'user', message: { role: 'user', content: 'In the future, keep explanations short and concise with conclusions first.' } }),
-    JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: 'Understood.' } })
-  ].join('\n') + '\n', 'utf8');
-
-  const jsonlAudit = autoElicitSessionKnowledge(ws1Root, { transcript_path: transcriptFile });
-  assert.equal(jsonlAudit.elicitation_needed, true, 'Must elicit knowledge from Claude Code transcript_path JSONL');
-  assert.ok(jsonlAudit.signal_evidence && Array.isArray(jsonlAudit.signal_evidence.user_preference_excerpts), 'Audit must attach structured signal_evidence');
-  assert.ok(jsonlAudit.signal_evidence.user_preference_excerpts.length >= 1, 'signal_evidence.user_preference_excerpts must capture triggered transcript preference signals');
-  console.log('  ✔ Passed: JSONL transcript reader and signal_evidence verified.\n');
+  console.log('Test 38: Session-End Hook Deterministic Execution on Dirty Repo...');
+  const dirtyHookWs = path.join(tempRoot, 'dirty-hook-ws-38');
+  fs.mkdirSync(dirtyHookWs, { recursive: true });
+  execFileSync('git', ['init'], { cwd: dirtyHookWs, stdio: 'ignore' });
+  fs.writeFileSync(path.join(dirtyHookWs, 'changed.js'), 'export const v = 1;\n', 'utf8');
+  const dirtySnap = getWorkspaceSessionSnapshot(dirtyHookWs);
+  assert.equal(dirtySnap.has_uncommitted_changes, true, 'Snapshot must detect uncommitted workspace changes');
+  assert.equal(dirtySnap.modified_files.length, 1);
+  console.log('  ✔ Passed: Session-End snapshot accurately reports uncommitted files.\n');
 
   // ==========================================
   // TEST 39: Calibrated Pure-Semantic Confidence & Knowledge-Capture MCP Server Protocol (roots/list & -32700)
@@ -1782,36 +1768,85 @@ Discovered from MCP client roots/list URI.
   console.log('  ✔ Passed: Installer avoids /tmp false-positives and enforces strict plugin ID validation.\n');
 
   // ==========================================
-  // TEST 41: Syran Persona Trade-Off Missing Scores, Weight 0 & Logic Evidence
+  // TEST 41: Syran Strict Zero-Default Validation, Provenance & Exact Break-Even Sensitivity
   // ==========================================
-  console.log('Test 41: Syran Missing-Score Minimize Guard, Zero Weight & Consult Evidence...');
+  console.log('Test 41: Syran Zero-Default Rejection, Provenance & Exact Break-Even Sensitivity...');
   const missingEval = evaluateArchitecturalTradeoffs(
     [
       { name: 'Measured Option', scores: { latency: 10, reliability: 9 } },
       { name: 'Incomplete Option', scores: { reliability: 9 } } // latency intentionally omitted!
     ],
     [
-      { name: 'latency', weight: 3.0, direction: 'minimize' },
-      { name: 'reliability', weight: 1.0, direction: 'maximize' }
+      { name: 'latency', weight: 3.0, direction: 'minimize', provenance: 'measured' },
+      { name: 'reliability', weight: 1.0, direction: 'maximize', provenance: 'measured' }
     ]
   );
-  assert.equal(missingEval.optimalCandidate, 'Measured Option', 'Missing minimize metric must NOT beat measured option by defaulting to 0');
-  assert.ok(missingEval.incompleteDataWarnings.length >= 1, 'Must emit incompleteDataWarnings for missing metrics');
-  assert.equal(contractionPattern.test(missingEval.officerCounsel), false, 'Syran counsel with warnings must still avoid all contractions');
+  assert.equal(missingEval.status, 'error', 'Missing metric score must be rejected rather than silently defaulted to 0');
+  assert.ok(missingEval.errors.some(e => e.includes('Incomplete Option') && e.includes('latency')));
+  assert.equal(contractionPattern.test(missingEval.message), false, 'Error message must contain zero contractions');
+
+  const noCriteriaEval = evaluateArchitecturalTradeoffs(
+    [{ name: 'A', scores: { cost: 1 } }, { name: 'B', scores: { cost: 2 } }]
+  );
+  assert.equal(noCriteriaEval.status, 'error', 'Omitted criteria must fail instead of inferring directions');
+
+  // Verify exact closed-form break-even weight math: plugging breakEvenWeight back into MAUT yields U_challenger == U_optimal
+  const breakEvenEval = evaluateArchitecturalTradeoffs(
+    [
+      {
+        name: 'SQLite WAL Cache',
+        scores: { latency_ms: 3, maintenance_cost: 2, migration_risk: 2, weeks_remaining: 1 },
+        scoreProvenance: { latency_ms: 'measured', maintenance_cost: 'estimated', migration_risk: 'estimated', weeks_remaining: 'measured' }
+      },
+      {
+        name: 'Managed Redis',
+        scores: { latency_ms: 2, maintenance_cost: 3, migration_risk: 3, weeks_remaining: 2 },
+        scoreProvenance: { latency_ms: 'measured', maintenance_cost: 'estimated', migration_risk: 'estimated', weeks_remaining: 'measured' }
+      }
+    ],
+    [
+      { name: 'latency_ms', weight: 3, direction: 'minimize' },
+      { name: 'maintenance_cost', weight: 4, direction: 'minimize' },
+      { name: 'migration_risk', weight: 2, direction: 'minimize' },
+      { name: 'weeks_remaining', weight: 3, direction: 'minimize' }
+    ]
+  );
+  assert.equal(breakEvenEval.status, 'COMPLETE');
+  assert.equal(breakEvenEval.optimalCandidate, 'SQLite WAL Cache');
+  assert.equal(breakEvenEval.provenanceSummary.overall, 'mixed');
+  assert.equal(breakEvenEval.provenanceSummary.measuredCells, 4);
+  assert.equal(breakEvenEval.provenanceSummary.estimatedCells, 4);
+  assert.ok(typeof breakEvenEval.provenanceSummary.epistemicWarning === 'string');
+  assert.equal(contractionPattern.test(breakEvenEval.officerCounsel), false, 'Syran counsel must contain zero contractions');
+  assert.equal(breakEvenEval.pivotAnalysis.breakEvenWeight, 0.5, '2-option min-max break-even weight on latency_ms must equal exact 0.5');
+  assert.equal(breakEvenEval.pivotAnalysis.breakEvenRawWeight, 9, '2-option break-even raw weight on latency_ms must equal exact 9');
+  // Plug breakEvenRawWeight back into evaluateArchitecturalTradeoffs to verify utilities tie within 1e-3
+  const tieCheck = evaluateArchitecturalTradeoffs(
+    [
+      { name: 'SQLite WAL Cache', scores: { latency_ms: 3, maintenance_cost: 2, migration_risk: 2, weeks_remaining: 1 } },
+      { name: 'Managed Redis', scores: { latency_ms: 2, maintenance_cost: 3, migration_risk: 3, weeks_remaining: 2 } }
+    ],
+    [
+      { name: 'latency_ms', weight: breakEvenEval.pivotAnalysis.breakEvenRawWeight, direction: 'minimize', provenance: 'measured' },
+      { name: 'maintenance_cost', weight: 4, direction: 'minimize', provenance: 'measured' },
+      { name: 'migration_risk', weight: 2, direction: 'minimize', provenance: 'measured' },
+      { name: 'weeks_remaining', weight: 3, direction: 'minimize', provenance: 'measured' }
+    ]
+  );
+  assert.ok(
+    Math.abs(tieCheck.utilityRanking[0].utilityScore - tieCheck.utilityRanking[1].utilityScore) < 1e-3,
+    'Re-evaluating at breakEvenRawWeight must produce a utility tie between optimal and challenger'
+  );
+  assert.equal(tieCheck.provenanceSummary.overall, 'measured');
+  assert.equal(tieCheck.provenanceSummary.epistemicWarning, null);
 
   const zeroWeightProb = evaluateProbability([
-    { label: 'Excluded Course', weight: 0, risk: 0.0 },
-    { label: 'Active Course', weight: 1.0, risk: 0.2 }
+    { label: 'Excluded Course', weight: 0, risk: 0.0, prior: 0.5, provenance: 'measured' },
+    { label: 'Active Course', weight: 1.0, risk: 0.2, prior: 0.5, provenance: 'measured' }
   ]);
   const excludedEntry = zeroWeightProb.evaluations.find(e => e.label === 'Excluded Course');
   assert.equal(excludedEntry.posterior_probability, 0, 'weight: 0 must produce 0 posterior probability rather than falling back to 1.0');
-
-  const consultRes = consultLogic('We already spent 3 weeks on this cache so we must keep it.');
-  assert.equal(consultRes.logical_validity, 'COMPROMISED');
-  assert.ok(Array.isArray(consultRes.evidence) && consultRes.evidence.length >= 1, 'consultLogic must attach structured evidence');
-  assert.ok(Array.isArray(consultRes.epistemic_gaps), 'consultLogic must report epistemic_gaps');
-  assert.ok(consultRes.confidence_assessment && consultRes.confidence_assessment.level, 'consultLogic must include confidence_assessment');
-  console.log('  ✔ Passed: Syran handles missing minimize scores, weight=0, and structured logical evidence accurately.\n');
+  console.log('  ✔ Passed: Syran strict zero-default validation, provenance summary, and exact break-even sensitivity verified.\n');
 
   // ==========================================
   // TEST 42: Single Canonical Hook & Plugin Config Sync & Runtime Adapter
@@ -2149,8 +2184,8 @@ verified: 2026-11-12
 Stored inside a nested domain subdirectory.
 `, 'utf8');
 
-  const sentinelNested = autoElicitSessionKnowledge(isoWs, { modified_files: [] });
-  assert.ok(sentinelNested.recent_memory_captures >= 1, 'autoElicitSessionKnowledge must count recent captures inside nested subdirectories');
+  const sentinelNested = getWorkspaceSessionSnapshot(isoWs);
+  assert.ok(sentinelNested.recent_memory_captures >= 1, 'getWorkspaceSessionSnapshot must count recent captures inside nested subdirectories');
 
   // deriveTeamRepoSlug & addTeamRepository slug guards
   assert.equal(deriveTeamRepoSlug('https://example.com/@@@/!!!'), 'team-repo', 'deriveTeamRepoSlug must never return empty string on punctuation-only URLs');
@@ -2471,19 +2506,7 @@ Enforce standard conventions.
   // ==========================================
   console.log('Test 48: Slug Normalization, Installer --update Validation & homedir Fallback...');
 
-  // 1. session-sentinel slug normalization after slicing (no trailing hyphens, non-empty fallback)
-  const longPrefElicit = autoElicitSessionKnowledge(caseWs, {
-    userFeedback: 'prefer very long explicit typescript strict-mode over loose js',
-    errorLogs: ['Error: ---   !!! ??? ***']
-  });
-  const prefCand = longPrefElicit.suggested_candidates.find(c => c.slug.startsWith('user-preference-') && c.slug !== 'user-preference-concise-conclusions');
-  assert.ok(prefCand, 'Preference candidate should be generated');
-  assert.equal(prefCand.slug.endsWith('-'), false, `Preference slug must not end with hyphen: ${prefCand.slug}`);
-  const debugCand = longPrefElicit.suggested_candidates.find(c => c.slug.startsWith('debug-gotcha-'));
-  assert.ok(debugCand, 'Debug candidate should be generated');
-  assert.equal(debugCand.slug, 'debug-gotcha-runtime-issue', 'Symbol-only error message must fall back cleanly to runtime-issue');
-
-  // 2. archeology-scanner slug normalization on long subjects and symbol-only subjects
+  // 1. archeology-scanner returns structured commit signal records for long and symbol-only subjects
   const archRepo = path.join(tempRoot, 'arch-slug-repo');
   fs.mkdirSync(archRepo, { recursive: true });
   execFileSync('git', ['init'], { cwd: archRepo, stdio: 'ignore' });
@@ -2498,8 +2521,8 @@ Enforce standard conventions.
 
   const archRes = mineGitHistoryMemories(archRepo, { maxCommits: 10 });
   assert.equal(archRes.status, 'SUCCESS');
-  assert.ok(archRes.candidates.every(c => !c.slug.endsWith('-')), 'Archeology slugs must never end with a trailing hyphen');
-  assert.ok(archRes.candidates.every(c => c.slug !== 'git'), 'Symbol-only commit subject must fall back to commit hash slug instead of bare git');
+  assert.equal(archRes.commits.length, 2, 'Both fix commits must be returned as structured commit records');
+  assert.ok(archRes.commits.every(c => c.shortHash.length === 8 && c.matchedSignals.includes('bug_fix')));
 
   // 3. bin/install.js --update nonexistent plugin exits non-zero, and homedir fallback works without HOME/USERPROFILE
   const installCliPath = path.resolve(process.cwd(), 'bin', 'install.js');
@@ -2674,34 +2697,33 @@ meta:
         verified: 'not-a-valid-date'
       });
       const driftEdgeRes = detectContradictionsAndDrift(driftEdgeWs);
-      const pkgContra = driftEdgeRes.contradictions.find(c => c.slug_a === 'ws-pkg-mgr' || c.slug_b === 'ws-pkg-mgr');
-      assert.ok(pkgContra, 'Should detect workspace vs private contradiction');
-      assert.match(pkgContra.remediation, /overrides: priv-pkg-mgr/, 'Higher-tier workspace rule should override lower-tier private rule');
+      const pkgOverlap = driftEdgeRes.overlapping_pairs.find(c => c.slug_a === 'ws-pkg-mgr' || c.slug_b === 'ws-pkg-mgr');
+      assert.ok(pkgOverlap, 'Should surface overlapping workspace vs private pair for host-agent review');
       const invalidVerDrift = driftEdgeRes.drifts.find(d => d.slug === 'priv-pkg-mgr' && d.type === 'invalid_verification');
       assert.ok(invalidVerDrift, 'Invalid verified timestamp must emit invalid_verification drift');
     } finally {
       process.env.KC_STORAGE_DIR = prevDriftStorage;
     }
 
-    // 2. bootstrap-scanner: invalid targetLayer throws; symbol-only ADR filename uses adr-entry
+    // 2. bootstrap-scanner: invalid targetLayer throws; symbol-only ADR filename is inventoried cleanly
     const symAdrDir = path.join(driftEdgeWs, 'docs', 'adr');
     fs.mkdirSync(symAdrDir, { recursive: true });
     const symAdrFile = path.join(symAdrDir, '!!!.md');
     fs.writeFileSync(symAdrFile, '# Decision\nContent.\n', 'utf8');
     assert.throws(() => ingestTeamAdr(driftEdgeWs, symAdrFile, { targetLayer: 'bogus-layer' }), /Invalid targetLayer/);
     const bootRes = bootstrapRepoMemories(driftEdgeWs);
-    const symBoot = bootRes.find(c => c.sourceFile.endsWith('!!!.md'));
-    assert.equal(symBoot?.slug, 'adr-entry', 'Symbol-only ADR filename must fall back cleanly to adr-entry');
+    const symBoot = bootRes.discoveredArtifacts.find(c => c.path.endsWith('!!!.md'));
+    assert.equal(symBoot?.heading, 'Decision', 'Symbol-only ADR file must be inventoried with extracted heading');
 
-    // 3. session-sentinel: module filename with spaces/dots/uppercase produces clean kebab-case slug
+    // 3. session-sentinel: modified file with spaces/dots/uppercase is reported cleanly
     const modSentinelWs = path.join(tempRoot, 'mod-sentinel-ws');
     fs.mkdirSync(path.join(modSentinelWs, 'src'), { recursive: true });
     execFileSync('git', ['init'], { cwd: modSentinelWs, stdio: 'ignore' });
     fs.writeFileSync(path.join(modSentinelWs, 'src', 'My Module.v2.js'), 'export const x = 1;\n', 'utf8');
     execFileSync('git', ['add', '.'], { cwd: modSentinelWs, stdio: 'ignore' });
-    const modElicit = autoElicitSessionKnowledge(modSentinelWs);
-    const modCand = modElicit.suggested_candidates.find(c => c.slug.endsWith('-session-patterns'));
-    assert.equal(modCand?.slug, 'my-module-v2-session-patterns', 'Module slug must be sanitized to kebab-case');
+    const modSnap = getWorkspaceSessionSnapshot(modSentinelWs);
+    assert.equal(modSnap.has_uncommitted_changes, true);
+    assert.ok(modSnap.modified_files.some(f => f.file.includes('My Module.v2.js')));
 
     // 4. telemetry: null details and non-string stderr must not throw
     recordTelemetryEvent('ws-pkg-mgr', 'test_pass', null);
@@ -2952,14 +2974,14 @@ meta:
       stdio: 'ignore'
     });
     const arch51Res = mineGitHistoryMemories(arch51Repo, { maxCommits: 5 });
-    assert.equal(arch51Res.candidates.length, 1, 'Commit body containing COMMIT: must not split commit record');
-    assert.equal(arch51Res.candidates[0].domain, 'general', 'Substring words (explicit/json/gotcha) must not misclassify domain');
+    assert.equal(arch51Res.commits.length, 1, 'Commit body containing COMMIT: must not split commit record');
+    assert.ok(arch51Res.commits[0].body.includes('COMMIT: fake body header'));
 
     const gitlabWs51 = path.join(tempRoot, 'gitlab-ws-51');
     fs.mkdirSync(path.join(gitlabWs51, '.github', 'workflows'), { recursive: true });
     fs.writeFileSync(path.join(gitlabWs51, '.gitlab-ci.yml'), 'stages:\n  - test\n', 'utf8');
     const bootGitlab = bootstrapRepoMemories(gitlabWs51);
-    assert.ok(bootGitlab.some(c => c.slug === 'ci-pipeline-conventions'), 'GitLab CI must be discovered even when .github/workflows/ exists but is empty');
+    assert.ok(bootGitlab.discoveredArtifacts.some(c => c.path === '.gitlab-ci.yml' && c.category === 'ci-cd'), 'GitLab CI must be discovered even when .github/workflows/ exists but is empty');
 
     const dream51Ws = path.join(tempRoot, 'dream-51-ws');
     fs.mkdirSync(path.join(dream51Ws, '.agents', 'rules', 'memory'), { recursive: true });
@@ -3001,11 +3023,11 @@ meta:
     });
     const drift51Res = detectContradictionsAndDrift(drift51Ws);
     assert.ok(
-      drift51Res.contradictions.some(c =>
+      drift51Res.overlapping_pairs.some(c =>
         (c.slug_a === 'sentence-contra-rule-a' && c.slug_b === 'sentence-contra-rule-b') ||
         (c.slug_a === 'sentence-contra-rule-b' && c.slug_b === 'sentence-contra-rule-a')
       ),
-      'Affirmative sentence after negated sentence must be recognized by hasAffirmativeToolMention'
+      'Identical-trigger rules must be surfaced in overlapping_pairs for host-agent contradiction review'
     );
     assert.equal(
       drift51Res.drifts.some(d => d.slug === 'k8s-node-and-url-rule'),
@@ -3057,19 +3079,19 @@ meta:
     assert.throws(() => parseCliArgs(['--port', 'not-a-number']), /Invalid port number/);
 
     // 7. syran edge cases & MCP isError propagation
-    assert.ok(evaluateProbability([null]).error, 'evaluateProbability([null]) must return structured error');
-    const zeroPriorRes = evaluateProbability([{ label: 'H1' }, { label: 'H2' }], '0');
-    assert.equal(zeroPriorRes.prior_probability, 0.01, "String '0' prior must clamp to 0.01 rather than falling back to 0.5");
-    assert.equal(evaluateArchitecturalTradeoffs([{ name: 'A', scores: { c: 1 } }, null]).status, 'error');
+    assert.equal(evaluateProbability([null]).status, 'error', 'evaluateProbability([null]) must return structured error');
+    const badProbInputs = evaluateProbability([{ label: 'H1' }, { label: 'H2' }]);
+    assert.equal(badProbInputs.status, 'error', 'Missing weight/risk/prior/provenance must return structured error');
+    assert.equal(evaluateArchitecturalTradeoffs([{ name: 'A', scores: { c: 1 } }, null], [{ name: 'c', weight: 1, direction: 'maximize', provenance: 'measured' }]).status, 'error');
     const infWeightRes = evaluateArchitecturalTradeoffs(
       [{ name: 'A', scores: { c: 1 } }, { name: 'B', scores: { c: 2 } }],
-      [{ name: 'c', weight: Infinity }]
+      [{ name: 'c', weight: Infinity, direction: 'maximize', provenance: 'measured' }]
     );
-    assert.equal(Number.isFinite(infWeightRes.utilityRanking[0].utilityScore), true, 'Infinity weight must not cause NaN utility');
+    assert.equal(infWeightRes.status, 'error', 'Infinity weight must return structured error instead of silent fallback');
 
     const syranMcp51 = path.resolve(process.cwd(), 'plugins', 'syran-persona', 'mcp-server', 'index.js');
     const syranErrRun = spawnSync(process.execPath, [syranMcp51], {
-      input: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'syran_consult', arguments: { query: '' } } }) + '\n',
+      input: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'syran_evaluate_probability', arguments: { hypotheses: [] } } }) + '\n',
       encoding: 'utf8'
     });
     const syranErrJson = JSON.parse(syranErrRun.stdout.trim().split('\n')[0]);
@@ -3179,8 +3201,9 @@ meta:
     const hitB = searchB.find(r => r.slug === 'shared-tele-slug');
     const nodeA = getKnowledgeGraphData(repoA).nodes.find(n => n.slug === 'shared-tele-slug');
     const nodeB = getKnowledgeGraphData(repoB).nodes.find(n => n.slug === 'shared-tele-slug');
-    assert.ok(hitA && hitA.efficacyScore < 1.0, `Repo A test failures must reduce Repo A efficacyScore (got ${hitA?.efficacyScore})`);
-    assert.equal(hitB?.efficacyScore, 1.0, 'Repo A test failures must NOT contaminate Repo B search efficacyScore');
+    assert.ok(hitA && hitA.efficacyStatus === 'verified' && hitA.efficacyScore < 1.0, `Repo A test failures must reduce Repo A efficacyScore (got ${hitA?.efficacyScore})`);
+    assert.equal(hitB?.efficacyStatus, 'unverified', 'Repo A test failures must NOT contaminate Repo B efficacyStatus');
+    assert.equal(hitB?.efficacyScore, null, 'Repo B untested entry must remain null efficacyScore');
     assert.equal(nodeB?.efficacy_score, 1.0, 'Repo A test failures must NOT contaminate Repo B graph efficacy_score');
     assert.ok(nodeA && nodeA.efficacy_score < 1.0, 'Repo A graph node must reflect Repo A efficacy degradation');
 
@@ -3243,25 +3266,32 @@ meta:
     assert.ok(studioHtml52.includes('window.__KC_VENDOR_D3__'), 'Vendored D3 bundle must be inlined in Studio HTML');
     assert.equal(/<script\s+[^>]*src=/i.test(studioHtml52), false, 'Studio HTML must not reference external CDN scripts');
 
-    // 52.6 Syran uniform prior & mixed h.prior mass distribution
-    const uniformSyran = evaluateProbability([
-      { label: 'Hyp A', weight: 0.6 },
-      { label: 'Hyp B', weight: 0.6 },
-      { label: 'Hyp C', weight: 0.6 }
+    // 52.6 Syran explicit uniform & asymmetric priors (strict zero-default rejection on omitted priors)
+    const missingPriorSyran = evaluateProbability([
+      { label: 'Hyp A', weight: 0.6, risk: 0.2, provenance: 'estimated' },
+      { label: 'Hyp B', weight: 0.6, risk: 0.2, provenance: 'estimated' }
     ]);
-    assert.equal(uniformSyran.evaluations[0].probability, '33.33%', '3 hypotheses with omitted prior must evaluate to 33.33% each');
+    assert.equal(missingPriorSyran.status, 'error', 'Omitted priors must return error instead of silent uniform fallback');
+
+    const uniformSyran = evaluateProbability([
+      { label: 'Hyp A', weight: 0.6, risk: 0.2, prior: 1 / 3, provenance: 'estimated' },
+      { label: 'Hyp B', weight: 0.6, risk: 0.2, prior: 1 / 3, provenance: 'estimated' },
+      { label: 'Hyp C', weight: 0.6, risk: 0.2, prior: 1 / 3, provenance: 'estimated' }
+    ]);
+    assert.equal(uniformSyran.evaluations[0].probability, '33.33%', '3 hypotheses with explicit 1/3 priors must evaluate to 33.33% each');
     assert.equal(uniformSyran.evaluations[1].probability, '33.33%');
     assert.equal(uniformSyran.evaluations[2].probability, '33.33%');
 
     const mixedSyran = evaluateProbability([
-      { label: 'Known', prior: 0.6, weight: 0.5 },
-      { label: 'Unknown 1', weight: 0.5 },
-      { label: 'Unknown 2', weight: 0.5 }
+      { label: 'Known', prior: 0.6, weight: 0.5, risk: 0.1, provenance: 'measured' },
+      { label: 'Unknown 1', prior: 0.2, weight: 0.5, risk: 0.3, provenance: 'estimated' },
+      { label: 'Unknown 2', prior: 0.2, weight: 0.5, risk: 0.3, provenance: 'estimated' }
     ]);
     const u1 = mixedSyran.evaluations.find(h => h.label === 'Unknown 1');
     const u2 = mixedSyran.evaluations.find(h => h.label === 'Unknown 2');
-    assert.equal(u1.posterior_probability, 0.2, 'Remaining prior mass (0.4) must be split evenly across unspecified hypotheses');
+    assert.equal(u1.posterior_probability, 0.2, 'Explicit 0.2 priors with equal weights must yield 0.2 posterior');
     assert.equal(u2.posterior_probability, 0.2);
+    assert.equal(mixedSyran.provenance_summary.overall, 'mixed');
 
     // 52.7 MCP schema enum + JSON-RPC error response
     const kcMcp52 = path.resolve(process.cwd(), 'plugins', 'knowledge-capture', 'mcp-server', 'index.js');
@@ -3296,22 +3326,14 @@ meta:
       execFileSync('git', ['commit', '-m', `fix: minor tweak ${i}`], { cwd: arch52Repo, stdio: 'ignore' });
     }
     const arch52Res = mineGitHistoryMemories(arch52Repo, { maxCommits: 20, limit: 5 });
-    assert.ok(arch52Res.candidates.some(c => c.description.includes('revert: roll back broken deploy')),
+    assert.ok(arch52Res.commits.some(c => c.subject.includes('revert: roll back broken deploy')),
       'Archeology scanner must surface older high-signal revert commit ahead of routine fix commits');
 
     const sentinel52Ws = path.join(tempRoot, 'sentinel-52-ws');
     fs.mkdirSync(path.join(sentinel52Ws, '.agents', 'rules', 'memory'), { recursive: true });
-    const sentinel52Res = autoElicitSessionKnowledge(sentinel52Ws, {
-      userFeedback: ['Always use uv for Python packaging instead of pip', 'Never use var in JavaScript'],
-      transcript: [
-        'Error: ECONNREFUSED 127.0.0.1:5432',
-        'TypeError: Cannot read properties of undefined (reading foo)'
-      ].join('\n')
-    });
-    assert.ok(sentinel52Res.suggested_candidates.some(c => c.slug.includes('directive') || c.slug.includes('preference')),
-      'Session sentinel must capture Always/Never user directives');
-    const debugCands = sentinel52Res.suggested_candidates.filter(c => c.elicited_from === 'zero_code_debugging');
-    assert.equal(debugCands.length, 2, 'Session sentinel must capture up to 2 distinct debug error candidates');
+    const sentinel52Res = getWorkspaceSessionSnapshot(sentinel52Ws);
+    assert.equal(sentinel52Res.has_uncommitted_changes, false);
+    assert.equal(sentinel52Res.elicitation_prompt_recommended, false);
 
     const boot52Ws = path.join(tempRoot, 'boot-52-ws');
     fs.mkdirSync(path.join(boot52Ws, '.agents', 'rules', 'memory'), { recursive: true });
@@ -3320,10 +3342,10 @@ meta:
     fs.writeFileSync(path.join(boot52Ws, 'eslint.config.mjs'), 'export default [];\n', 'utf8');
     fs.writeFileSync(path.join(boot52Ws, '.nvmrc'), 'v20.11.0\n', 'utf8');
     const boot52 = bootstrapRepoMemories(boot52Ws);
-    assert.ok(boot52.some(c => c.slug === 'go-module-toolchain'), 'Bootstrap scanner must detect go.mod');
-    assert.ok(boot52.some(c => c.slug === 'typescript-compiler-standards'), 'Bootstrap scanner must detect tsconfig.json');
-    assert.ok(boot52.some(c => c.slug === 'eslint-code-standards'), 'Bootstrap scanner must detect eslint.config.mjs');
-    assert.ok(boot52.some(c => c.slug === 'node-runtime-version-pin'), 'Bootstrap scanner must detect .nvmrc');
+    assert.ok(boot52.discoveredArtifacts.some(c => c.path === 'go.mod'), 'Bootstrap scanner must inventory go.mod');
+    assert.ok(boot52.discoveredArtifacts.some(c => c.path === 'tsconfig.json'), 'Bootstrap scanner must inventory tsconfig.json');
+    assert.ok(boot52.discoveredArtifacts.some(c => c.path === 'eslint.config.mjs'), 'Bootstrap scanner must inventory eslint.config.mjs');
+    assert.ok(boot52.discoveredArtifacts.some(c => c.path === '.nvmrc'), 'Bootstrap scanner must inventory .nvmrc');
 
     saveMemoryEntry(boot52Ws, {
       layer: 'workspace',
@@ -3413,7 +3435,8 @@ meta:
     correlateTestExecutionEfficacy(ws53A, {
       command: 'npm test',
       exitCode: 1,
-      stderr: 'Assertion failed in shared-53-rule check'
+      stderr: 'Assertion failed in shared-53-rule check',
+      slugs: ['shared-53-rule']
     });
     const teleDb53 = getDatabase();
     const teleRow53A = teleDb53.prepare(
@@ -3424,7 +3447,7 @@ meta:
     ).get(normalizeWorkspaceId(ws53B), 'workspace', 'shared-53-rule');
     assert.equal(teleRow53A.applied_count, 1);
     assert.equal(teleRow53A.test_fail_count, 1, 'correlateTestExecutionEfficacy must correlate against matching workspace partition');
-    assert.equal(teleRow53B, undefined, 'correlateTestExecutionEfficacy must not contaminate workspace B when slugs are omitted');
+    assert.equal(teleRow53B, undefined, 'correlateTestExecutionEfficacy must not contaminate workspace B');
 
     // 53.2 Studio CORS preflight for file:// (Origin: null) vs cross-site rejection
     const studio53 = await startStudioServer(ws53A, { port: 0, autoOpen: false });
@@ -3633,9 +3656,9 @@ related: [keep-target-53]
         { name: 'Microservices', scores: { cost: 9, latency: 1, throughput: 100 } }
       ],
       [
-        { name: 'cost', weight: 10, direction: 'minimize' },
-        { name: 'latency', weight: 1, direction: 'minimize' },
-        { name: 'throughput', weight: 0, direction: 'maximize' }
+        { name: 'cost', weight: 10, direction: 'minimize', provenance: 'measured' },
+        { name: 'latency', weight: 1, direction: 'minimize', provenance: 'measured' },
+        { name: 'throughput', weight: 0, direction: 'maximize', provenance: 'measured' }
       ]
     );
     assert.equal(syranTrade53.optimalCandidate, 'Monolith');
@@ -4267,18 +4290,8 @@ related: [keep-target-53]
       assert.ok(fs.readFileSync(conflictFlatFile55, 'utf8').includes('Untouched flat copy'), 'Explicit privatePath must take precedence over flat file');
 
       // 55.7 Session sentinel content blocks / >512 KB tail & ingestTeamAdr frontmatter stripping
-      const bigJsonlPath55 = path.join(tempRoot, 't55-big-session.jsonl');
-      const padLine55 = JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: 'x'.repeat(2048) } }) + '\n';
-      fs.writeFileSync(bigJsonlPath55, padLine55.repeat(270) + JSON.stringify({
-        type: 'user',
-        message: { role: 'user', content: [{ type: 'text', text: 'Always use pnpm instead of npm in this repo.' }] }
-      }) + '\n', 'utf8');
-      assert.ok(fs.statSync(bigJsonlPath55).size > 512 * 1024, 'Transcript test file must exceed 512 KB');
-      const tailElicit55 = autoElicitSessionKnowledge(graphWs55, { transcript_path: bigJsonlPath55 });
-      assert.equal(tailElicit55.elicitation_needed, true, 'Sentinel must detect preference in >512 KB JSONL tail');
-      const prefCand55 = tailElicit55.suggested_candidates.find(c => c.type === 'preference');
-      assert.ok(prefCand55, 'Sentinel must extract Claude Code content block array preference');
-      assert.equal(prefCand55.suggested_body.includes('"}]'), false, 'Extracted content block text must not leak JSON syntax');
+      const snap55 = getWorkspaceSessionSnapshot(graphWs55);
+      assert.equal(typeof snap55.elicitation_prompt_recommended, 'boolean');
 
       const adrDir55 = path.join(graphWs55, 'docs');
       fs.mkdirSync(adrDir55, { recursive: true });
@@ -4352,11 +4365,11 @@ related: [keep-target-53]
 
       const driftMultiRes55 = detectContradictionsAndDrift(driftMultiWs55);
       assert.ok(
-        driftMultiRes55.contradictions.some(c =>
+        driftMultiRes55.overlapping_pairs.some(c =>
           (c.slug_a === 'shared-rule' && c.slug_b === 'ws-npm-rule') ||
           (c.slug_b === 'shared-rule' && c.slug_a === 'ws-npm-rule')
         ),
-        'Shadowed team-b:shared-rule must not suppress contradictions on active team-a:shared-rule'
+        'Shadowed team-b:shared-rule must not suppress overlap detection on active team-a:shared-rule'
       );
       assert.equal(
         driftMultiRes55.drifts.some(d => String(d.detail || '').includes('/etc/nginx/nginx.conf') || String(d.detail || '').includes('nginx.conf')),
@@ -4492,26 +4505,11 @@ related: [keep-target-53]
       assert.ok(!remainingOv56.includes('t-a') && remainingOv56.includes('t-b'), 'adopt_team must only remove resolved target slug from overrides');
       removeTeamRepository(ws56, { slug: 'team-56-inactive', cleanDisk: true });
 
-      // 56.3 Session sentinel hardening
+      // 56.3 Deterministic session snapshot hardening
       const sentinelWs56 = path.join(tempRoot, 't56-sentinel-ws');
       fs.mkdirSync(sentinelWs56, { recursive: true });
-      const missingTrRes56 = autoElicitSessionKnowledge(sentinelWs56, { transcript_path: path.join(tempRoot, 'missing-56.jsonl') });
-      assert.equal(missingTrRes56.elicitation_needed, false, 'Missing transcript file must not trigger empty-string preference false positive');
-
-      const toolResultJsonl56 = path.join(tempRoot, 't56-toolresult.jsonl');
-      fs.writeFileSync(toolResultJsonl56, [
-        JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', content: 'Always use yarn in external README.' }] } }),
-        JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: 'Checked file.' } })
-      ].join('\n') + '\n', 'utf8');
-      const toolResultRes56 = autoElicitSessionKnowledge(sentinelWs56, { transcript_path: toolResultJsonl56 });
-      assert.equal(toolResultRes56.suggested_candidates.some(c => c.type === 'preference'), false, 'tool_result text must not be extracted as user preference');
-
-      const redosStart56 = Date.now();
-      autoElicitSessionKnowledge(sentinelWs56, { transcript: 'I prefer ' + 'a '.repeat(400) + 'trailing' });
-      assert.ok(Date.now() - redosStart56 < 200, 'preferMatch regex must complete in O(n) without catastrophic backtracking');
-
-      const strExitRes56 = autoElicitSessionKnowledge(sentinelWs56, { recentCommands: [{ command: 'npm test', exitCode: '1', stderr: 'TypeError: boom' }] });
-      assert.equal(strExitRes56.elicitation_needed, true, 'Numeric string exitCode "1" must trigger debug signal');
+      const snapRes56 = getWorkspaceSessionSnapshot(sentinelWs56);
+      assert.equal(snapRes56.elicitation_prompt_recommended, false, 'Non-git clean directory must not recommend elicitation');
 
       // 56.4 DB / Retrieval / Embeddings / Telemetry hardening
       const subDirA56 = path.join(storage56, 'private', 'sub-a');
@@ -4542,11 +4540,10 @@ related: [keep-target-53]
       resetOnnxState();
 
       recordMemoryEfficacy('old-applied-56', 'applied', { workspaceRoot: ws56, layer: 'workspace' });
-      const corrDb56 = getDatabase();
-      corrDb56.prepare("UPDATE telemetry SET last_applied = '2025-01-01T00:00:00.000Z' WHERE slug = 'old-applied-56'").run();
-      recordMemoryEfficacy('fresh-recalled-56', 'recall', { workspaceRoot: ws56, layer: 'workspace' });
-      const corrRes56 = correlateTestExecutionEfficacy(ws56, { command: 'npm test', exitCode: 0 });
-      assert.ok(corrRes56.correlatedSlugs.includes('fresh-recalled-56'), 'Test correlation must pick latest of MAX(last_applied, last_recalled)');
+      const corrErr56 = correlateTestExecutionEfficacy(ws56, { command: 'npm test', exitCode: 0 });
+      assert.equal(corrErr56.status, 'error', 'correlateTestExecutionEfficacy must reject omitted slugs');
+      const corrRes56 = correlateTestExecutionEfficacy(ws56, { command: 'npm test', exitCode: 0, slugs: ['old-applied-56'] });
+      assert.ok(corrRes56.correlatedSlugs.includes('old-applied-56'), 'Explicit slugs must be correlated cleanly');
 
       emitTelemetryEvent('flush-test-56', 'recall', { workspaceRoot: ws56, layer: 'workspace' });
       flushPendingTelemetry();
@@ -4707,9 +4704,8 @@ related: [keep-target-53]
       assert.equal(rUnknownTool57?.error?.code, -32602, 'Unknown tool inside tools/call must return JSON-RPC -32602');
       const rMissingExit57 = mcpReplies57.find(r => r.id === 2);
       assert.equal(rMissingExit57?.result?.isError, true, 'correlate_test_efficacy must reject missing numeric exitCode');
-      const rElicitIgnorePath57 = mcpReplies57.find(r => r.id === 3);
-      const elicitParsed57 = JSON.parse(rElicitIgnorePath57.result.content[0].text);
-      assert.equal(JSON.stringify(elicitParsed57).includes('secret-token-xyz'), false, 'MCP auto_elicit_session_knowledge must not read arbitrary transcript_path');
+      const rElicitRetired57 = mcpReplies57.find(r => r.id === 3);
+      assert.equal(rElicitRetired57?.error?.code, -32602, 'Retired MCP tool auto_elicit_session_knowledge must return JSON-RPC -32602');
       assert.equal(fs.existsSync(path.join(attackerDir57, 'pwned.html')), false, 'MCP render_visual_memory_studio must ignore caller artifactDir/fileName');
       assert.equal(fs.existsSync(path.join(tempRoot, 'pwned.html')), false, 'MCP render_visual_memory_studio must never write escaped fileName');
 
@@ -4826,9 +4822,9 @@ related: [keep-target-53]
       const driftElapsed57 = Date.now() - t0Drift57;
       assert.ok(driftElapsed57 < 500, `drift-detector must avoid ReDoS (took ${driftElapsed57}ms)`);
       assert.equal(
-        driftRes57.contradictions.some(c => (c.slug_a === 'nodesc-a' && c.slug_b === 'nodesc-b') || (c.slug_a === 'nodesc-b' && c.slug_b === 'nodesc-a')),
+        driftRes57.overlapping_pairs.some(c => (c.slug_a === 'nodesc-a' && c.slug_b === 'nodesc-b') || (c.slug_a === 'nodesc-b' && c.slug_b === 'nodesc-a')),
         false,
-        'Entries without description must not produce false contradictions via default fallback'
+        'Entries without description must not produce false overlap pairs via default fallback'
       );
       assert.equal(
         driftRes57.drifts.some(d => d.slug === 'neg-comma' && d.type === 'runtime_engine_drift'),
@@ -4836,7 +4832,7 @@ related: [keep-target-53]
         'Non-runtime phrasing "worker node 12" must not trigger runtime_engine_drift'
       );
 
-      // Dream layer separation, related preservation & targetSlug collision avoidance
+      // Dream layer separation & related preservation (no mechanical targetSlug)
       const dreamWs57 = path.join(tempRoot, 't57-dream-ws');
       fs.mkdirSync(path.join(dreamWs57, '.agents', 'rules', 'memory'), { recursive: true });
       saveMemoryEntry(dreamWs57, { layer: 'workspace', slug: 'k8s-cpu-57', domain: 'k8s', description: 'When configuring Kubernetes pod CPU resource limits and requests', related: ['cluster-ops'], body: 'Always set Kubernetes pod CPU requests and limits.' });
@@ -4848,7 +4844,7 @@ related: [keep-target-53]
       assert.ok(wsCluster57, 'Dream synthesizer must cluster similar workspace entries');
       assert.equal(wsCluster57.layer, 'workspace', 'Dream synthesizer must scope cluster to workspace layer');
       assert.equal(wsCluster57.memberSlugs.includes('k8s-priv-57'), false, 'Dream synthesizer must not mix workspace and private writable entries in one cluster');
-      assert.notEqual(wsCluster57.targetSlug, 'k8s-consolidated-guidelines', 'Dream synthesizer must avoid colliding with existing slug k8s-consolidated-guidelines');
+      assert.equal('targetSlug' in wsCluster57, false, 'Dream clustering must defer targetSlug naming to host agent');
       assert.ok(wsCluster57.related.includes('cluster-ops') && wsCluster57.related.includes('oom-guard'), 'Dream synthesizer must preserve union of related links');
 
       // Archeology on 0-commit repo & nested subdir
@@ -4858,7 +4854,7 @@ related: [keep-target-53]
       execFileSync('git', ['init', '-b', 'main'], { cwd: emptyGit57, stdio: 'ignore' });
       const archEmpty57 = mineGitHistoryMemories(emptySub57);
       assert.equal(archEmpty57.status, 'SUCCESS', 'Archeology must handle 0-commit git repo in nested subdir cleanly');
-      assert.equal(archEmpty57.scannedCommits, 0);
+      assert.equal(archEmpty57.commits_analyzed, 0);
 
       // --- 57.4 Core, YAML, Promotion, Conflict & Sync ---
       const crlfRoundTrip57 = parseYamlFrontmatter(
@@ -4976,14 +4972,9 @@ related: [keep-target-53]
       const mergedDisk57 = parseYamlFrontmatter(fs.readFileSync(path.join(storage57, 'private', 'conflict-priv-57.md'), 'utf8'));
       assert.equal(mergedDisk57.frontmatter.description, 'Updated trigger via alias', 'merge_both must map trigger alias to description');
 
-      // session-sentinel inline Claude Code transcript + trailing-token error regex
-      const inlineElicit57 = autoElicitSessionKnowledge(ws57, {
-        transcript: [{ type: 'user', message: { role: 'user', content: [{ type: 'text', text: 'Always prefer vitest over jest in unit tests.' }] } }],
-        errorLogs: ['TypeError: Cannot read properties of undefined']
-      });
-      assert.equal(inlineElicit57.elicitation_needed, true);
-      assert.ok(inlineElicit57.suggested_candidates.some(c => c.elicited_from === 'user_feedback' && c.slug.includes('vitest')), 'Inline Claude Code transcript blocks must be normalized');
-      assert.ok(inlineElicit57.suggested_candidates.some(c => c.type === 'tool-gotcha'), 'Trailing-token TypeError message must be extracted');
+      // session-sentinel deterministic snapshot check on ws57
+      const snap57 = getWorkspaceSessionSnapshot(ws57);
+      assert.equal(typeof snap57.recent_memory_captures, 'number');
 
       // --- 57.5 Graph, Studio & CLIs ---
       const graphWs57 = path.join(tempRoot, 't57-graph-ws');
@@ -5121,7 +5112,7 @@ related: [keep-target-53]
       assert.equal(mcpZodRun57.status, 0, `MCP Zod validation run failed: ${mcpZodRun57.stderr}`);
       const mcpZodLines57 = mcpZodRun57.stdout.trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
       const toolsList57 = mcpZodLines57.find(r => r.id === 1)?.result?.tools || [];
-      assert.equal(toolsList57.length, 27, 'MCP tools/list must expose all 27 registered tools');
+      assert.equal(toolsList57.length, 23, 'MCP tools/list must expose all 23 registered deterministic tools');
       for (const toolDef of toolsList57) {
         assert.equal(toolDef.inputSchema?.type, 'object', `Tool ${toolDef.name} inputSchema must be a valid JSON Schema object`);
         assert.equal(toolDef.inputSchema?.$schema, undefined, `Tool ${toolDef.name} inputSchema must omit $schema header`);
@@ -5599,6 +5590,121 @@ related: [keep-target-53]
     assert.deepEqual(real[2].remainingBranches, ['master']);
   }
   console.log('  ✔ Passed: syran-clean-repos cleans merged branches, pulls latest, skips dirty repos, and preserves unmerged work.\n');
+
+  // ==========================================
+  // TEST 61: Deterministic MCP Boundaries (syran-persona v2.0.0 & knowledge-capture v3.0.0)
+  // ==========================================
+  console.log('Test 61: Deterministic MCP Contracts, Zero-Default Guards, Strict Zod Bounds & CQS Purity...');
+  {
+    const syranMcp61 = path.resolve(process.cwd(), 'plugins', 'syran-persona', 'mcp-server', 'index.js');
+    const syranCalls61 = [
+      JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+      JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'syran_get_status', arguments: {} } }),
+      JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'syran_analyze_fallacies', arguments: { argument: 'already spent' } } }),
+      JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'syran_consult', arguments: { query: 'test' } } }),
+      JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'syran_evaluate_tradeoffs', arguments: { options: [{ name: 'A', scores: { x: 1 } }, { name: 'B', scores: { x: 2 } }] } } })
+    ].join('\n') + '\n';
+
+    const syranRun61 = spawnSync(process.execPath, [syranMcp61], { input: syranCalls61, encoding: 'utf8' });
+    assert.equal(syranRun61.status, 0, `Syran MCP run failed: ${syranRun61.stderr}`);
+    const syranMsgs61 = syranRun61.stdout.trim().split('\n').map(l => JSON.parse(l));
+
+    const syranToolNames61 = syranMsgs61[0].result.tools.map(t => t.name);
+    assert.deepEqual(
+      syranToolNames61,
+      ['syran_get_status', 'syran_evaluate_probability', 'syran_evaluate_tradeoffs'],
+      'syran-logic MCP tools/list must expose strictly the 3 deterministic tools'
+    );
+
+    const statusPayload61 = JSON.parse(syranMsgs61[1].result.content[0].text);
+    assert.equal(statusPayload61.ok, true);
+    assert.equal(statusPayload61.server, 'syran-logic');
+    assert.equal(statusPayload61.version, '2.0.0');
+    assert.deepEqual(statusPayload61.active_tools, syranToolNames61);
+    assert.equal(statusPayload61.checks.manifest_file.valid_json, true);
+    assert.equal(statusPayload61.checks.directives_file.within_hook_budget, true);
+    assert.equal('directives' in statusPayload61, false, 'syran_get_status must not emit hardcoded directive booleans');
+    assert.equal('directives_preview' in statusPayload61, false, 'syran_get_status must not emit directives_preview');
+
+    assert.equal(syranMsgs61[2].error.code, -32601, 'Removed syran_analyze_fallacies must return JSON-RPC -32601');
+    assert.equal(syranMsgs61[3].error.code, -32601, 'Removed syran_consult must return JSON-RPC -32601');
+    assert.equal(syranMsgs61[4].result.isError, true, 'Missing criteria on syran_evaluate_tradeoffs must return isError: true');
+
+    // Syran edge cases: tie break-even (deltaU = 0 => weightDeltaRequired = 0) & strictly dominant winner
+    const tieTrade61 = evaluateArchitecturalTradeoffs(
+      [
+        { name: 'Opt A', scores: { a: 10, b: 0 } },
+        { name: 'Opt B', scores: { a: 0, b: 10 } }
+      ],
+      [
+        { name: 'a', weight: 1, direction: 'maximize', provenance: 'measured' },
+        { name: 'b', weight: 1, direction: 'maximize', provenance: 'measured' }
+      ]
+    );
+    assert.equal(tieTrade61.status, 'COMPLETE');
+    assert.equal(tieTrade61.pivotAnalysis.weightDeltaRequired, 0, 'Tied options must yield weightDeltaRequired = 0');
+
+    const dominantTrade61 = evaluateArchitecturalTradeoffs(
+      [
+        { name: 'Dominant', scores: { a: 10, b: 1 } },
+        { name: 'Inferior', scores: { a: 2, b: 9 } }
+      ],
+      [
+        { name: 'a', weight: 1, direction: 'maximize', provenance: 'measured' },
+        { name: 'b', weight: 1, direction: 'minimize', provenance: 'measured' }
+      ]
+    );
+    assert.equal(dominantTrade61.pivotAnalysis.criticalDimension, 'None');
+    assert.deepEqual(dominantTrade61.sensitivityAnalysis, []);
+
+    // Knowledge-Capture v3.0.0 MCP contract, Zod bounds & CQS zero-write verification
+    const kcMcp61 = path.resolve(process.cwd(), 'plugins', 'knowledge-capture', 'mcp-server', 'index.js');
+    const cqsWs61 = path.join(tempRoot, 'kc-cqs-61');
+    const cqsStorage61 = path.join(tempRoot, 'kc-cqs-storage-61');
+    fs.mkdirSync(path.join(cqsWs61, '.agents', 'rules', 'memory'), { recursive: true });
+    fs.mkdirSync(cqsStorage61, { recursive: true });
+    fs.writeFileSync(path.join(cqsWs61, '.agents', 'rules', 'memory', 'cqs-canary.md'), '---\nname: cqs-canary\ntype: convention\ndomain: testing\ndescription: When validating strict CQS read queries\nverified: 2026-12-01\n---\n# CQS Canary\nPure read query test.\n', 'utf8');
+
+    const kcCalls61 = [
+      JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+      JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'get_memory_content', arguments: { workspaceRoot: cqsWs61 } } }),
+      JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'search_memories', arguments: { query: 'CQS', minConfidence: 50, workspaceRoot: cqsWs61 } } }),
+      JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'save_memory_entry', arguments: { layer: 'workspace', slug: 'missing-type-domain', description: 'Missing required fields', workspaceRoot: cqsWs61 } } }),
+      JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'correlate_test_efficacy', arguments: { exitCode: 0, workspaceRoot: cqsWs61 } } }),
+      JSON.stringify({ jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'manage_team_repositories', arguments: { action: 'activate', workspaceRoot: cqsWs61 } } }),
+      JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'search_memories', arguments: { query: 'strict CQS read queries', workspaceRoot: cqsWs61 } } })
+    ].join('\n') + '\n';
+
+    const kcRun61 = spawnSync(process.execPath, [kcMcp61], {
+      input: kcCalls61,
+      env: { ...process.env, KC_STORAGE_DIR: cqsStorage61, KC_EMBEDDING_ENGINE: 'heuristic' },
+      encoding: 'utf8'
+    });
+    assert.equal(kcRun61.status, 0, `KC MCP run failed: ${kcRun61.stderr}`);
+    const kcMsgs61 = kcRun61.stdout.trim().split('\n').map(l => JSON.parse(l));
+
+    const kcToolNames61 = kcMsgs61[0].result.tools.map(t => t.name);
+    assert.equal(kcToolNames61.length, 23, `knowledge-capture MCP tools/list must expose exactly 23 deterministic tools (got ${kcToolNames61.length})`);
+    for (const retired of ['auto_elicit_session_knowledge', 'generate_knowledge_graph_html', 'get_memory_graph_neighbors', 'proactive_memory_probe']) {
+      assert.equal(kcToolNames61.includes(retired), false, `Retired tool '${retired}' must not appear in tools/list`);
+    }
+    assert.equal(kcMsgs61[1].result.isError, true, 'get_memory_content without slug/slugs must fail validation');
+    assert.equal(kcMsgs61[2].result.isError, true, 'search_memories with minConfidence > 1 must fail validation');
+    assert.equal(kcMsgs61[3].result.isError, true, 'save_memory_entry without explicit type/domain must fail validation');
+    assert.equal(kcMsgs61[4].result.isError, true, 'correlate_test_efficacy without slugs must fail validation');
+    assert.equal(kcMsgs61[5].result.isError, true, 'manage_team_repositories(action="activate") without slug must fail validation');
+
+    const cqsSearchPayload61 = JSON.parse(kcMsgs61[6].result.content[0].text);
+    assert.ok(Array.isArray(cqsSearchPayload61) && cqsSearchPayload61.length >= 1);
+    assert.equal(cqsSearchPayload61[0].embeddingProvider, 'heuristic-128');
+    assert.equal(cqsSearchPayload61[0].efficacyStatus, 'unverified');
+    assert.equal(cqsSearchPayload61[0].efficacyScore, null);
+    // Strict CQS: default search_memories (recordRecall omitted/false) must NOT write telemetry.json or telemetry rows
+    assert.equal(fs.existsSync(path.join(cqsStorage61, 'telemetry.json')), false, 'Pure CQS search must not write telemetry.json by default');
+    const kcAgentsLen61 = fs.readFileSync(path.resolve('plugins/knowledge-capture/rules/AGENTS.md'), 'utf8').length;
+    assert.ok(kcAgentsLen61 < 9500, `knowledge-capture AGENTS.md must stay under 9500 chars (got ${kcAgentsLen61})`);
+  }
+  console.log('  ✔ Passed: Deterministic MCP contracts, zero-default guards, bounded Zod schemas, and strict CQS verified.\n');
 
   console.log('============================================================');
   console.log('🎉 ALL TESTS PASSED SUCCESSFULLY!');

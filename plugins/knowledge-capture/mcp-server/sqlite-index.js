@@ -59,7 +59,7 @@ export {
 } from './db/telemetry.js';
 
 export {
-  proactiveMemoryProbe
+  getWorkspaceSessionSnapshot
 } from './core/session-sentinel.js';
 
 export {

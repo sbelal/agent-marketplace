@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { autoElicitSessionKnowledge } from '../mcp-server/memory-service.js';
+import { getWorkspaceSessionSnapshot } from '../mcp-server/memory-service.js';
 import {
   getStdinPayload,
   resolveHookWorkspace,
@@ -12,11 +12,10 @@ import {
 /**
  * SessionEnd / Stop Lifecycle Hook Handler for Knowledge Capture
  *
- * Runs upon session termination, turn stop, or compaction warning to:
- * 1. Audit uncommitted changes in the workspace
- * 2. Check if knowledge was captured during this session
- * 3. Proactively prompt the agent or developer to capture tacit knowledge before context loss
- * 4. Outputs injectSteps system message (Antigravity) or plaintext (Claude Code)
+ * Pure deterministic sentinel triggered on session exit or compaction to:
+ * 1. Inspect uncommitted workspace files via git status
+ * 2. Count recent memory writes within the session window
+ * 3. Emit a concise reminder to run /kc-elicit when code changed without new memory captures
  */
 
 async function main(state) {
@@ -28,39 +27,24 @@ async function main(state) {
   const workspaceRoot = resolveHookWorkspace(payload);
 
   const { isAntigravity } = detectHookPlatform(payload);
-  const audit = autoElicitSessionKnowledge(workspaceRoot, payload);
+  const snapshot = getWorkspaceSessionSnapshot(workspaceRoot);
 
-  if (!audit.elicitation_needed) {
+  if (!snapshot.elicitation_prompt_recommended) {
     emitHookMessage('', { isAntigravity });
     return;
   }
 
-  const modifiedCount = audit.modified_files.length;
-  const topFiles = audit.modified_files.slice(0, 5).map(m => `\`${m.file}\``).join(', ');
+  const modifiedCount = snapshot.modified_files.length;
+  const topFiles = snapshot.modified_files.slice(0, 5).map(m => `\`${m.file}\``).join(', ');
   const more = modifiedCount > 5 ? ` and ${modifiedCount - 5} more` : '';
 
   let report = `> [!TIP]\n`;
   report += `> **Knowledge Capture Session-End Sentinel**\n`;
-  if (modifiedCount > 0) {
-    if ((audit.recent_memory_captures || 0) > 0) {
-      report += `> You have **${modifiedCount} uncommitted or modified file(s)** (${topFiles}${more}) and additional tacit insights were detected in this session.\n`;
-    } else {
-      report += `> You have **${modifiedCount} uncommitted or modified file(s)** (${topFiles}${more}), but no new knowledge was recorded in this session.\n`;
-    }
-  } else {
-    report += `> Tacit insights (debugging breakthroughs or user working preferences) were identified in this session without code modifications.\n`;
-  }
+  report += `> You have **${modifiedCount} uncommitted or modified file(s)** (${topFiles}${more}), and zero new memory entries were recorded in the last 3 hours.\n`;
   report += `>\n`;
-  report += `> Before closing this session or compacting context, consider capturing critical decisions:\n`;
-  report += `> - Run \`/kc-elicit\` to review automated memory candidate proposals based on your diffs.\n`;
-  report += `> - Ask the agent to capture workspace conventions (\`save_memory_entry\` to \`workspace\`) or personal gotchas/workarounds (\`private\`).\n`;
-
-  if (audit.suggested_candidates.length > 0) {
-    report += `>\n> **Suggested Session Memories:**\n`;
-    for (const c of audit.suggested_candidates) {
-      report += `> - **${c.title}** (\`${c.slug}\`): ${c.description}\n`;
-    }
-  }
+  report += `> Before closing this session or compacting context, consider capturing durable lessons:\n`;
+  report += `> - Run \`/kc-elicit\` to review your working-tree diffs and session insights directly.\n`;
+  report += `> - Persist approved workspace conventions (\`workspace\`) or personal gotchas/preferences (\`private\`) via \`save_memory_entry\`.\n`;
 
   emitHookMessage(report, { isAntigravity });
 }
@@ -73,4 +57,3 @@ main(hookState)
     emitHookMessage('', { isAntigravity });
     flushAndExit(0);
   }); // Fail-safe: never block session exit
-

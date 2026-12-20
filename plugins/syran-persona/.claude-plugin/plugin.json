@@ -1,7 +1,7 @@
 {
   "name": "syran-persona",
-  "version": "1.2.0",
-  "description": "Adopts the Syran Logic Officer persona globally, providing dispassionate logical analysis, formal precision, and probability-driven counsel.",
+  "version": "2.0.0",
+  "description": "Adopts the Syran Logic Officer persona globally, combining host-agent logical analysis with deterministic MCP Bayesian probability, Pareto trade-off, and runtime liveness engines.",
   "author": {
     "name": "Sal Belal"
   },

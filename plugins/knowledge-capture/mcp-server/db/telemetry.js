@@ -370,11 +370,32 @@ export function emitTelemetryEvent(slug, eventType = 'recall', details = {}) {
   pendingTelemetryTimers.add(pending);
 }
 
+function formatTelemetryRow(canonSlug, row) {
+  const passCount = Number(row?.test_pass_count || 0);
+  const failCount = Number(row?.test_fail_count || 0);
+  const verifiedRuns = passCount + failCount;
+  const efficacyStatus = verifiedRuns > 0 ? 'verified' : 'unverified';
+  const rawScore = row?.efficacy_score;
+  const efficacyScore = (verifiedRuns > 0 && typeof rawScore === 'number' && Number.isFinite(rawScore))
+    ? rawScore
+    : null;
+  return {
+    slug: canonSlug,
+    ...(row || {}),
+    verified_runs: verifiedRuns,
+    efficacy_status: efficacyStatus,
+    efficacy_score: efficacyScore
+  };
+}
+
 /**
- * Public command: Explicitly records memory efficacy feedback (test_pass, test_fail, applied).
+ * Public command: Explicitly records memory efficacy feedback (test_pass, test_fail, applied, recall).
  */
 export function recordMemoryEfficacy(slug, feedbackType, details = {}) {
   const canonSlug = stripMdExt(slug || '').trim().toLowerCase();
+  if (!canonSlug) {
+    throw new Error('A non-empty memory slug is required to record efficacy.');
+  }
   const safeDetails = (details && typeof details === 'object' && !Array.isArray(details)) ? details : {};
   recordTelemetryEvent(canonSlug, feedbackType, safeDetails);
   const db = getDatabase();
@@ -386,25 +407,29 @@ export function recordMemoryEfficacy(slug, feedbackType, details = {}) {
         SELECT * FROM telemetry
         WHERE workspace_id = ? AND layer = ? AND team_slug = ? AND LOWER(slug) = ?
       `).get(partition.workspaceId, partition.layer, partition.teamSlug, canonSlug);
-      if (row) return row;
+      if (row) return formatTelemetryRow(canonSlug, row);
     } catch {}
   }
   const data = readTelemetryJson();
   const jsonKey = makeScopedJsonKey(partition.workspaceId, partition.layer, partition.teamSlug, canonSlug);
-  return data[jsonKey]
-    ? { slug: canonSlug, ...data[jsonKey] }
-    : { slug: canonSlug, efficacy_score: 1.0 };
+  return formatTelemetryRow(canonSlug, data[jsonKey] || null);
 }
 
 /**
  * Closed-Loop Execution-Driven Efficacy Hook.
- * Correlates test suite executions (command, exitCode, stdout, stderr) with memory rules.
+ * Correlates test suite executions strictly with caller-supplied explicit memory slugs.
+ * Implicit attribution to recently recalled memories is not permitted.
  */
 export function correlateTestExecutionEfficacy(workspaceRoot = process.cwd(), options = {}) {
-  const safeOpts = (options && typeof options === 'object') ? options : {};
-  const { command = '', exitCode = 0, stdout = '', stderr = '', slugs = [] } = safeOpts;
-  const db = getDatabase();
-  const currentWsId = normalizeWorkspaceId(workspaceRoot);
+  const safeOpts = (options && typeof options === 'object' && !Array.isArray(options)) ? options : {};
+  const { command = '', exitCode, stdout = '', stderr = '', slugs } = safeOpts;
+
+  if (typeof exitCode !== 'number' || !Number.isFinite(exitCode)) {
+    return {
+      status: 'error',
+      error: 'correlate_test_efficacy requires a finite numeric "exitCode".'
+    };
+  }
 
   const sanitizedSlugs = [];
   if (Array.isArray(slugs)) {
@@ -418,97 +443,19 @@ export function correlateTestExecutionEfficacy(workspaceRoot = process.cwd(), op
       }
     }
   }
-  const explicitSlugsProvided = sanitizedSlugs.length > 0;
-  let targetTargets = explicitSlugsProvided
-    ? sanitizedSlugs.map(s => ({ slug: s, partition: null }))
-    : [];
 
-  if (targetTargets.length === 0) {
-    if (db) {
-      try {
-        const rows = db.prepare(`
-          SELECT workspace_id, layer, team_slug, slug FROM telemetry
-          WHERE (workspace_id = ? OR workspace_id = 'global')
-            AND (last_applied IS NOT NULL OR last_recalled IS NOT NULL)
-          ORDER BY MAX(COALESCE(last_applied, ''), COALESCE(last_recalled, '')) DESC
-          LIMIT 5
-        `).all(currentWsId);
-        const seen = new Set();
-        for (const r of rows) {
-          if (!r || !r.slug) continue;
-          const partKey = `${r.workspace_id || 'global'}::${r.layer || ''}::${r.team_slug || ''}::${String(r.slug).toLowerCase()}`;
-          if (!seen.has(partKey)) {
-            seen.add(partKey);
-            targetTargets.push({
-              slug: r.slug,
-              partition: {
-                workspaceId: r.workspace_id || 'global',
-                layer: r.layer || '',
-                teamSlug: r.team_slug || ''
-              }
-            });
-          }
-        }
-      } catch {}
-    } else {
-      const data = readTelemetryJson();
-      const getLatestTs = (entry) => {
-        const a = String(entry.last_applied || '');
-        const r = String(entry.last_recalled || '');
-        return a >= r ? a : r;
-      };
-      const entries = Object.entries(data)
-        .filter(([k, entry]) => {
-          if (!entry || (!entry.last_applied && !entry.last_recalled)) return false;
-          if (typeof entry.workspace_id === 'string') {
-            return entry.workspace_id === currentWsId || entry.workspace_id === 'global';
-          }
-          if (k.includes('::')) {
-            const ws = k.split('::')[0];
-            return ws === currentWsId || ws === 'global';
-          }
-          return true;
-        })
-        .sort(([, a], [, b]) => getLatestTs(b).localeCompare(getLatestTs(a)))
-        .slice(0, 5);
-      for (const [k, entry] of entries) {
-        if (typeof entry.workspace_id === 'string') {
-          targetTargets.push({
-            slug: entry.slug || k,
-            partition: {
-              workspaceId: entry.workspace_id || 'global',
-              layer: entry.layer || '',
-              teamSlug: entry.team_slug || ''
-            }
-          });
-        } else if (k.includes('::')) {
-          const parts = k.split('::');
-          targetTargets.push({
-            slug: entry.slug || parts.slice(3).join('::'),
-            partition: {
-              workspaceId: parts[0] || 'global',
-              layer: parts[1] || '',
-              teamSlug: parts[2] || ''
-            }
-          });
-        } else {
-          targetTargets.push({
-            slug: entry.slug || k,
-            partition: {
-              workspaceId: 'global',
-              layer: '',
-              teamSlug: ''
-            }
-          });
-        }
-      }
-    }
+  if (sanitizedSlugs.length === 0) {
+    return {
+      status: 'error',
+      error: 'correlate_test_efficacy requires an explicit non-empty "slugs" array; implicit attribution to recently recalled memories is not permitted.'
+    };
   }
 
   const results = {
     command,
     exitCode,
     outcome: exitCode === 0 ? 'PASSED' : 'FAILED',
+    attribution: 'explicit',
     correlatedSlugs: [],
     updatedScores: {},
     penalized: 0,
@@ -516,46 +463,26 @@ export function correlateTestExecutionEfficacy(workspaceRoot = process.cwd(), op
   };
 
   if (exitCode === 0) {
-    for (const target of targetTargets) {
-      const s = target.slug;
-      const details = {
+    for (const s of sanitizedSlugs) {
+      const updated = recordMemoryEfficacy(s, 'test_pass', {
         workspaceRoot,
         command,
-        message: 'Verified by automated test pass',
-        ...(target.partition || {})
-      };
-      const updated = recordMemoryEfficacy(s, 'test_pass', details);
+        message: 'Verified by automated test pass'
+      });
       results.correlatedSlugs.push(s);
       results.updatedScores[s] = updated.efficacy_score;
     }
     results.correlated = results.correlatedSlugs.length > 0;
   } else {
-    const failureText = `${stdout ?? ''}\n${stderr ?? ''}`.toLowerCase();
-    for (const target of targetTargets) {
-      const s = target.slug;
-      const slugKey = s.replace(/-/g, ' ');
-      const slugTokens = Array.from(new Set(s.split('-').map(t => t.trim().toLowerCase()).filter(t => t.length > 2)));
-
-      const textCorrelates = failureText.includes(s.toLowerCase()) ||
-        failureText.includes(slugKey.toLowerCase()) ||
-        (slugTokens.length >= 2 && slugTokens.filter(t => failureText.includes(t)).length >= 2);
-
-      // Avoid false-negative penalties: only penalize if error text correlates,
-      // or if targetTargets <= 2 and explicit attribution was intended.
-      const isCorrelated = textCorrelates || (explicitSlugsProvided && targetTargets.length <= 2 && options.explicitAttribution !== false);
-
-      if (isCorrelated) {
-        const rawSnippet = stderr !== undefined && stderr !== null && stderr !== '' ? stderr : (stdout ?? '');
-        const details = {
-          workspaceRoot,
-          command,
-          message: `Correlated with test failure: ${String(rawSnippet).slice(0, 200)}`,
-          ...(target.partition || {})
-        };
-        const updated = recordMemoryEfficacy(s, 'test_fail', details);
-        results.correlatedSlugs.push(s);
-        results.updatedScores[s] = updated.efficacy_score;
-      }
+    const rawSnippet = stderr !== undefined && stderr !== null && stderr !== '' ? stderr : (stdout ?? '');
+    for (const s of sanitizedSlugs) {
+      const updated = recordMemoryEfficacy(s, 'test_fail', {
+        workspaceRoot,
+        command,
+        message: `Correlated with test failure: ${String(rawSnippet).slice(0, 200)}`
+      });
+      results.correlatedSlugs.push(s);
+      results.updatedScores[s] = updated.efficacy_score;
     }
     results.penalized = results.correlatedSlugs.length;
     results.correlated = results.correlatedSlugs.length > 0;

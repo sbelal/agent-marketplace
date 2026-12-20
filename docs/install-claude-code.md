@@ -109,9 +109,10 @@ claude plugin marketplace remove agent-marketplace
 
 ### Syran: The Logic Officer (`syran-persona`)
 - **Automatic Persona Injection:** The plugin's `SessionStart` hook (`hooks/hooks.json`) automatically injects the Syran persona directives into starting context upon launch.
-- `/syran-persona:syran-consult`: Formally analyzes an architectural dilemma, code change, or proposition for logical validity, probability, and risk.
-- `/syran-persona:syran-status`: Reports the operational readiness, directives, and MCP tool health of the Logic Officer.
-- **MCP Server Tools (`syran-logic`):** Automatically available to Claude Code: `syran_consult`, `syran_analyze_fallacies`, `syran_evaluate_probability`, and `syran_get_status`.
+- `/syran-persona:syran-consult`: Formally analyzes an architectural dilemma, code change, or proposition using host-agent semantic auditing plus deterministic Bayesian and Pareto trade-off engines.
+- `/syran-persona:syran-status`: Reports live MCP server liveness, version, registered tools, and hook-budget checks.
+- `/syran-persona:syran-clean-repos`: Cleans merged local branches, switches repositories to `main`/`master`, and pulls latest changes.
+- **MCP Server Tools (`syran-logic`):** Strictly deterministic tools: `syran_get_status`, `syran_evaluate_probability`, and `syran_evaluate_tradeoffs`.
 
 ### Architecture Drawings (`architecture-drawings`)
 - `/architecture-drawings:architecture-diagram`: Creates or updates AWS, Azure, and cross-cloud `.drawio` architecture diagrams in the house style, using `references/style-guide.md`, `references/icons.md`, `references/template.drawio`, and `scripts/validate_drawio.py`.

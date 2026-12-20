@@ -12,8 +12,8 @@ A universal, cross-platform plugin marketplace and monorepo engineered for **Goo
 
 | Plugin | Version | Platforms | Description | Quick Link |
 | :--- | :---: | :---: | :--- | :--- |
-| **`knowledge-capture`** | `2.2.0` | Antigravity, Claude Code | Advanced multi-layered memory system (Workspace, Local Global Private, and Team Global) with full CQS stdio MCP server, workspace-partitioned SQLite FTS5 hybrid search, file fallback, JIT guardrails, `/kc-bootstrap`, and Git sync. | [`plugins/knowledge-capture/`](./plugins/knowledge-capture/) |
-| **`syran-persona`** | `1.1.0` | Antigravity, Claude Code | Adopts the Syran Logic Officer persona globally, providing dispassionate logical analysis, formal precision, and Bayesian probability counsel. | [`plugins/syran-persona/`](./plugins/syran-persona/) |
+| **`knowledge-capture`** | `3.0.0` | Antigravity, Claude Code | Multi-layered persistent memory system (Workspace, Local Global Private, and Team Global) with strict CQS deterministic stdio MCP server, SQLite FTS5 hybrid search with provenance transparency, Memory Studio, `/kc-bootstrap`, and Git sync. | [`plugins/knowledge-capture/`](./plugins/knowledge-capture/) |
+| **`syran-persona`** | `2.0.0` | Antigravity, Claude Code | Adopts the Syran Logic Officer persona globally, combining host-agent logical analysis with deterministic MCP Bayesian probability, Pareto MAUT trade-off matrix, and runtime liveness engines. | [`plugins/syran-persona/`](./plugins/syran-persona/) |
 | **`architecture-drawings`** | `1.0.0` | Antigravity, Claude Code | Create, update, and validate AWS, Azure, and cross-cloud draw.io (`.drawio`) architecture diagrams with official cloud icons, zones, colour-coded flow legs, and an automated house-style validator. | [`plugins/architecture-drawings/`](./plugins/architecture-drawings/) |
 
 ---

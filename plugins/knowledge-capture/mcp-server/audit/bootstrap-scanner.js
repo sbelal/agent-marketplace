@@ -3,7 +3,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { resolveStoragePaths, getGitExecEnv, stripMdExt } from '../core/storage-paths.js';
 import { parseYamlFrontmatter, serializeYamlFrontmatter } from '../core/yaml-parser.js';
-import { findMarkdownFiles } from '../retrieval/shadow-resolver.js';
+import { findMarkdownFiles, scanLayerEntries } from '../retrieval/shadow-resolver.js';
 import { atomicWriteFileSync, parsePorcelainZ, filterDirtyEntriesForSubdirs } from '../core/memory-store.js';
 
 const MAX_ADR_BYTES = 2 * 1024 * 1024;
@@ -235,155 +235,130 @@ export function ingestTeamAdr(workspaceRoot, adrFilePath, options = {}) {
 }
 
 /**
- * Scans workspace codebase for existing patterns, ADRs, linters, and CI workflows
- * to bootstrap initial Workspace-scoped persistent memories.
+ * Deterministic repository governance and tooling artifact inventory scanner (/kc-bootstrap).
+ * Discovers ADRs, CI workflows, linter configs, runtime pins, container manifests, and project docs
+ * without fabricating hardcoded textbook guidelines. The host agent inspects discovered files to
+ * author grounded Workspace memories.
  */
 export function bootstrapRepoMemories(workspaceRoot = process.cwd()) {
-  const candidates = [];
-  const seenSlugs = new Set();
+  const resolvedRoot = path.resolve(workspaceRoot || process.cwd());
+  const discoveredArtifacts = [];
+  const seenPaths = new Set();
 
-  function addCandidate(cand) {
-    if (seenSlugs.has(cand.slug)) return;
-    seenSlugs.add(cand.slug);
-    candidates.push(cand);
+  function addArtifact(fullPath, category, suggestedDomain, extra = {}) {
+    const relPath = path.relative(resolvedRoot, fullPath).replace(/\\/g, '/');
+    const key = relPath.toLowerCase();
+    if (!relPath || seenPaths.has(key)) return;
+    let sizeBytes = 0;
+    try {
+      const st = fs.statSync(fullPath);
+      if (!st.isFile()) return;
+      sizeBytes = st.size;
+    } catch {
+      return;
+    }
+    seenPaths.add(key);
+    discoveredArtifacts.push({
+      path: relPath,
+      category,
+      suggestedDomain,
+      sizeBytes,
+      ...extra
+    });
   }
 
   // 1. Scan ADR files
   const adrDirs = ['docs/adr', 'docs/adrs', 'adr', 'doc/adr'];
   for (const adrDir of adrDirs) {
-    const fullDir = path.join(workspaceRoot, adrDir);
+    const fullDir = path.join(resolvedRoot, adrDir);
     if (fs.existsSync(fullDir)) {
       const files = findMarkdownFiles(fullDir);
       for (const f of files) {
         const base = stripMdExt(f);
-        if (base.toUpperCase() === 'README' || base.startsWith('template')) continue;
+        if (base.toUpperCase() === 'README' || base.toLowerCase().startsWith('template')) continue;
+        let heading = null;
         try {
           const content = fs.readFileSync(f, 'utf8');
-          const title = extractHeadingTitle(content, `ADR: ${base}`);
-          const rawSlug = `adr-${base.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`.replace(/--+/g, '-').replace(/^-|-$/g, '') || 'adr-entry';
-          let normalizedSlug = rawSlug === 'adr' ? 'adr-entry' : rawSlug;
-          if (seenSlugs.has(normalizedSlug)) {
-            const relParent = path.relative(fullDir, path.dirname(f)).replace(/[\\/]+/g, '-').toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-|-$/g, '');
-            if (relParent) {
-              normalizedSlug = `adr-${relParent}-${base.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`.replace(/--+/g, '-').replace(/^-|-$/g, '');
-            }
-          }
-          addCandidate({
-            slug: normalizedSlug,
-            title,
-            domain: 'architecture',
-            type: 'convention',
-            description: `When architectural decisions from ${title} apply to development`,
-            why: `Codifies architectural decision record from ${path.relative(workspaceRoot, f)}.`,
-            howToApply: `Refer to ${path.relative(workspaceRoot, f)} for design boundaries and rationale.`,
-            sourceFile: path.relative(workspaceRoot, f)
-          });
+          heading = extractHeadingTitle(content, null);
         } catch {}
+        addArtifact(f, 'adr', 'architecture', heading ? { heading } : {});
       }
     }
   }
 
   // 2. Scan CI/CD Workflows
-  const githubWorkflowsDir = path.join(workspaceRoot, '.github', 'workflows');
-  const gitlabCiPath = path.join(workspaceRoot, '.gitlab-ci.yml');
+  const githubWorkflowsDir = path.join(resolvedRoot, '.github', 'workflows');
   if (fs.existsSync(githubWorkflowsDir)) {
     try {
-      const wfFiles = fs.readdirSync(githubWorkflowsDir).filter(f => f.endsWith('.yml') || f.endsWith('.yaml'));
-      if (wfFiles.length > 0) {
-        addCandidate({
-          slug: 'ci-pipeline-conventions',
-          title: 'CI/CD Pipeline Validation & Testing Standards',
-          domain: 'ci-cd',
-          type: 'convention',
-          description: 'When running tests, opening pull requests, or modifying automated workflows',
-          why: `Repository enforces automated CI checks defined in .github/workflows/ (${wfFiles.join(', ')}).`,
-          howToApply: 'Ensure all tests, formatting, and lint suites pass locally before submitting code to upstream branches.',
-          sourceFile: '.github/workflows/'
-        });
+      const wfFiles = fs.readdirSync(githubWorkflowsDir)
+        .filter(f => f.endsWith('.yml') || f.endsWith('.yaml'))
+        .sort();
+      for (const wf of wfFiles) {
+        addArtifact(path.join(githubWorkflowsDir, wf), 'ci-cd', 'ci-cd');
       }
     } catch {}
   }
-  if (!seenSlugs.has('ci-pipeline-conventions') && fs.existsSync(gitlabCiPath)) {
-    addCandidate({
-      slug: 'ci-pipeline-conventions',
-      title: 'GitLab CI/CD Pipeline Validation & Testing Standards',
-      domain: 'ci-cd',
-      type: 'convention',
-      description: 'When running tests, opening merge requests, or modifying automated GitLab CI pipelines',
-      why: 'Repository enforces automated CI checks defined in .gitlab-ci.yml.',
-      howToApply: 'Ensure all pipeline stages, tests, and lint jobs pass before merging.',
-      sourceFile: '.gitlab-ci.yml'
-    });
+  const gitlabCiPath = path.join(resolvedRoot, '.gitlab-ci.yml');
+  if (fs.existsSync(gitlabCiPath)) {
+    addArtifact(gitlabCiPath, 'ci-cd', 'ci-cd');
   }
 
   // 3. Scan Linters, Formatters & Runtime / Language Tooling
-  const linterMap = [
-    { file: '.golangci.yml', slug: 'go-linter-standards', domain: 'go', title: 'GolangCI Linting & Code Hygiene Standards' },
-    { file: '.golangci.yaml', slug: 'go-linter-standards', domain: 'go', title: 'GolangCI Linting & Code Hygiene Standards' },
-    { file: 'go.mod', slug: 'go-module-toolchain', domain: 'go', title: 'Go Module & Toolchain Standards' },
-    { file: 'ruff.toml', slug: 'python-ruff-standards', domain: 'python', title: 'Python Ruff Formatting & Linting Governance' },
-    { file: 'pyproject.toml', slug: 'python-project-standards', domain: 'python', title: 'Python Project Configuration & Packaging Standards' },
-    { file: 'Cargo.toml', slug: 'rust-cargo-standards', domain: 'rust', title: 'Rust Cargo Workspace & Build Standards' },
-    { file: 'tsconfig.json', slug: 'typescript-compiler-standards', domain: 'typescript', title: 'TypeScript Compiler Strictness & Module Standards' },
-    { file: '.eslintrc.json', slug: 'eslint-code-standards', domain: 'typescript', title: 'ESLint Coding Standards & Best Practices' },
-    { file: '.eslintrc.js', slug: 'eslint-code-standards', domain: 'typescript', title: 'ESLint Coding Standards & Best Practices' },
-    { file: '.eslintrc.yml', slug: 'eslint-code-standards', domain: 'typescript', title: 'ESLint Coding Standards & Best Practices' },
-    { file: 'eslint.config.js', slug: 'eslint-code-standards', domain: 'javascript', title: 'ESLint Flat Config Standards & Best Practices' },
-    { file: 'eslint.config.mjs', slug: 'eslint-code-standards', domain: 'javascript', title: 'ESLint Flat Config Standards & Best Practices' },
-    { file: 'eslint.config.cjs', slug: 'eslint-code-standards', domain: 'javascript', title: 'ESLint Flat Config Standards & Best Practices' },
-    { file: 'biome.json', slug: 'biome-formatting-governance', domain: 'typescript', title: 'Biome Formatting & Linting Governance' },
-    { file: '.nvmrc', slug: 'node-runtime-version-pin', domain: 'javascript', title: 'Pinned Node.js Runtime Version Standard' },
-    { file: '.node-version', slug: 'node-runtime-version-pin', domain: 'javascript', title: 'Pinned Node.js Runtime Version Standard' }
+  const toolingMap = [
+    { file: '.golangci.yml', category: 'linter', domain: 'go' },
+    { file: '.golangci.yaml', category: 'linter', domain: 'go' },
+    { file: 'go.mod', category: 'runtime', domain: 'go' },
+    { file: 'ruff.toml', category: 'linter', domain: 'python' },
+    { file: 'pyproject.toml', category: 'runtime', domain: 'python' },
+    { file: 'Cargo.toml', category: 'runtime', domain: 'rust' },
+    { file: 'tsconfig.json', category: 'runtime', domain: 'typescript' },
+    { file: '.eslintrc.json', category: 'linter', domain: 'typescript' },
+    { file: '.eslintrc.js', category: 'linter', domain: 'typescript' },
+    { file: '.eslintrc.yml', category: 'linter', domain: 'typescript' },
+    { file: 'eslint.config.js', category: 'linter', domain: 'javascript' },
+    { file: 'eslint.config.mjs', category: 'linter', domain: 'javascript' },
+    { file: 'eslint.config.cjs', category: 'linter', domain: 'javascript' },
+    { file: 'biome.json', category: 'linter', domain: 'typescript' },
+    { file: '.nvmrc', category: 'runtime', domain: 'javascript' },
+    { file: '.node-version', category: 'runtime', domain: 'javascript' }
   ];
 
-  for (const lint of linterMap) {
-    if (fs.existsSync(path.join(workspaceRoot, lint.file))) {
-      addCandidate({
-        slug: lint.slug,
-        title: lint.title,
-        domain: lint.domain,
-        type: 'convention',
-        description: `When configuring, formatting, or linting ${lint.domain} codebase files`,
-        why: `Repository enforces strict tooling configuration via ${lint.file}.`,
-        howToApply: `Verify clean execution against ${lint.file} before committing changes.`,
-        sourceFile: lint.file
-      });
+  for (const item of toolingMap) {
+    const full = path.join(resolvedRoot, item.file);
+    if (fs.existsSync(full)) {
+      addArtifact(full, item.category, item.domain);
     }
   }
 
   // 4. Scan Container & Infrastructure
   const containerFiles = ['Dockerfile', 'docker-compose.yml', 'docker-compose.yaml', 'compose.yml', 'compose.yaml'];
-  const foundContainer = containerFiles.find(cf => fs.existsSync(path.join(workspaceRoot, cf)));
-  if (foundContainer) {
-    addCandidate({
-      slug: 'docker-container-build-governance',
-      title: 'Docker Container Build & Packaging Guidelines',
-      domain: 'devops',
-      type: 'platform-fact',
-      description: 'When creating, building, or modifying container images, Dockerfiles, or Compose services',
-      why: `Repository standardizes container execution via ${foundContainer}.`,
-      howToApply: 'Use multi-stage builds, pin minimal base images, and do not run processes as root.',
-      sourceFile: foundContainer
-    });
+  for (const cf of containerFiles) {
+    const full = path.join(resolvedRoot, cf);
+    if (fs.existsSync(full)) {
+      addArtifact(full, 'container', 'devops');
+    }
   }
 
   // 5. Scan Contributing & Architecture Guidelines
   const guideFiles = ['CONTRIBUTING.md', 'ARCHITECTURE.md'];
   for (const gf of guideFiles) {
-    if (fs.existsSync(path.join(workspaceRoot, gf))) {
-      const base = path.basename(gf, '.md').toLowerCase();
-      addCandidate({
-        slug: `project-${base}-governance`,
-        title: `Project ${gf} Conventions`,
-        domain: 'general',
-        type: 'convention',
-        description: `When onboarding or contributing architectural changes to the project`,
-        why: `Core development workflows and governance documented in ${gf}.`,
-        howToApply: `Follow contribution and architecture patterns described in ${gf}.`,
-        sourceFile: gf
-      });
+    const full = path.join(resolvedRoot, gf);
+    if (fs.existsSync(full)) {
+      let heading = null;
+      try {
+        heading = extractHeadingTitle(fs.readFileSync(full, 'utf8'), null);
+      } catch {}
+      addArtifact(full, 'docs', 'general', heading ? { heading } : {});
     }
   }
 
-  return candidates;
+  const { activeEntries: existingWorkspaceEntries } = scanLayerEntries(resolvedRoot, 'workspace');
+  const existingWorkspaceSlugs = existingWorkspaceEntries.map(e => e.slug);
+
+  return {
+    workspace: resolvedRoot,
+    totalDiscovered: discoveredArtifacts.length,
+    existingWorkspaceSlugs,
+    discoveredArtifacts
+  };
 }

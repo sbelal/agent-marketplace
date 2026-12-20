@@ -54,27 +54,28 @@ Run at task conclusion (including zero-code investigations or user preference co
 
 ---
 
-## 4. MCP Retrieval Protocol (`kc-recall`, CQS)
+## 4. MCP Retrieval Protocol (`kc-recall`, Strict CQS)
 
 Consult memory at the start of complex tasks using pure read queries first (size-aware: `totalActive <= 50` -> `get_memory_summary(layer="all", format="compact")`; `totalActive > 50` -> `search_memories(queries=[...], domains=[<detected-domains>], format="compact", limit=15)`):
-* **`search_memories(query?, queries?, domains?, limit?, minConfidence?, mode?, format?)`**: Hybrid RRF retrieval (FTS5 BM25 + multi-vector embeddings). Passing `domains` automatically lists `always_load: true` compact cards for those domains (+ `general`) alongside deduplicated ranked matches (`compact` ~15 tokens/card or `full`).
+* **`search_memories(query?, queries?, domains?, limit?, minConfidence?, mode?, format?, recordRecall?)`**: Hybrid RRF retrieval (FTS5 BM25 + multi-vector embeddings) surfacing `embeddingProvider` provenance, raw rank/similarity components, and `efficacyStatus` (`verified` vs. `unverified`). Side-effect free by default (`recordRecall: false`).
 * **`get_memory_summary(layer?, domain?, query?, alwaysLoadOnly?, format?)`**: Lists active guidelines (applying `Workspace > Private > Team` shadowing).
-* **`get_memory_content(layer?, slug?, slugs?, depth?)`**: Loads full Markdown + 1-hop graph; `depth: 2..3` builds a GraphRAG spanning tree envelope.
-* **`get_memory_spanning_tree(slug, depth?, maxNodes?)`**: Cycle-safe GraphRAG subgraph traversal.
-* **`get_layer_statistics()`**: Layer counts, domains, stale entries (>180d), team repo status, Git health.
-* **`manage_team_repositories(action, slug?, url?, name?, cleanDisk?)`**: Manage `team/<slug>/` repos (`list`, `add`, `activate`, `deactivate`, `remove`, `sync`).
+* **`get_memory_content(layer?, slug?, slugs?, depth?, recordRecall?)`**: Loads full Markdown + 1-hop graph (`slug` or `slugs` required); `depth: 2..3` builds a GraphRAG spanning tree envelope.
+* **`get_memory_spanning_tree(slug, depth?, maxNodes?)`**: Cycle-safe GraphRAG subgraph traversal (`depth=1` returns 1-hop bi-directional neighbors).
+* **`get_layer_statistics()`**: Layer counts, domains, stale entries (>180d), live `pluginVersion`, embedding config, team repo status, Git health.
+* **`manage_team_repositories(action, slug?, url?, name?, cleanDisk?)`**: Manage `team/<slug>/` registrations (`list`, `add`, `activate`, `deactivate`, `remove`). Use `sync_memory_layer` for Git fast-forward pulls.
 
 ---
 
-## 5. Governance, Studio & Consolidation Commands
+## 5. Governance, Studio & Consolidation Commands (Host-Agent vs. Deterministic MCP)
 
+MCP tools perform strictly deterministic storage, indexing, graph traversal, and Git/file scans; the host agent performs semantic elicitation, prose synthesis, and contradiction adjudication:
 * **`/kc-promote <slug>`:** Scrubs PII/paths, neutralizes voice, opens `promote/<date>-<slug>` in `team/<team-slug>/`, halts for user diff check before PR.
-* **`/kc-bootstrap`:** Auto-discovers ADRs, CI workflows, linters, and Dockerfiles for Workspace onboarding.
-* **`/kc-elicit`:** Audits session diffs, error logs, and user feedback before context loss.
-* **`/kc-studio`:** Interactive Visual Memory Studio (`node ./bin/studio.js` or inline `<agent-embed>` artifact) with `/api/patch`.
-* **`record_memory_efficacy`:** Adjusts memory efficacy scores from usage and test pass/fail outcomes.
-* **`/kc-drift`:** Audits active rules for semantic contradictions, missing referenced files, runtime mismatches, dangling overrides, and staleness.
-* **`/kc-consolidate` (`/kc-dream`):** 5-point audit: (1) merge co-triggered domain slugs, (2) prune orphaned overrides / redundant private copies, (3) repair broken `related:` links, (4) refresh/prune stale (>180d) or conflicting entries, (5) promote/demote/merge `always_load` entries using efficacy and usage telemetry (cap: 20/domain, 10 for `general`).
+* **`/kc-bootstrap`:** Calls `bootstrap_workspace_memories` for a deterministic governance file inventory, reads discovered files on the host agent, and authors grounded Workspace rules.
+* **`/kc-elicit`:** Audits live session context and `git diff` directly on the host agent before context loss, cross-checking existing rules via `get_memory_summary`.
+* **`/kc-studio`:** Interactive Visual Memory Studio (`render_visual_memory_studio` or `node ./bin/studio.js`) with `/api/patch`.
+* **`record_memory_efficacy` / `correlate_test_efficacy`:** Records explicit verification feedback (`slugs` required on `correlate_test_efficacy`; unverified entries report `efficacyStatus: "unverified"`).
+* **`/kc-drift`:** Calls `detect_contradictions_and_drift` for deterministic structural/filesystem/runtime drifts and high-overlap pairs, then adjudicates semantic contradictions on the host agent.
+* **`/kc-consolidate` (`/kc-dream`):** Calls `dream_memory_consolidation` for deterministic vector clusters and `always_load` telemetry recommendations, then synthesizes consolidated rules on the host agent (cap: 20/domain, 10 for `general`).
 
 ---
 

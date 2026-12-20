@@ -1,6 +1,6 @@
 {
   "name": "knowledge-capture-mcp",
-  "version": "2.2.0",
+  "version": "3.0.0",
   "description": "Stdio MCP Server for Knowledge Capture multi-layered memory with Local ONNX and Heuristic fallback (Full CQS)",
   "type": "module",
   "main": "index.js",

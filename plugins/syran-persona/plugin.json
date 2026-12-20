@@ -1,8 +1,8 @@
 {
   "name": "syran-persona",
   "displayName": "Syran: The Logic Officer",
-  "description": "Adopts the Syran Logic Officer persona globally, providing dispassionate logical analysis, formal precision, and probability-driven counsel.",
-  "version": "1.2.0",
+  "description": "Adopts the Syran Logic Officer persona globally, combining host-agent logical analysis with deterministic MCP Bayesian probability, Pareto trade-off, and runtime liveness engines.",
+  "version": "2.0.0",
   "author": "Sal Belal",
   "repository": "https://github.com/sbelal/agent-marketplace"
 }

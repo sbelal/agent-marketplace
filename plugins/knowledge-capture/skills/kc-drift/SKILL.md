@@ -1,47 +1,30 @@
 ---
 name: kc-drift
-description: Run the Semantic Contradiction & Codebase Drift Detection Engine across Workspace, Private, and Team memory layers to detect conflicting directives, missing referenced files, runtime engine mismatches, and staleness. Triggered by /kc-drift or requests like "check memory drift" or "detect contradictory rules".
+description: Run the deterministic Codebase Drift & Overlapping-Pair Audit across Workspace, Private, and Team memory layers, then adjudicate semantic contradictions on the host agent. Triggered by /kc-drift or requests like "check memory drift" or "detect contradictory rules".
 user-invocable: true
 ---
 
-# Skill: Semantic Contradiction & Drift Detection (`/kc-drift`)
+# Skill: Codebase Drift & Semantic Contradiction Audit (`/kc-drift`)
 
-This skill programmatically audits your active memory rules against each other and against your active repository filesystem to discover:
-1. **Semantic Contradictions:** Pairs of memories firing on identical triggers or domains with conflicting or opposing directives without explicit `overrides:`.
-2. **Codebase Drift:** Memories prescribing rules for deleted configuration files, obsolete runtime engines, dangling overrides, or stale verification timestamps (>180 days).
+This skill pairs deterministic filesystem, frontmatter, and vector-overlap checks from the MCP server with host-agent semantic contradiction adjudication.
 
 ---
 
 ## Workflow
 
-### 1. Execute Drift & Contradiction Audit (`detect_contradictions_and_drift`)
+### 1. Execute Deterministic Drift & Overlap Audit (`detect_contradictions_and_drift`)
 Call the MCP tool **`detect_contradictions_and_drift()`**:
-- Optionally pass `domain` (e.g. `domain="kubernetes"`) to scope the analysis.
-- Computes multi-vector semantic intent similarities between pairs of memory entries.
-- Evaluates polarity opposition (mandatory vs prohibited directives, incompatible package managers, or conflicting frameworks).
-- Scans `package.json` engines and referenced configuration files in the workspace.
+- Optionally pass `domain` (e.g., `domain="kubernetes"`) and/or `threshold` (in `[0.0, 1.0]`, default `0.65`).
+- The MCP tool deterministically detects:
+  - **Codebase & Structural Drifts (`drifts`):** `staleness_drift` (>180 days), `missing_verification`, `invalid_verification`, `dangling_override_drift`, `broken_related_link`, `referenced_file_missing`, and `runtime_engine_drift` (Node version mismatch against `package.json` / `.nvmrc`).
+  - **High-Overlap Candidate Pairs (`overlapping_pairs`):** Pairs of unshadowed memories with high vector similarity and no explicit `overrides:`, accompanied by exact `trigger_similarity`, `content_similarity`, and `embedding_provider`.
 
-### 2. Present Findings to Developer
-Format the audit results clearly:
+### 2. Adjudicate Semantic Contradictions on Host Agent
+For each entry in `overlapping_pairs`:
+1. Call `get_memory_content(slugs=[pair.slug_a, pair.slug_b])` to read the complete rules.
+2. Determine semantically whether the pair represents a genuine **contradiction**, a **redundant fragmentation** candidate for `/kc-consolidate`, or **complementary orthogonal rules** (no conflict).
 
-```markdown
-### 🔍 Memory Contradiction & Codebase Drift Audit Report
-
-**Status:** `DRIFT_DETECTED` (Found 1 contradiction, 2 codebase drifts across 8 memories)
-
-#### ⚠️ Semantic Contradictions
-| Severity | Memory A | Layer A | Memory B | Layer B | Conflict Details | Remediation |
-| :---: | :--- | :---: | :--- | :---: | :--- | :--- |
-| `HIGH` | `pnpm-workspace-governance` | `workspace` | `npm-package-conventions` | `team` | Opposing toolchain recommendations: mandates 'pnpm' vs 'npm' | Declare `overrides: npm-package-conventions` in workspace memory |
-
-#### 📉 Codebase Drifts
-| Severity | Target Slug | Layer | Drift Type | Detail | Remediation |
-| :---: | :--- | :---: | :--- | :--- | :--- |
-| `HIGH` | `node-version-standards` | `workspace` | `runtime_engine_drift` | Stated Node 18, but package.json enforces '>=26.0.0' | Update memory to target current Node requirement |
-| `MEDIUM` | `eslint-formatting-rules` | `workspace` | `referenced_file_missing` | References `.eslintrc.json` which does not exist | Migrate to Biome/modern linter rule or delete obsolete entry |
-```
-
-### 3. Guide Remediation
-Offer to resolve the detected issues interactively:
-- **For Contradictions:** Ask whether the higher-tier memory should override the lower-tier memory (via `overrides:` frontmatter), or if both should be merged using `/kc-consolidate`.
-- **For Drifts:** Update or deprecate obsolete memories using `save_memory_entry` or `delete_memory_entry`.
+### 3. Present Findings & Guide Remediation
+Format verified drifts and confirmed semantic contradictions clearly:
+- **For Confirmed Contradictions:** Propose declaring `overrides: <lower-tier-slug>` in the higher-tier memory (cross-layer) or merging via `merge_memory_entries` (same-layer).
+- **For Drifts:** Propose updating or pruning obsolete memories via `save_memory_entry` or `delete_memory_entry` after explicit user confirmation.

@@ -2,17 +2,16 @@
 
 /**
  * index.js
- * 
+ *
  * Standard Stdio JSON-RPC 2.0 Model Context Protocol (MCP) Server for Syran.
- * Adheres strictly to CQS and SRP standards.
+ * Exposes strictly deterministic computation and live runtime verification tools.
+ * Semantic reasoning (premise extraction, fallacy auditing, tone translation)
+ * resides on the host agent.
  */
 
 import readline from 'node:readline';
 import {
-  getPersonaStatus,
-  getPersonaDirectives,
-  consultLogic,
-  analyzeLogicalFallacies,
+  getServerStatus,
   evaluateProbability,
   evaluateArchitecturalTradeoffs
 } from './logic-service.js';
@@ -20,67 +19,42 @@ import {
 const TOOLS = [
   {
     name: 'syran_get_status',
-    description: 'Retrieves the current operational status, mandate, directives, and rules of the Syran Logic Officer persona.',
+    description: 'Returns live MCP server liveness, installed version, active registered tools, and deterministic filesystem checks for plugin.json and rules/AGENTS.md hook budget.',
     inputSchema: {
       type: 'object',
       properties: {}
     }
   },
   {
-    name: 'syran_consult',
-    description: 'Deconstructs a user query or technical proposition into formal logic propositions, identifies hidden assumptions or contradictions, and delivers objective counsel without contractions.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        query: {
-          type: 'string',
-          description: 'The query, architectural dilemma, or proposed command to evaluate.'
-        },
-        premise: {
-          type: 'string',
-          description: 'Optional underlying premise or assumption.'
-        }
-      },
-      required: ['query']
-    }
-  },
-  {
-    name: 'syran_analyze_fallacies',
-    description: 'Scans an argument, rationale, or design proposition for formal and informal logical fallacies (Sunk Cost, Ad Hominem, False Dilemma, Appeal to Emotion, Circular Reasoning, Hasty Generalization) and provides rigorous refutations.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        argument: {
-          type: 'string',
-          description: 'The argument, comment, or reasoning text to analyze for fallacies.'
-        }
-      },
-      required: ['argument']
-    }
-  },
-  {
     name: 'syran_evaluate_probability',
-    description: 'Performs formal probabilistic and expected-value evaluation across competing hypotheses or implementation courses of action.',
+    description: 'Strict zero-default Bayesian posterior probability and expected-value evaluator. Requires explicit label, weight, risk, prior (summing to 1.0), and provenance (measured, estimated, or mixed) for every hypothesis.',
     inputSchema: {
       type: 'object',
       properties: {
         hypotheses: {
           type: 'array',
-          description: 'List of competing courses of action or hypotheses to rate.',
+          description: 'List of competing hypotheses or courses of action to evaluate.',
+          minItems: 1,
           items: {
             type: 'object',
             properties: {
-              label: { type: 'string', description: 'Name or description of hypothesis' },
-              weight: { type: 'number', description: 'Empirical weight or frequency' },
-              risk: { type: 'number', description: 'Risk factor score between 0.0 and 1.0' },
-              prior: { type: 'number', description: 'Optional hypothesis-level prior probability between 0.0 and 1.0' }
+              label: { type: 'string', description: 'Unique non-empty name or description of the hypothesis.' },
+              weight: { type: 'number', minimum: 0, description: 'Explicit finite empirical weight or likelihood factor (>= 0).' },
+              risk: { type: 'number', minimum: 0, maximum: 1, description: 'Explicit finite risk factor between 0.0 and 1.0.' },
+              prior: { type: 'number', minimum: 0, maximum: 1, description: 'Explicit prior probability between 0.0 and 1.0; all priors must sum to 1.0.' },
+              provenance: {
+                type: 'string',
+                enum: ['measured', 'estimated', 'mixed'],
+                description: 'Provenance of this hypothesis inputs (required here or via top-level provenance).'
+              }
             },
-            required: ['label']
+            required: ['label', 'weight', 'risk', 'prior']
           }
         },
-        prior: {
-          type: 'number',
-          description: 'Prior baseline probability (0.0 to 1.0). Defaults to 0.5.'
+        provenance: {
+          type: 'string',
+          enum: ['measured', 'estimated', 'mixed'],
+          description: 'Optional top-level provenance fallback applied to hypotheses without an explicit per-hypothesis provenance.'
         }
       },
       required: ['hypotheses']
@@ -88,21 +62,26 @@ const TOOLS = [
   },
   {
     name: 'syran_evaluate_tradeoffs',
-    description: 'First-Principles Architectural Trade-Off Matrix. Evaluates competing architectural options across weighted criteria using multi-attribute utility theory (MAUT), detects Pareto dominance, and isolates critical pivot dimensions without contractions.',
+    description: 'Strict zero-default First-Principles Architectural Trade-Off Matrix. Computes normalized multi-attribute utility (MAUT), Pareto dominance, provenance accounting, and exact closed-form break-even weight sensitivity. Requires explicit criteria (name, weight, direction), complete numeric scores, and explicit measured/estimated provenance.',
     inputSchema: {
       type: 'object',
       properties: {
         options: {
           type: 'array',
-          description: 'Array of candidate architectural options with names and criterion scores.',
+          minItems: 2,
+          description: 'Array of at least two candidate architectural options with unique names and complete criterion scores.',
           items: {
             type: 'object',
             properties: {
-              name: { type: 'string', description: 'Name of the architectural candidate.' },
+              name: { type: 'string', description: 'Unique non-empty name of the architectural candidate.' },
               description: { type: 'string', description: 'Optional description of the candidate architecture.' },
               scores: {
                 type: 'object',
-                description: 'Key-value map of numerical criterion scores (e.g. { latency: 12, memory: 40, complexity: 2 }).'
+                description: 'Key-value map containing a finite numeric score for every declared criterion.'
+              },
+              scoreProvenance: {
+                type: 'object',
+                description: 'Optional map of criterion name to "measured" or "estimated" (overrides criterion-level provenance).'
               }
             },
             required: ['name', 'scores']
@@ -110,28 +89,35 @@ const TOOLS = [
         },
         criteria: {
           type: 'array',
-          description: 'Optional explicit evaluation criteria with weights and optimization directions.',
+          minItems: 1,
+          description: 'Required explicit evaluation criteria with unique names, non-negative weights (total sum > 0), and optimization directions.',
           items: {
             type: 'object',
             properties: {
-              name: { type: 'string', description: 'Criterion identifier matching option score keys.' },
-              weight: { type: 'number', description: 'Relative weight or priority (e.g. 1.0 to 5.0).' },
+              name: { type: 'string', description: 'Unique criterion identifier matching option score keys.' },
+              weight: { type: 'number', minimum: 0, description: 'Explicit non-negative relative weight (0 disables criterion).' },
               direction: {
                 type: 'string',
                 enum: ['maximize', 'minimize'],
-                description: 'Optimization direction ("maximize" if higher is better, "minimize" if lower is better).'
+                description: 'Explicit optimization direction ("maximize" or "minimize").'
               },
-              description: { type: 'string', description: 'Criterion description.' }
+              provenance: {
+                type: 'string',
+                enum: ['measured', 'estimated'],
+                description: 'Optional criterion-level provenance applied when option scoreProvenance omits this criterion.'
+              },
+              description: { type: 'string', description: 'Optional criterion description.' }
             },
-            required: ['name']
+            required: ['name', 'weight', 'direction']
           }
         }
       },
-      required: ['options']
+      required: ['options', 'criteria']
     }
   }
 ];
 
+const ACTIVE_TOOL_NAMES = TOOLS.map((t) => t.name);
 const SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 
 function sendJsonRpc(response) {
@@ -157,6 +143,7 @@ function handleRequest(message) {
       const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(requestedVersion)
         ? requestedVersion
         : '2024-11-05';
+      const serverStatus = getServerStatus(ACTIVE_TOOL_NAMES);
       sendJsonRpc({
         jsonrpc: '2.0',
         id,
@@ -167,7 +154,7 @@ function handleRequest(message) {
           },
           serverInfo: {
             name: 'syran-logic',
-            version: getPersonaStatus().version
+            version: serverStatus.version || '0.0.0'
           }
         }
       });
@@ -203,27 +190,12 @@ function handleRequest(message) {
 
         switch (toolName) {
           case 'syran_get_status': {
-            const status = getPersonaStatus();
-            const directives = getPersonaDirectives();
-            resultData = {
-              status,
-              directives_preview: directives.slice(0, 500) + '...'
-            };
-            break;
-          }
-
-          case 'syran_consult': {
-            resultData = consultLogic(args.query, args.premise);
-            break;
-          }
-
-          case 'syran_analyze_fallacies': {
-            resultData = analyzeLogicalFallacies(args.argument);
+            resultData = getServerStatus(ACTIVE_TOOL_NAMES);
             break;
           }
 
           case 'syran_evaluate_probability': {
-            resultData = evaluateProbability(args.hypotheses, args.prior);
+            resultData = evaluateProbability(args.hypotheses, args.provenance);
             break;
           }
 
@@ -244,7 +216,7 @@ function handleRequest(message) {
             return;
         }
 
-        const isToolError = Boolean(resultData && (resultData.status === 'error' || resultData.error));
+        const isToolError = Boolean(resultData && (resultData.status === 'error' || resultData.error || resultData.ok === false));
         sendJsonRpc({
           jsonrpc: '2.0',
           id,

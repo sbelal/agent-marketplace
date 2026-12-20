@@ -683,23 +683,14 @@ export function auditTeamConflicts(workspaceRoot = process.cwd()) {
           const isTriggerIdentical = (teamFm.description || teamFm.trigger) === (privFm.description || privFm.trigger);
 
           if (!isBodyIdentical || !isTriggerIdentical) {
-            let divergenceType = 'content_divergence';
-            let recommendedResolution = 'keep_private';
-
-            const teamVerified = Date.parse(teamFm.verified || '') || 0;
-            const privVerified = Date.parse(privFm.verified || '') || 0;
+            const teamVerifiedMs = Date.parse(teamFm.verified || '');
+            const privVerifiedMs = Date.parse(privFm.verified || '');
+            const verifiedAgeDeltaDays = (Number.isFinite(teamVerifiedMs) && Number.isFinite(privVerifiedMs))
+              ? Math.round((teamVerifiedMs - privVerifiedMs) / (24 * 3600 * 1000))
+              : null;
             const privOverrides = parseInlineArrayOrList(privFm.overrides).map(o => String(o).trim().toLowerCase());
-
-            if (teamVerified > privVerified && (teamVerified - privVerified) > 14 * 24 * 3600 * 1000) {
-              divergenceType = 'upstream_updated_ahead';
-              recommendedResolution = 'adopt_team';
-            } else if (privOverrides.includes(slugKey)) {
-              divergenceType = 'intentional_private_override';
-              recommendedResolution = 'keep_private';
-            } else {
-              divergenceType = 'diverged_edits';
-              recommendedResolution = 'merge_both';
-            }
+            const isExplicitOverride = privOverrides.includes(slugKey);
+            const divergenceType = isExplicitOverride ? 'explicit_override_diff' : 'same_slug_divergence';
 
             conflicts.push({
               slug,
@@ -711,12 +702,13 @@ export function auditTeamConflicts(workspaceRoot = process.cwd()) {
               teamFrontmatter: teamFm,
               privateFrontmatter: privFm,
               divergenceType,
-              recommendedResolution,
+              isExplicitOverride,
               diffSummary: {
                 triggerChanged: !isTriggerIdentical,
                 bodyLengthDelta: privBody.length - teamBody.length,
-                teamVerified: teamFm.verified || 'unverified',
-                privateVerified: privFm.verified || 'unverified'
+                teamVerified: teamFm.verified || null,
+                privateVerified: privFm.verified || null,
+                verifiedAgeDeltaDays
               }
             });
           }

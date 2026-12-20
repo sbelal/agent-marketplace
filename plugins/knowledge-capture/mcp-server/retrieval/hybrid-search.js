@@ -112,10 +112,31 @@ export async function syncSqliteIndex(workspaceRoot = process.cwd()) {
   return syncSqliteCore(workspaceRoot, { computeVectors: true });
 }
 
+function resolveSearchLimit(rawLimit, defaultLimit = 10) {
+  if (rawLimit === undefined || rawLimit === null) return defaultLimit;
+  if (typeof rawLimit !== 'number' || !Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > 50) {
+    throw new Error('Invalid limit: must be an integer between 1 and 50.');
+  }
+  return rawLimit;
+}
+
+function resolveEfficacyMetadata(tEntry) {
+  const verifiedRuns = Number(tEntry?.test_pass_count || 0) + Number(tEntry?.test_fail_count || 0);
+  const rawEff = tEntry?.efficacy_score;
+  const isVerified = verifiedRuns > 0 && typeof rawEff === 'number' && Number.isFinite(rawEff);
+  const effectiveMultiplierScore = isVerified ? Math.max(0.1, Math.min(1.0, rawEff)) : 1.0;
+  return {
+    efficacyStatus: isVerified ? 'verified' : 'unverified',
+    efficacyScore: isVerified ? effectiveMultiplierScore : null,
+    effectiveMultiplierScore
+  };
+}
+
 /**
  * File-based search fallback for environments without SQLite.
  */
 export function searchMemoriesFileBasedFallback(workspaceRoot, queryText, options = {}) {
+  const limit = resolveSearchLimit(options?.limit, 10);
   const { activeEntries } = scanLayerEntries(workspaceRoot, 'all');
   const tokens = tokenizeText(queryText);
   if (!tokens.length) return [];
@@ -145,12 +166,9 @@ export function searchMemoriesFileBasedFallback(workspaceRoot, queryText, option
     if (combinedScore > 0.05) {
       const entryWsId = entry.layerKey === 'workspace' ? currentWsId : 'global';
       const tEntry = pickTelemetryEntry(teleLookup, entryWsId, entry.layerKey, entry.teamSlug || '', entry.slug);
-      const rawEff = tEntry?.efficacy_score;
-      const efficacyScore = (typeof rawEff === 'number' && Number.isFinite(rawEff))
-        ? Math.max(0.1, Math.min(1.0, rawEff))
-        : 1.0;
+      const { efficacyStatus, efficacyScore, effectiveMultiplierScore } = resolveEfficacyMetadata(tEntry);
       const baseConfidence = Math.round(Math.min(1.0, combinedScore * 1.5) * 100);
-      const modulatedConfidence = Math.round(baseConfidence * (0.6 + 0.4 * efficacyScore));
+      const modulatedConfidence = Math.round(baseConfidence * (0.6 + 0.4 * effectiveMultiplierScore));
       scored.push({
         slug: entry.slug,
         layer: entry.layerKey,
@@ -160,8 +178,14 @@ export function searchMemoriesFileBasedFallback(workspaceRoot, queryText, option
         description: entry.trigger,
         confidence: modulatedConfidence,
         confidenceDecimal: modulatedConfidence / 100,
+        embeddingProvider: 'file-fallback',
+        fallbackActive: true,
+        ftsRank: null,
+        vectorSimilarity: Number(sim.toFixed(4)),
+        rrfScore: Number(combinedScore.toFixed(6)),
+        efficacyStatus,
         efficacyScore,
-        ...(efficacyScore < 0.6 ? { lowEfficacyWarning: `Memory efficacy rating is ${Math.round(efficacyScore * 100)}% due to prior test failures.` } : {}),
+        ...(efficacyStatus === 'verified' && efficacyScore < 0.6 ? { lowEfficacyWarning: `Memory efficacy rating is ${Math.round(efficacyScore * 100)}% due to prior test failures.` } : {}),
         related: entry.related || [],
         precedenceTier: precedence[entry.layerKey] || 0,
         _filePath: entry.file
@@ -174,7 +198,6 @@ export function searchMemoriesFileBasedFallback(workspaceRoot, queryText, option
     return b.precedenceTier - a.precedenceTier;
   });
 
-  const limit = Math.max(1, Number(options.limit) || 5);
   const topResults = scored.slice(0, limit).map(({ _filePath, ...cand }) => {
     if (options.format === 'full' && _filePath && fs.existsSync(_filePath)) {
       try {
@@ -185,13 +208,15 @@ export function searchMemoriesFileBasedFallback(workspaceRoot, queryText, option
     return cand;
   });
 
-  for (const item of topResults) {
-    if (item.slug) {
-      emitTelemetryEvent(item.slug, 'recall', {
-        workspaceRoot,
-        layer: item.layer,
-        teamSlug: item.teamSlug || ''
-      });
+  if (options.recordRecall === true) {
+    for (const item of topResults) {
+      if (item.slug) {
+        emitTelemetryEvent(item.slug, 'recall', {
+          workspaceRoot,
+          layer: item.layer,
+          teamSlug: item.teamSlug || ''
+        });
+      }
     }
   }
 
@@ -204,6 +229,7 @@ export function searchMemoriesFileBasedFallback(workspaceRoot, queryText, option
  * Resolves precedence & active partitions directly from SQLite when clean (no full-file YAML re-reads).
  */
 export async function searchMemoriesHybrid(workspaceRoot, queryText, options = {}) {
+  const limit = resolveSearchLimit(options?.limit, 10);
   if (!queryText || typeof queryText !== 'string' || !queryText.trim()) {
     return [];
   }
@@ -213,7 +239,7 @@ export async function searchMemoriesHybrid(workspaceRoot, queryText, options = {
     return searchMemoriesFileBasedFallback(workspaceRoot, queryText, options);
   }
 
-  // CQS & Dirty Check: only sync if explicitly requested or (not disabled and index is dirty)
+  // CQS & Dirty Check: only sync derived SQLite cache if explicitly requested or (not disabled and index is dirty)
   if (options.sync === true || (options.sync !== false && isIndexDirty(workspaceRoot))) {
     await syncSqliteIndex(workspaceRoot);
     db = getDatabase();
@@ -572,12 +598,11 @@ export async function searchMemoriesHybrid(workspaceRoot, queryText, options = {
       baseRow.team_slug || '',
       baseRow.slug
     );
-    const rawEff = tEntry?.efficacy_score;
-    const efficacyScore = (typeof rawEff === 'number' && Number.isFinite(rawEff))
-      ? Math.max(0.1, Math.min(1.0, rawEff))
-      : 1.0;
+    const { efficacyStatus, efficacyScore, effectiveMultiplierScore } = resolveEfficacyMetadata(tEntry);
     const baseConfidence = Math.round(confidenceDecimal * 100);
-    const modulatedConfidence = Math.round(baseConfidence * (0.6 + 0.4 * efficacyScore));
+    const modulatedConfidence = Math.round(baseConfidence * (0.6 + 0.4 * effectiveMultiplierScore));
+    const resultProvider = useVectors ? effectiveProviderId : 'lexical-only';
+    const isFallbackActive = Boolean(useVectors && effectiveConfig.fallbackActive);
 
     const cand = {
       slug: baseRow.slug,
@@ -588,8 +613,14 @@ export async function searchMemoriesHybrid(workspaceRoot, queryText, options = {
       description: baseRow.trigger,
       confidence: modulatedConfidence,
       confidenceDecimal: modulatedConfidence / 100,
+      embeddingProvider: resultProvider,
+      fallbackActive: isFallbackActive,
+      ftsRank: ftsItem ? ftsItem.rank : null,
+      vectorSimilarity: vecItem ? Number(vecItem.sim.toFixed(4)) : null,
+      rrfScore: Number(rrfScore.toFixed(6)),
+      efficacyStatus,
       efficacyScore,
-      ...(efficacyScore < 0.6 ? { lowEfficacyWarning: `Memory efficacy rating is ${Math.round(efficacyScore * 100)}% due to prior test failures.` } : {}),
+      ...(efficacyStatus === 'verified' && efficacyScore < 0.6 ? { lowEfficacyWarning: `Memory efficacy rating is ${Math.round(efficacyScore * 100)}% due to prior test failures.` } : {}),
       related: graphRows.map(g => g.target_slug),
       precedenceTier: precedence[baseRow.layer] || 0
     };
@@ -619,17 +650,18 @@ export async function searchMemoriesHybrid(workspaceRoot, queryText, options = {
     return b.precedenceTier - a.precedenceTier;
   });
 
-  const limit = Math.max(1, Number(options.limit) || 5);
   const topResults = results.slice(0, limit);
 
-  // Asynchronous non-blocking telemetry emitter (preserves CQS while recording recall metrics)
-  for (const item of topResults) {
-    if (item.slug) {
-      emitTelemetryEvent(item.slug, 'recall', {
-        workspaceRoot,
-        layer: item.layer,
-        teamSlug: item.teamSlug || ''
-      });
+  // Strict CQS: pure read queries do not write recall telemetry unless explicitly opted in via recordRecall: true
+  if (options.recordRecall === true) {
+    for (const item of topResults) {
+      if (item.slug) {
+        emitTelemetryEvent(item.slug, 'recall', {
+          workspaceRoot,
+          layer: item.layer,
+          teamSlug: item.teamSlug || ''
+        });
+      }
     }
   }
 
@@ -640,21 +672,29 @@ export async function searchMemoriesHybrid(workspaceRoot, queryText, options = {
  * Bounded multi-query & domain always_load retrieval.
  * Fuses multiple orthogonal queries via highest-confidence deduplication,
  * lists active always_load compact cards for requested domains (+ general),
- * applies optional minConfidence floor, and reports totalMatched/truncated.
+ * applies optional minConfidence floor in [0, 1], and surfaces embedding provenance.
  */
 export async function searchMemoriesBounded(workspaceRoot, options = {}) {
   const {
     query = '',
     queries = [],
     domains = [],
-    limit = 12,
+    limit,
     minConfidence = null,
     mode = 'hybrid',
     format = 'compact',
+    recordRecall = false,
     includeGeneralAlwaysLoad = true
   } = options || {};
 
-  const safeLimit = Math.max(1, Math.min(50, Number(limit) || 12));
+  const safeLimit = resolveSearchLimit(limit, 10);
+  if (minConfidence !== null && minConfidence !== undefined) {
+    if (typeof minConfidence !== 'number' || !Number.isFinite(minConfidence) || minConfidence < 0 || minConfidence > 1) {
+      throw new Error('Invalid minConfidence: must be a finite number between 0 and 1.');
+    }
+  }
+  const thresholdDecimal = (typeof minConfidence === 'number' && minConfidence > 0) ? minConfidence : null;
+
   const normDomains = Array.from(
     new Set(
       (Array.isArray(domains) ? domains : [domains])
@@ -705,15 +745,24 @@ export async function searchMemoriesBounded(workspaceRoot, options = {}) {
     )
   );
 
+  const indexWasDirty = queryList.length > 0 && Boolean(getDatabase()) && isIndexDirty(workspaceRoot);
   const fusedMap = new Map();
-  const fetchLimit = Math.max(safeLimit * 2, 30);
+  const fetchLimit = Math.min(50, Math.max(safeLimit * 2, 30));
+  let detectedProvider = null;
+  let detectedFallback = false;
+
   for (const q of queryList) {
     const hits = await searchMemoriesHybrid(workspaceRoot, q, {
       limit: fetchLimit,
       mode,
-      format
+      format,
+      recordRecall
     });
     for (const hit of hits) {
+      if (!detectedProvider && hit.embeddingProvider) {
+        detectedProvider = hit.embeddingProvider;
+        detectedFallback = Boolean(hit.fallbackActive);
+      }
       const key = String(hit.slug || '').toLowerCase();
       if (!key || alwaysLoadSlugs.has(key)) continue;
       const prev = fusedMap.get(key);
@@ -723,9 +772,10 @@ export async function searchMemoriesBounded(workspaceRoot, options = {}) {
     }
   }
 
-  let thresholdDecimal = null;
-  if (typeof minConfidence === 'number' && Number.isFinite(minConfidence) && minConfidence > 0) {
-    thresholdDecimal = minConfidence > 1 ? minConfidence / 100 : minConfidence;
+  if (!detectedProvider) {
+    const cfg = getActiveEmbeddingConfig();
+    detectedProvider = mode === 'lexical' ? 'lexical-only' : getEffectiveEmbeddingProviderId(cfg);
+    detectedFallback = Boolean(mode !== 'lexical' && cfg.fallbackActive);
   }
 
   let fused = Array.from(fusedMap.values());
@@ -745,7 +795,10 @@ export async function searchMemoriesBounded(workspaceRoot, options = {}) {
     matches,
     totalMatched,
     truncated: totalMatched > safeLimit,
-    domainsQueried: Array.from(alwaysLoadDomainSet)
+    domainsQueried: Array.from(alwaysLoadDomainSet),
+    embeddingProvider: detectedProvider,
+    fallbackActive: detectedFallback,
+    indexRefreshed: indexWasDirty
   };
 }
 
