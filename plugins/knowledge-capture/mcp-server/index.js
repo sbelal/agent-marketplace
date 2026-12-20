@@ -28,12 +28,10 @@ import {
   mineGitHistoryMemories,
   ingestTeamAdr,
   bootstrapRepoMemories,
-  autoElicitSessionKnowledge,
   getTeamRepositories,
   addTeamRepository,
   setTeamRepositoryActive,
   removeTeamRepository,
-  syncTeamRepositories,
   applyMemoryPatch,
   auditTeamConflicts,
   resolveTeamConflict
@@ -44,11 +42,8 @@ import {
   searchMemoriesHybrid,
   searchMemoriesBounded,
   getKnowledgeGraphData,
-  generateKnowledgeGraphHtml,
   detectContradictionsAndDriftAsync,
-  proactiveMemoryProbe,
   recordMemoryEfficacy,
-  getMemoryGraphNeighbors,
   getMemorySpanningTree,
   renderVisualMemoryStudio,
   dreamMemoryConsolidationAsync,
@@ -62,9 +57,11 @@ function resolveKcPluginVersion() {
   try {
     const pluginJsonPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'plugin.json');
     const data = JSON.parse(fs.readFileSync(pluginJsonPath, 'utf8'));
-    if (data && data.version) return data.version;
+    if (data && typeof data.version === 'string' && data.version.trim()) {
+      return data.version.trim();
+    }
   } catch {}
-  return '2.2.0';
+  return '0.0.0';
 }
 const KC_PLUGIN_VERSION = resolveKcPluginVersion();
 
@@ -123,15 +120,16 @@ const TOOL_DEFINITIONS = [
   {
     name: 'search_memories',
     description:
-      'High-performance Multi-Vector Hybrid Semantic Retrieval combining local SQLite FTS5 BM25 with multi-facet dense embeddings (trigger intent, content rule, entity) fused via Reciprocal Rank Fusion (RRF). Returns ranked memory cards with match confidence percentages.',
+      'Multi-Vector Hybrid Retrieval combining local SQLite FTS5 BM25 with multi-facet embeddings fused via Reciprocal Rank Fusion (RRF). Surfaces embeddingProvider provenance, raw score components, and verified vs. unverified efficacy status. Strictly CQS side-effect free unless recordRecall is explicitly true.',
     schema: z.object({
       query: z.string().optional().describe('Natural language search query (e.g., "how to prevent container oom kills" or "terraform lock timeout").'),
       queries: z.array(z.string()).optional().describe('Optional batch of 2-3 orthogonal aspect queries fused via RRF in a single call.'),
       domains: z.array(z.string()).optional().describe('Optional detected task domains whose always_load: true compact cards (plus general) are listed automatically alongside ranked matches.'),
-      limit: z.number().optional().describe('Maximum number of ranked search matches to return (default: 5; up to 15 recommended for compact bounded recall).'),
-      minConfidence: z.number().optional().describe('Optional minimum confidence floor (0.0 to 1.0) applied to ranked matches.'),
+      limit: z.number().int().min(1).max(50).optional().describe('Maximum number of ranked search matches to return (integer 1..50, default: 10).'),
+      minConfidence: z.number().min(0).max(1).optional().describe('Optional minimum confidence floor strictly in [0.0, 1.0] applied to ranked matches.'),
       mode: z.enum(['hybrid', 'multi_vector', 'lexical']).optional().describe("Search retrieval strategy ('hybrid' via RRF, 'multi_vector' semantic only, or 'lexical' BM25 only). Defaults to 'hybrid'."),
       format: z.enum(['compact', 'full']).optional().describe("Recall format. 'compact' (default) returns indexed metadata and trigger to conserve tokens; 'full' includes full markdown guideline body."),
+      recordRecall: z.boolean().optional().describe('When true, records recall telemetry for returned matches. Defaults to false for pure CQS reads.'),
       workspaceRoot: workspaceRootField
     }),
     handler: async (args, workspaceRoot) => {
@@ -144,26 +142,28 @@ const TOOL_DEFINITIONS = [
           query: args.query || '',
           queries: args.queries || [],
           domains: args.domains || [],
-          limit: args.limit ?? 12,
+          limit: args.limit ?? 10,
           minConfidence: args.minConfidence,
           mode: args.mode || 'hybrid',
-          format: args.format || 'compact'
+          format: args.format || 'compact',
+          recordRecall: args.recordRecall === true
         });
       }
       if (!args.query || !args.query.trim()) {
         throw new Error('search_memories requires at least one of query, queries, or domains.');
       }
       return searchMemoriesHybrid(workspaceRoot, args.query, {
-        limit: args.limit ?? 5,
+        limit: args.limit ?? 10,
         mode: args.mode || 'hybrid',
-        format: args.format || 'compact'
+        format: args.format || 'compact',
+        recordRecall: args.recordRecall === true
       });
     }
   },
   {
     name: 'get_layer_statistics',
     description:
-      'Returns entry counts per layer (Workspace, Private, Team), per-domain breakdown across active layers, stale entry counts (verified > 180 days or missing), configuration status, and uncommitted Git changes warnings.',
+      'Returns entry counts per layer (Workspace, Private, Team), per-domain breakdown across active layers, stale entry counts (verified > 180 days or missing), live pluginVersion, embedding configuration, and uncommitted Git changes warnings.',
     schema: z.object({
       workspaceRoot: workspaceRootField
     }),
@@ -172,21 +172,25 @@ const TOOL_DEFINITIONS = [
   {
     name: 'get_memory_content',
     description:
-      'Retrieves full markdown content, YAML frontmatter, and resolved 1-hop related memory graph footer for one or more memory slugs from Workspace, Private, or Team storage.',
+      'Retrieves full markdown content, YAML frontmatter, and resolved 1-hop related memory graph footer for one or more memory slugs from Workspace, Private, or Team storage. Strictly CQS side-effect free unless recordRecall is explicitly true.',
     schema: z.object({
       layer: z.string().optional().describe("The memory layer ('all', 'workspace', 'private', 'team', or a specific team repository slug) containing the target file, or 'all' to resolve highest-precedence layer automatically."),
       slug: z.string().optional().describe('A single memory slug (or filename) to retrieve.'),
-      slugs: z.array(z.string()).optional().describe('Optional array of memory slugs to retrieve in a single batch call.'),
-      depth: z.number().optional().describe('GraphRAG multi-hop spanning tree depth (1 to 3, default: 1). When depth > 1, traverses the memory reference graph and appends a GraphRAG Spanning Tree Context Envelope.'),
+      slugs: z.array(z.string().trim().min(1)).optional().describe('Optional array of memory slugs to retrieve in a single batch call.'),
+      depth: z.number().int().min(1).max(3).optional().describe('GraphRAG multi-hop spanning tree depth (integer 1 to 3, default: 1). When depth > 1, traverses the memory reference graph and appends a GraphRAG Spanning Tree Context Envelope.'),
+      recordRecall: z.boolean().optional().describe('When true, records recall telemetry for retrieved entries. Defaults to false for pure CQS reads.'),
       workspaceRoot: workspaceRootField
-    }),
+    }).refine(
+      (data) => Boolean((typeof data.slug === 'string' && data.slug.trim().length > 0) || (Array.isArray(data.slugs) && data.slugs.length > 0)),
+      { message: 'get_memory_content requires a non-empty "slug" or non-empty "slugs" array.' }
+    ),
     handler: async (args, workspaceRoot) => {
       const contentObj = getMemoryContent(
         workspaceRoot,
         args.layer || 'all',
         args.slug,
         args.slugs,
-        { depth: args.depth || 1 }
+        { depth: args.depth || 1, recordRecall: args.recordRecall === true }
       );
       return contentObj.content;
     }
@@ -196,9 +200,9 @@ const TOOL_DEFINITIONS = [
     description:
       'GraphRAG Multi-Hop Spanning Tree Recall. Traverses the bi-directional memory reference and override graph starting from a root slug up to a specified depth (1 to 3) with cycle detection, returning connected subgraph nodes, edges, and a formatted Context Envelope.',
     schema: z.object({
-      slug: z.string().describe('Root memory slug to traverse from.'),
-      depth: z.number().optional().describe('Maximum traversal depth (1 to 3, default: 2).'),
-      maxNodes: z.number().optional().describe('Maximum total nodes to include in the spanning tree (default: 15).'),
+      slug: z.string().trim().min(1).describe('Root memory slug to traverse from.'),
+      depth: z.number().int().min(1).max(3).optional().describe('Maximum traversal depth (integer 1 to 3, default: 2).'),
+      maxNodes: z.number().int().min(1).max(100).optional().describe('Maximum total nodes to include in the spanning tree (integer 1 to 100, default: 15).'),
       workspaceRoot: workspaceRootField
     }),
     handler: async (args, workspaceRoot) =>
@@ -218,41 +222,13 @@ const TOOL_DEFINITIONS = [
     handler: async (_args, workspaceRoot) => getKnowledgeGraphData(workspaceRoot)
   },
   {
-    name: 'get_memory_graph_neighbors',
-    description:
-      'Retrieves bi-directional graph neighbors (both outgoing references and incoming backlinks) for a specific memory slug.',
-    schema: z.object({
-      slug: z.string().describe('Memory slug to inspect for bi-directional graph neighbors.'),
-      depth: z.number().optional().describe('Optional traversal depth (1 to 3, default: 1).'),
-      workspaceRoot: workspaceRootField
-    }),
-    handler: async (args, workspaceRoot) =>
-      getMemoryGraphNeighbors(workspaceRoot, args.slug, { depth: args.depth || 1 })
-  },
-  {
-    name: 'proactive_memory_probe',
-    description:
-      'Zero-turn proactive recall probe. Quickly checks natural language user prompt or context against indexed memory triggers in < 5ms and returns high-confidence advisory cards.',
-    schema: z.object({
-      query: z.string().describe('The user query, prompt, or task context to probe against memory triggers.'),
-      threshold: z.number().optional().describe('Confidence threshold (0.0 to 1.0, default: 0.55).'),
-      limit: z.number().optional().describe('Maximum recommendations to return (default: 3).'),
-      workspaceRoot: workspaceRootField
-    }),
-    handler: async (args, workspaceRoot) =>
-      proactiveMemoryProbe(workspaceRoot, args.query, {
-        threshold: args.threshold,
-        limit: args.limit
-      })
-  },
-  {
     name: 'mine_git_history_memories',
     description:
-      'Historical tacit knowledge archeology. Mines git commits, fix messages, and revert history to automatically surface undocumented workarounds, bug fixes, and gotchas.',
+      'Deterministic Git commit signal scanner (/kc-archeology). Scans recent non-merge commits for bug fixes, reverts, workarounds, and resource issues, returning structured commit records for host-agent analysis.',
     schema: z.object({
       workspaceRoot: workspaceRootField,
-      maxCommits: z.number().optional().describe('Maximum commits to scan (default: 100).'),
-      limit: z.number().optional().describe('Maximum candidates to return (default: 10).')
+      maxCommits: z.number().int().min(1).max(500).optional().describe('Maximum commits to scan (integer 1 to 500, default: 100).'),
+      limit: z.number().int().min(1).max(50).optional().describe('Maximum matched commits to return (integer 1 to 50, default: 10).')
     }),
     handler: async (args, workspaceRoot) =>
       mineGitHistoryMemories(workspaceRoot, {
@@ -267,19 +243,19 @@ const TOOL_DEFINITIONS = [
   {
     name: 'save_memory_entry',
     description:
-      'Creates or updates a memory entry with YAML frontmatter schema validation and automatic reference re-wiring if renamed.',
+      'Creates or updates a memory entry with strict YAML frontmatter validation (explicit type and domain required) and automatic reference re-wiring if renamed.',
     schema: z.object({
       layer: z.enum(['workspace', 'private']).describe("Target layer ('workspace' or 'private')."),
-      slug: z.string().describe('Canonical kebab-case slug for the memory.'),
+      slug: z.string().trim().min(1).describe('Canonical kebab-case slug for the memory.'),
       oldSlug: z.string().optional().describe('If renaming an existing memory, provide the old slug so references are cleanly re-wired.'),
       title: z.string().optional().describe('Human-readable title for the guideline (# Title).'),
       why: z.string().optional().describe('Root cause or architectural rationale (## Why).'),
       howToApply: z.string().optional().describe('Actionable instructions, code snippets, or commands (## How to apply).'),
       body: z.string().optional().describe('Alternative full raw Markdown body (if not using title/why/howToApply).'),
-      type: z.enum(['convention', 'platform-fact', 'tool-gotcha', 'preference']).optional().describe('Classification type.'),
-      domain: z.string().optional().describe("Taxonomic domain (e.g., 'kubernetes', 'terraform', 'go', 'ci-cd', 'general')."),
+      type: z.enum(['convention', 'platform-fact', 'tool-gotcha', 'preference']).describe('Required classification type.'),
+      domain: z.string().trim().min(1).describe("Required taxonomic domain (e.g., 'kubernetes', 'terraform', 'go', 'ci-cd', 'general')."),
       always_load: z.boolean().optional().describe('When true, marks this memory as always-load within its domain (hard cap: 20 per domain, 10 for general).'),
-      description: z.string().describe('One-line trigger condition describing WHEN this memory must be recalled.'),
+      description: z.string().trim().min(1).describe('One-line trigger condition describing WHEN this memory must be recalled.'),
       verified: z.string().optional().describe('Verification date in YYYY-MM-DD format (defaults to today).'),
       related: z.array(z.string()).optional().describe('Array of related memory slugs.'),
       overrides: z.union([z.string(), z.array(z.string())]).optional().describe('Lower-tier slug superseded by this entry.'),
@@ -297,16 +273,16 @@ const TOOL_DEFINITIONS = [
       'Merges 2 or more memory entries into a single cohesive target slug, deleting the source files and re-wiring all incoming links.',
     schema: z.object({
       layer: z.enum(['workspace', 'private']).describe("Target layer ('workspace' or 'private')."),
-      targetSlug: z.string().describe('The new consolidated target slug.'),
-      sourceSlugs: z.array(z.string()).describe('List of obsolete slugs being merged into targetSlug.'),
+      targetSlug: z.string().trim().min(1).describe('The new consolidated target slug.'),
+      sourceSlugs: z.array(z.string().trim().min(1)).min(1).describe('List of obsolete slugs being merged into targetSlug.'),
       title: z.string().optional().describe('Title of the merged guideline.'),
       why: z.string().optional().describe('Consolidated rationale.'),
       howToApply: z.string().optional().describe('Consolidated instructions.'),
       body: z.string().optional().describe('Alternative full body.'),
-      type: z.enum(['convention', 'tool-gotcha', 'platform-fact', 'preference']).optional().describe('Guideline type.'),
-      domain: z.string().optional().describe('Taxonomic category.'),
+      type: z.enum(['convention', 'tool-gotcha', 'platform-fact', 'preference']).describe('Required guideline type.'),
+      domain: z.string().trim().min(1).describe('Required taxonomic category.'),
       always_load: z.boolean().optional().describe('Optional explicit always_load flag (if omitted, inherits true when any merged source was always_load).'),
-      description: z.string().describe('Expanded trigger description covering both scenarios.'),
+      description: z.string().trim().min(1).describe('Expanded trigger description covering merged scenarios.'),
       verified: z.string().optional().describe('Verification date (YYYY-MM-DD).'),
       related: z.array(z.string()).optional(),
       overrides: z.union([z.string(), z.array(z.string())]).optional().describe('Comma-separated lower-tier memory slugs superseded by this merged entry.'),
@@ -324,7 +300,7 @@ const TOOL_DEFINITIONS = [
       'Deletes a memory file and cleans dangling references across remaining files in the layer.',
     schema: z.object({
       layer: z.enum(['workspace', 'private']).describe("Layer containing the target file ('workspace' or 'private')."),
-      slug: z.string().describe('Slug of the memory file to delete.'),
+      slug: z.string().trim().min(1).describe('Slug of the memory file to delete.'),
       workspaceRoot: workspaceRootField
     }),
     handler: async (args, workspaceRoot) => {
@@ -336,7 +312,7 @@ const TOOL_DEFINITIONS = [
   {
     name: 'sync_memory_layer',
     description:
-      'Safely synchronizes Git remotes for Private and Team layers using fast-forward git pull.',
+      'Safely synchronizes Git remotes for Private and Team layers (including specific team repository slugs) using fast-forward git pull.',
     schema: z.object({
       layer: z.string().optional().describe("Layer to synchronize ('all', 'private', 'team', or a specific '<team-slug>'). Defaults to 'all'."),
       workspaceRoot: workspaceRootField
@@ -350,9 +326,9 @@ const TOOL_DEFINITIONS = [
   {
     name: 'prepare_team_promotion',
     description:
-      'Prepares an isolated promotion branch in the Team memory repository and persists sanitized memory content (with PII scrubbed, voice neutralized, and paths generalized by the Agent LLM).',
+      'Prepares an isolated promotion branch in the Team memory repository and persists sanitized memory content (with PII scrubbed, voice neutralized, and paths generalized by the Host Agent).',
     schema: z.object({
-      slug: z.string().describe('Slug in Private memory to promote to Team layer.'),
+      slug: z.string().trim().min(1).describe('Slug in Private memory to promote to Team layer.'),
       teamSlug: z.string().optional().describe('Optional target team repository slug (e.g., "core-platform"). Defaults to the first active team repository.'),
       content: z.string().optional().describe('Optional LLM-sanitized markdown body or full markdown content (with PII scrubbed, first-person narrative generalized, and workstation paths converted to generic paths).'),
       frontmatter: z.record(z.string(), z.any()).optional().describe('Optional sanitized frontmatter object (type, domain, description, verified, related).'),
@@ -374,7 +350,7 @@ const TOOL_DEFINITIONS = [
     description:
       'Ingests an Architectural Decision Record (ADR) markdown file into a target memory layer (defaults to workspace; supports workspace, private, or team).',
     schema: z.object({
-      adrPath: z.string().describe('Path to the local ADR file.'),
+      adrPath: z.string().trim().min(1).describe('Path to the local ADR file.'),
       targetLayer: z.enum(['workspace', 'private', 'team']).optional().describe("Target layer to ingest the ADR into ('workspace', 'private', or 'team'). Defaults to 'workspace'."),
       teamSlug: z.string().optional().describe('Optional target team repository slug when targetLayer is "team".'),
       workspaceRoot: workspaceRootField
@@ -392,20 +368,11 @@ const TOOL_DEFINITIONS = [
   {
     name: 'bootstrap_workspace_memories',
     description:
-      'Scans repository configuration, linters, CI workflows, ADRs, Dockerfiles, and documentation to discover and propose initial Workspace-scoped persistent memories.',
+      'Deterministic repository governance inventory scanner (/kc-bootstrap). Discovers ADRs, CI workflows, linters, runtime pins, Dockerfiles, and docs with file metadata so the host agent can inspect them and author grounded Workspace memories.',
     schema: z.object({
       workspaceRoot: workspaceRootField
     }),
     handler: async (_args, workspaceRoot) => bootstrapRepoMemories(workspaceRoot)
-  },
-  {
-    name: 'generate_knowledge_graph_html',
-    description:
-      'Generates a complete, interactive standalone HTML canvas visualizer with D3.js force physics, domain clustering, staleness alerts, and inspector drawer.',
-    schema: z.object({
-      workspaceRoot: workspaceRootField
-    }),
-    handler: async (_args, workspaceRoot) => generateKnowledgeGraphHtml(workspaceRoot)
   },
   {
     name: 'render_visual_memory_studio',
@@ -415,7 +382,7 @@ const TOOL_DEFINITIONS = [
       workspaceRoot: workspaceRootField,
       mode: z.enum(['auto', 'in_chat', 'browser']).optional().describe("Target mode: 'auto' (auto-detects Antigravity vs Claude Code), 'in_chat' (generates in-chat Generative UI artifact), or 'browser' (launches local HTTP server and opens browser)."),
       compact: z.boolean().optional().describe('If true, formats a compact (<= 450px) widget optimized for inline chat embedding.'),
-      port: z.number().optional().describe('Optional local HTTP server port in browser mode (default: 4242).'),
+      port: z.number().int().min(0).max(65535).optional().describe('Optional local HTTP server port in browser mode (integer 0..65535, default: 4242).'),
       strictPort: z.boolean().optional().describe('If true, fail instead of auto-incrementing when the requested port is busy.'),
       autoOpen: z.boolean().optional().describe('If true, automatically open the browser when starting the Studio server.')
     }),
@@ -429,32 +396,13 @@ const TOOL_DEFINITIONS = [
       })
   },
   {
-    name: 'auto_elicit_session_knowledge',
-    description:
-      'Trajectory-based session knowledge elicitation. Inspects workspace git diffs, modified files, user feedback, preferences ("ways of working"), and zero-code debugging breakthrough signals to automatically detect and propose session-end memory candidates before closing a session or compacting context.',
-    schema: z.object({
-      workspaceRoot: workspaceRootField,
-      transcript: z.union([z.string(), z.array(z.any())]).optional().describe('Optional session conversation transcript (array of message objects or text string) to analyze for user corrections, stylistic preferences, and debugging insights.'),
-      userFeedback: z.union([z.string(), z.array(z.string())]).optional().describe('Optional explicit user feedback, corrections, or instructions regarding preferences or ways of working.'),
-      recentCommands: z.union([z.string(), z.array(z.any())]).optional().describe('Optional array or text of recent terminal commands executed during the session.'),
-      errorLogs: z.union([z.string(), z.array(z.string())]).optional().describe('Optional error messages or stack traces encountered during debugging.')
-    }),
-    handler: async (args, workspaceRoot) =>
-      autoElicitSessionKnowledge(workspaceRoot, {
-        transcript: args.transcript,
-        userFeedback: args.userFeedback,
-        recentCommands: args.recentCommands,
-        errorLogs: args.errorLogs
-      })
-  },
-  {
     name: 'detect_contradictions_and_drift',
     description:
-      'Audits persistent memories across layers for semantic contradictions (opposing directives on similar tasks) and codebase drift (missing referenced files, runtime engine mismatches, staleness).',
+      'Deterministic codebase drift and overlapping-pair audit (/kc-drift). Detects staleness (>180d), missing/invalid verified dates, dangling overrides, broken related links, missing referenced config files, Node runtime mismatches, and high-similarity overlapping memory pairs for host-agent semantic contradiction adjudication.',
     schema: z.object({
       workspaceRoot: workspaceRootField,
-      domain: z.string().optional().describe('Optional category filter to isolate contradiction checks to a specific domain.'),
-      threshold: z.number().optional().describe('Semantic similarity threshold for contradiction evaluation (default: 0.65).')
+      domain: z.string().optional().describe('Optional category filter to isolate checks to a specific domain.'),
+      threshold: z.number().min(0).max(1).optional().describe('Vector similarity threshold in [0.0, 1.0] for surfacing overlapping pairs (default: 0.65).')
     }),
     handler: async (args, workspaceRoot) =>
       detectContradictionsAndDriftAsync(workspaceRoot, {
@@ -465,9 +413,9 @@ const TOOL_DEFINITIONS = [
   {
     name: 'record_memory_efficacy',
     description:
-      'Records verification feedback and efficacy telemetry for a memory guideline (e.g. test_pass boosts efficacy, test_fail penalizes efficacy, applied records usage).',
+      'Records explicit verification feedback and telemetry for a memory guideline (test_pass, test_fail, applied, recall) and returns verified vs. unverified efficacy status.',
     schema: z.object({
-      slug: z.string().describe('Slug of the memory entry.'),
+      slug: z.string().trim().min(1).describe('Slug of the memory entry.'),
       feedbackType: z.enum(['test_pass', 'test_fail', 'applied', 'apply', 'recall']).describe('Type of feedback event.'),
       workspaceRoot: workspaceRootField,
       layer: z.enum(['workspace', 'private', 'team']).optional().describe('Optional explicit memory layer partition for scoped telemetry.'),
@@ -485,18 +433,34 @@ const TOOL_DEFINITIONS = [
   {
     name: 'manage_team_repositories',
     description:
-      'Manages multi-team knowledge repositories configured by unique slugs. Actions: "list" (show configured repositories with sync status and active state), "add" (register a new team repo with slug and git URL), "activate" (activate a team repo by slug), "deactivate" (deactivate a team repo by slug), "remove" (remove a team repo configuration and optionally clean local clone), and "sync" (git pull latest updates for active team repos, or a single repo when slug is provided).',
+      'Manages multi-team knowledge repository registrations configured by unique slugs. Actions: "list", "add" (requires slug or url), "activate" (requires slug), "deactivate" (requires slug), and "remove" (requires slug, optional cleanDisk). Use sync_memory_layer for Git fast-forward pulls.',
     schema: z.object({
-      action: z.enum(['list', 'add', 'activate', 'deactivate', 'remove', 'sync']).describe('Action to execute on team repositories.'),
-      slug: z.string().optional().describe('Unique slug identifier for the team repository (required for add, activate, deactivate, remove; optional filter for sync).'),
-      url: z.string().optional().describe('Remote Git URL for the team repository (required for add).'),
+      action: z.enum(['list', 'add', 'activate', 'deactivate', 'remove']).describe('Action to execute on team repositories.'),
+      slug: z.string().optional().describe('Unique slug identifier for the team repository (required for activate, deactivate, remove; optional for add if url is supplied).'),
+      url: z.string().optional().describe('Remote Git URL for the team repository (used with add).'),
       name: z.string().optional().describe('Human-readable name or description for the team repository.'),
       cleanDisk: z.boolean().optional().describe('When action is "remove", whether to also delete the local clone directory (defaults to false).'),
-      deleteFiles: z.boolean().optional().describe('Alias for cleanDisk when action is "remove".'),
       workspaceRoot: workspaceRootField
+    }).superRefine((data, ctx) => {
+      const hasSlug = typeof data.slug === 'string' && data.slug.trim().length > 0;
+      const hasUrl = typeof data.url === 'string' && data.url.trim().length > 0;
+      if (data.action === 'add' && !hasSlug && !hasUrl) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['slug'],
+          message: 'Action "add" requires either a non-empty "slug" or a Git "url".'
+        });
+      }
+      if ((data.action === 'activate' || data.action === 'deactivate' || data.action === 'remove') && !hasSlug) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['slug'],
+          message: `Action "${data.action}" requires a non-empty "slug".`
+        });
+      }
     }),
     handler: async (args, workspaceRoot) => {
-      const { action, slug, url, name, cleanDisk, deleteFiles } = args;
+      const { action, slug, url, name, cleanDisk } = args;
       if (action === 'list') {
         return getTeamRepositories(workspaceRoot);
       }
@@ -516,12 +480,7 @@ const TOOL_DEFINITIONS = [
         return res;
       }
       if (action === 'remove') {
-        const res = removeTeamRepository(workspaceRoot, { slug, cleanDisk: cleanDisk === true || deleteFiles === true });
-        await syncSqliteIndex(workspaceRoot);
-        return res;
-      }
-      if (action === 'sync') {
-        const res = syncTeamRepositories(workspaceRoot, { slug });
+        const res = removeTeamRepository(workspaceRoot, { slug, cleanDisk: cleanDisk === true });
         await syncSqliteIndex(workspaceRoot);
         return res;
       }
@@ -545,7 +504,7 @@ const TOOL_DEFINITIONS = [
   {
     name: 'audit_team_conflicts',
     description:
-      'Audits multi-repository and team synchronization for divergence conflicts between private and team layers (divergent overrides, conflicting rule triggers or bodies). Returns detected conflicts with 3-way diff summaries.',
+      'Audits multi-repository and team synchronization for structural divergence between private and team layers (explicit overrides vs. same-slug edits). Returns deterministic diff metadata for host-agent resolution.',
     schema: z.object({
       workspaceRoot: workspaceRootField
     }),
@@ -556,7 +515,7 @@ const TOOL_DEFINITIONS = [
     description:
       'Resolves a detected team memory conflict by choosing a resolution strategy ("adopt_team", "keep_private", or "merge_both") and updates persistent disk files, followed by index resynchronization.',
     schema: z.object({
-      slug: z.string().describe('Unique slug of the conflicting memory entry.'),
+      slug: z.string().trim().min(1).describe('Unique slug of the conflicting memory entry.'),
       privateSlug: z.string().optional().describe('Optional private memory slug when overriding a differently named team slug.'),
       privatePath: z.string().optional().describe('Optional direct file path to the private memory entry.'),
       resolution: z.enum(['adopt_team', 'keep_private', 'merge_both']).describe('Conflict resolution strategy.'),
@@ -573,10 +532,10 @@ const TOOL_DEFINITIONS = [
   {
     name: 'dream_memory_consolidation',
     description:
-      'Executes automated "Memory Dreaming" & Semantic Synthesis (/kc-dream). Scans persistent memories across layers, clusters semantically overlapping or fragmented entries, and generates consolidation proposals to reduce context bloat and synthesize unified architectural rules.',
+      'Deterministic vector clustering and always_load telemetry audit (/kc-dream). Clusters overlapping writable memories with exact cosine similarity statistics, embeddingProvider provenance, and always_load governance recommendations for host-agent synthesis.',
     schema: z.object({
       domain: z.string().optional().describe('Optional category filter to isolate clustering to a specific domain.'),
-      threshold: z.number().optional().describe('Semantic cosine similarity threshold for clustering (default: 0.65).'),
+      threshold: z.number().min(0).max(1).optional().describe('Cosine similarity threshold in [0.0, 1.0] for clustering (default: 0.65).'),
       workspaceRoot: workspaceRootField
     }),
     handler: async (args, workspaceRoot) =>
@@ -588,13 +547,13 @@ const TOOL_DEFINITIONS = [
   {
     name: 'correlate_test_efficacy',
     description:
-      'Closed-Loop Execution-Driven Efficacy automated verification hook. Correlates test suite executions (command, exitCode, stdout, stderr) with memory rules to boost or penalize efficacy scores and modulate future search confidence.',
+      'Explicit closed-loop test efficacy verification command. Updates test_pass or test_fail efficacy scores strictly for caller-specified memory slugs (implicit attribution is not permitted).',
     schema: z.object({
       command: z.string().optional().describe('Test command executed (e.g. "npm test" or "go test ./...").'),
-      exitCode: z.number().finite().describe('Exit code of the test command (0 for pass, >0 for failure).'),
+      exitCode: z.number().finite().describe('Exit code of the test command (0 for pass, non-zero for failure).'),
       stdout: z.string().optional().describe('Standard output captured from test execution.'),
       stderr: z.string().optional().describe('Standard error captured from test execution.'),
-      slugs: z.array(z.string()).optional().describe('Optional explicit memory slugs to correlate. If omitted, uses recently applied/recalled memories.'),
+      slugs: z.array(z.string().trim().min(1)).min(1).describe('Required non-empty list of explicit memory slugs exercised by the test run.'),
       workspaceRoot: workspaceRootField
     }),
     handler: async (args, workspaceRoot) =>

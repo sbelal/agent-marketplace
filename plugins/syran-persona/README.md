@@ -58,17 +58,15 @@ Syran operates strictly on pure logic, duty, and first principles. She does not 
 
 ---
 
-## 🛠️ MCP Tools & Capabilities
+## 🛠️ MCP Tools & Capabilities (Host-Agent vs. Deterministic MCP)
 
-Syran provides a stdio JSON-RPC 2.0 MCP server (`mcp-server/index.js`) available across both platforms:
+Syran separates **semantic reasoning** (premise extraction, contextual fallacy detection, and tone translation on the host agent) from **deterministic computation and live liveness checks** in the zero-dependency stdio JSON-RPC 2.0 MCP server (`mcp-server/index.js`):
 
 | Tool | Purpose |
 | :--- | :--- |
-| **`syran_consult`** | Deconstructs a proposition into formal logic components, flags hidden assumptions, and delivers objective counsel without contractions. |
-| **`syran_analyze_fallacies`** | Scans an argument for formal/informal fallacies (Sunk Cost, Ad Hominem, False Dilemma, Appeal to Emotion, Circular Reasoning, Hasty Generalization). |
-| **`syran_evaluate_probability`** | Computes normalized probability estimates, Bayesian likelihoods, and expected-value risk scores across competing implementation courses. |
-| **`syran_evaluate_tradeoffs`** | Evaluates architectural candidates across weighted criteria, computes normalized multi-attribute utility, detects Pareto dominance, and identifies pivot trade-offs. |
-| **`syran_get_status`** | Audits the Logic Officer operational readiness, active directives, and tool configurations. |
+| **`syran_get_status`** | Live MCP liveness check reporting installed version, Node runtime, registered tools, and deterministic `plugin.json` / `rules/AGENTS.md` hook-budget checks (zero hardcoded persona claims). |
+| **`syran_evaluate_probability`** | Strict zero-default Bayesian posterior probability and expected-value calculator with explicit `measured`/`estimated`/`mixed` provenance tracking and epistemic warnings. |
+| **`syran_evaluate_tradeoffs`** | Strict zero-default First-Principles Trade-Off Matrix computing normalized MAUT utilities, Pareto dominance, provenance accounting, and exact closed-form break-even weight sensitivity. |
 
 ---
 

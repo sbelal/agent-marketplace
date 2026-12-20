@@ -10,6 +10,16 @@ import { loadScopedTelemetryMap, pickTelemetryEntry } from '../db/telemetry.js';
 import { normalizeWorkspaceId } from '../core/storage-paths.js';
 import { getAlwaysLoadLimitForDomain, evaluateEntryStaleness } from '../core/memory-store.js';
 
+function validateThresholdOption(rawThreshold, defaultVal = 0.65) {
+  if (rawThreshold === undefined || rawThreshold === null) {
+    return defaultVal;
+  }
+  if (typeof rawThreshold !== 'number' || !Number.isFinite(rawThreshold) || rawThreshold < 0 || rawThreshold > 1) {
+    throw new Error('Invalid threshold: must be a finite number between 0 and 1.');
+  }
+  return rawThreshold;
+}
+
 function evaluateAlwaysLoadRecommendations(workspaceRoot, items) {
   const wsId = normalizeWorkspaceId(workspaceRoot);
   const teleMap = loadScopedTelemetryMap(workspaceRoot);
@@ -37,7 +47,6 @@ function evaluateAlwaysLoadRecommendations(workspaceRoot, items) {
     }
   }
 
-  const nowMs = Date.now();
   for (const it of items) {
     if (it.layer !== 'workspace' && it.layer !== 'private') continue;
     const dom = (it.domain || 'general').toLowerCase();
@@ -46,31 +55,40 @@ function evaluateAlwaysLoadRecommendations(workspaceRoot, items) {
     const tEntry = pickTelemetryEntry(teleMap, it.layer === 'workspace' ? wsId : 'global', it.layer, it.teamSlug || '', it.slug);
     const recalled = Number(tEntry?.recalled_count || 0);
     const applied = Number(tEntry?.applied_count || 0);
+    const testPasses = Number(tEntry?.test_pass_count || 0);
+    const testFails = Number(tEntry?.test_fail_count || 0);
+    const verifiedRuns = testPasses + testFails;
     const usage = recalled + applied;
-    const efficacy = typeof tEntry?.efficacy_score === 'number' && Number.isFinite(tEntry.efficacy_score)
+    const efficacyStatus = verifiedRuns > 0 ? 'verified' : 'unverified';
+    const efficacyScore = (verifiedRuns > 0 && typeof tEntry?.efficacy_score === 'number' && Number.isFinite(tEntry.efficacy_score))
       ? tEntry.efficacy_score
-      : 1.0;
+      : null;
     const staleness = evaluateEntryStaleness(it.verified);
 
     if (!it.alwaysLoad) {
-      if (usage >= 5 && efficacy >= 0.85 && currentCount < limit) {
+      const meetsEfficacyGate = efficacyStatus === 'verified' ? efficacyScore >= 0.85 : true;
+      if (usage >= 5 && meetsEfficacyGate && currentCount < limit) {
+        const efficacyNote = efficacyStatus === 'verified'
+          ? `verified efficacy (${Math.round(efficacyScore * 100)}% across ${verifiedRuns} test run(s))`
+          : 'unverified efficacy (0 test feedback runs)';
         promote.push({
           slug: it.slug,
           layer: it.layer,
           domain: dom,
           usageCount: usage,
-          efficacyScore: efficacy,
-          reason: `High usage (${usage} recalls/applications) and strong efficacy (${Math.round(efficacy * 100)}%).`
+          efficacyStatus,
+          efficacyScore,
+          reason: `High usage (${usage} recalls/applications) and ${efficacyNote}.`
         });
       }
     } else {
       let demoteReason = null;
       if (staleness.isStale) {
-        demoteReason = `Stale verification (${staleness.ageDays ?? 'missing'} days).`;
-      } else if (efficacy < 0.6) {
-        demoteReason = `Low efficacy score (${Math.round(efficacy * 100)}%).`;
-      } else if (usage === 0 && typeof staleness.ageDays === 'number' && staleness.ageDays > 30) {
-        demoteReason = `Zero recalls/applications over ${staleness.ageDays} days.`;
+        demoteReason = `Stale verification (${staleness.daysOld ?? 'missing'} days).`;
+      } else if (efficacyStatus === 'verified' && efficacyScore < 0.6) {
+        demoteReason = `Low verified efficacy score (${Math.round(efficacyScore * 100)}% across ${verifiedRuns} test run(s)).`;
+      } else if (usage === 0 && typeof staleness.daysOld === 'number' && staleness.daysOld > 30) {
+        demoteReason = `Zero recalls/applications over ${staleness.daysOld} days.`;
       }
       if (demoteReason) {
         demote.push({
@@ -78,7 +96,8 @@ function evaluateAlwaysLoadRecommendations(workspaceRoot, items) {
           layer: it.layer,
           domain: dom,
           usageCount: usage,
-          efficacyScore: efficacy,
+          efficacyStatus,
+          efficacyScore,
           reason: demoteReason
         });
       }
@@ -88,14 +107,11 @@ function evaluateAlwaysLoadRecommendations(workspaceRoot, items) {
   return { promote, demote, overCapDomains };
 }
 
-function clusterItemsForConsolidation(workspaceRoot, items, options = {}) {
+function clusterItemsForConsolidation(workspaceRoot, items, embeddingProvider, options = {}) {
   const safeOpts = (options && typeof options === 'object') ? options : {};
-  const hasExplicitThreshold = typeof safeOpts.threshold === 'number' && Number.isFinite(safeOpts.threshold);
-  const threshold = hasExplicitThreshold ? Math.max(0.1, Math.min(1.0, safeOpts.threshold)) : 0.65;
+  const threshold = validateThresholdOption(safeOpts.threshold, 0.65);
   const clusters = [];
   const assigned = new Set();
-  const existingSlugsLower = new Set(items.map(it => it.slug.toLowerCase()));
-  const usedTargetSlugs = new Set();
 
   // Only cluster writable layers (workspace or private) within the same layer so merge_memory_entries can safely execute
   const writableItems = items.filter(it => it.layer === 'workspace' || it.layer === 'private');
@@ -124,9 +140,7 @@ function clusterItemsForConsolidation(workspaceRoot, items, options = {}) {
       );
 
       const sameDomain = baseItem.domain === candItem.domain;
-      const shouldCluster = hasExplicitThreshold
-        ? (triggerSim >= threshold || (sameDomain && contentSim >= Math.max(threshold, 0.55)))
-        : (triggerSim >= threshold || (sameDomain && (triggerSim >= 0.50 || contentSim >= 0.55)));
+      const shouldCluster = triggerSim >= threshold || (sameDomain && contentSim >= Math.max(threshold, 0.55));
       if (shouldCluster) {
         clusterMembers.push(candItem);
         assigned.add(candKey);
@@ -139,40 +153,10 @@ function clusterItemsForConsolidation(workspaceRoot, items, options = {}) {
       const memberSlugSetLower = new Set(memberSlugs.map(s => s.toLowerCase()));
       const unifiedDomain = primary.domain;
 
-      const prefix = primary.slug.split('-')[0];
-      const combinedWords = memberSlugs
-        .map(s => s.replace(/^(k8s|git|ci|docker|tf)-/, ''))
-        .join('-')
-        .split('-')
-        .filter((w, idx, arr) => w && arr.indexOf(w) === idx && w !== prefix)
-        .slice(0, 5)
-        .join('-');
-
-      const rawSlug = combinedWords ? `${prefix}-${combinedWords}` : prefix;
-      let baseTargetSlug = (
-        rawSlug
-          .toLowerCase()
-          .replace(/[^a-z0-9-]+/g, '-')
-          .replace(/--+/g, '-')
-          .slice(0, 45)
-          .replace(/^-+|-+$/g, '')
-      ) || 'consolidated-memory';
-
-      // Avoid colliding with unrelated active memories or earlier cluster proposals
-      let targetSlug = baseTargetSlug;
-      let suffix = 2;
-      while (
-        usedTargetSlugs.has(targetSlug) ||
-        (existingSlugsLower.has(targetSlug) && !memberSlugSetLower.has(targetSlug))
-      ) {
-        targetSlug = `${baseTargetSlug.slice(0, 40)}-${suffix++}`;
-      }
-      usedTargetSlugs.add(targetSlug);
-
       const mergedRelated = Array.from(new Set(
         clusterMembers
           .flatMap(m => Array.isArray(m.related) ? m.related : [])
-          .filter(r => r && !memberSlugSetLower.has(String(r).toLowerCase()) && String(r).toLowerCase() !== targetSlug)
+          .filter(r => r && !memberSlugSetLower.has(String(r).toLowerCase()))
       ));
       const mergedOverrides = Array.from(new Set(
         clusterMembers
@@ -180,17 +164,23 @@ function clusterItemsForConsolidation(workspaceRoot, items, options = {}) {
           .filter(o => o && !memberSlugSetLower.has(String(o).toLowerCase()))
       ));
 
-      const triggers = clusterMembers.map(m => m.trigger.replace(/^When\s+/i, '').replace(/\.$/, ''));
-      const unifiedTrigger = `When handling ${unifiedDomain} operations involving ${triggers.join(' or ')}`;
-
-      const whySections = clusterMembers.map(m => `- **From ${m.slug}:** ${m.trigger}`).join('\n');
-      const howSections = clusterMembers.map(m => {
-        // Strip only a leading document H1 heading, never # comments inside fenced code blocks
-        const bodyClean = m.body.replace(/^\s*#\s+[^\n]+/, '').trim();
-        return `### Guidelines from ${m.slug}\n${bodyClean}`;
-      }).join('\n\n');
-
-      const synthesizedBody = `# Consolidated ${unifiedDomain.toUpperCase()} Guidelines: ${targetSlug}\n\n## Why\nConsolidates fragmented guidelines across:\n${whySections}\n\n## How to apply\n${howSections}`;
+      let minTriggerSim = Infinity;
+      let maxTriggerSim = 0;
+      let maxContentSim = 0;
+      for (let a = 0; a < clusterMembers.length; a++) {
+        for (let b = a + 1; b < clusterMembers.length; b++) {
+          const ma = clusterMembers[a];
+          const mb = clusterMembers[b];
+          const tSim = (ma.rawTrigger && mb.rawTrigger)
+            ? computeDenseCosineSimilarity(ma.multiVec.trigger_vector, mb.multiVec.trigger_vector)
+            : 0;
+          const cSim = computeDenseCosineSimilarity(ma.multiVec.content_vector, mb.multiVec.content_vector);
+          if (tSim < minTriggerSim) minTriggerSim = tSim;
+          if (tSim > maxTriggerSim) maxTriggerSim = tSim;
+          if (cSim > maxContentSim) maxContentSim = cSim;
+        }
+      }
+      if (!Number.isFinite(minTriggerSim)) minTriggerSim = 0;
 
       clusters.push({
         clusterId: `cluster-${clusters.length + 1}`,
@@ -198,14 +188,21 @@ function clusterItemsForConsolidation(workspaceRoot, items, options = {}) {
         targetLayer: primary.layer,
         domain: unifiedDomain,
         memberSlugs,
-        targetSlug,
+        members: clusterMembers.map(m => ({
+          slug: m.slug,
+          verified: m.verified || null,
+          alwaysLoad: m.alwaysLoad,
+          byteLength: Buffer.byteLength(m.body || '', 'utf8'),
+          trigger: m.trigger
+        })),
+        similarityStats: {
+          minTriggerSim: Number(minTriggerSim.toFixed(4)),
+          maxTriggerSim: Number(maxTriggerSim.toFixed(4)),
+          maxContentSim: Number(maxContentSim.toFixed(4))
+        },
         preserveAlwaysLoad: clusterMembers.some(m => m.alwaysLoad),
         related: mergedRelated,
-        ...(mergedOverrides.length > 0 ? { overrides: mergedOverrides } : {}),
-        unifiedTrigger,
-        synthesizedBody,
-        estimatedTokenSavingsPct: Math.round(((clusterMembers.length - 1) / clusterMembers.length) * 40),
-        recommendation: `Consolidate [${memberSlugs.join(', ')}] in '${primary.layer}' layer into master rule '${targetSlug}'.`
+        ...(mergedOverrides.length > 0 ? { overrides: mergedOverrides } : {})
       });
     }
   }
@@ -214,9 +211,10 @@ function clusterItemsForConsolidation(workspaceRoot, items, options = {}) {
 
   return {
     workspace: workspaceRoot,
+    embeddingProvider,
+    thresholdUsed: threshold,
     totalMemoriesAnalyzed: items.length,
     clustersDiscovered: clusters.length,
-    consolidationPotential: clusters.length > 0 ? 'HIGH' : 'OPTIMAL',
     clusters,
     alwaysLoadRecommendations
   };
@@ -224,6 +222,7 @@ function clusterItemsForConsolidation(workspaceRoot, items, options = {}) {
 
 function loadDreamCandidates(workspaceRoot, options = {}) {
   const safeOpts = (options && typeof options === 'object') ? options : {};
+  validateThresholdOption(safeOpts.threshold, 0.65);
   const resolvedRoot = path.resolve(workspaceRoot || process.cwd());
   const targetDomain = (typeof safeOpts.domain === 'string' && safeOpts.domain.trim())
     ? safeOpts.domain.trim().toLowerCase()
@@ -237,7 +236,7 @@ function loadDreamCandidates(workspaceRoot, options = {}) {
 }
 
 /**
- * Synchronous Memory Dreaming & Autonomous Semantic Synthesis Engine (/kc-dream).
+ * Synchronous Deterministic Memory Clustering & Always-Load Telemetry Audit (/kc-dream).
  */
 export function dreamMemoryConsolidation(workspaceRoot = process.cwd(), options = {}) {
   const { resolvedRoot, candidates, cachedVectors } = loadDreamCandidates(workspaceRoot, options);
@@ -283,8 +282,10 @@ export function dreamMemoryConsolidation(workspaceRoot = process.cwd(), options 
     });
   }
 
+  let effectiveProvider = getEffectiveEmbeddingProviderId(getActiveEmbeddingConfig());
   // Prevent dimension mismatch if some entries had cached 384-d ONNX vectors while uncached ones fell back to 128-d
   if (hasUncached && items.some(it => it.multiVec.trigger_vector.length !== 128)) {
+    effectiveProvider = 'heuristic-128';
     for (const it of items) {
       if (it.multiVec.trigger_vector.length !== 128) {
         it.multiVec = generateMultiVector({
@@ -297,13 +298,15 @@ export function dreamMemoryConsolidation(workspaceRoot = process.cwd(), options 
         });
       }
     }
+  } else if (hasUncached) {
+    effectiveProvider = 'heuristic-128';
   }
 
-  return clusterItemsForConsolidation(resolvedRoot, items, options);
+  return clusterItemsForConsolidation(resolvedRoot, items, effectiveProvider, options);
 }
 
 /**
- * Async Memory Dreaming & Autonomous Semantic Synthesis Engine (/kc-dream).
+ * Async Deterministic Memory Clustering & Always-Load Telemetry Audit (/kc-dream).
  * Uses active ONNX / Heuristic embedding provider for uncached entries.
  */
 export async function dreamMemoryConsolidationAsync(workspaceRoot = process.cwd(), options = {}) {
@@ -373,5 +376,5 @@ export async function dreamMemoryConsolidationAsync(workspaceRoot = process.cwd(
     }
   }
 
-  return clusterItemsForConsolidation(resolvedRoot, items, options);
+  return clusterItemsForConsolidation(resolvedRoot, items, postProvider, options);
 }

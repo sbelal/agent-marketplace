@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { resolveStoragePaths, getGitExecEnv, getHomeDir, stripMdExt } from './storage-paths.js';
 import { createLayerProvider } from './layer-provider.js';
@@ -351,6 +352,17 @@ export function getMemorySummary(workspaceRoot, targetLayer = 'all', filterOptio
   return output.trim();
 }
 
+function readLivePluginVersion() {
+  try {
+    const manifestPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'plugin.json');
+    const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    if (parsed && typeof parsed.version === 'string' && parsed.version.trim()) {
+      return parsed.version.trim();
+    }
+  } catch {}
+  return null;
+}
+
 export function getLayerStatistics(workspaceRoot) {
   const paths = resolveStoragePaths(workspaceRoot);
 
@@ -506,7 +518,8 @@ export function getLayerStatistics(workspaceRoot) {
         (Array.isArray(paths.settings?.teamRepos) && paths.settings.teamRepos.length > 0)
       )
     },
-    embedding: getActiveEmbeddingConfig()
+    embedding: getActiveEmbeddingConfig(),
+    pluginVersion: readLivePluginVersion()
   };
 }
 
@@ -578,8 +591,10 @@ export function resolveSingleMemoryContent(workspaceRoot, layer, slug, activeInd
   const resolvedSlug = String(active?.slug || rawFmName || match?.slug || cleanSlug).replace(/\.md$/i, '');
   const resolvedSlugKey = resolvedSlug.toLowerCase();
 
-  // Asynchronous non-blocking telemetry emitter (preserves CQS while recording recall metrics)
-  emitTelemetryEvent(resolvedSlugKey, 'recall', { workspaceRoot, layer: resolvedLayer, teamSlug: resolvedTeamSlug });
+  // Strict CQS: pure read queries do not mutate recall telemetry unless recordRecall: true is explicitly passed
+  if (options && typeof options === 'object' && options.recordRecall === true) {
+    emitTelemetryEvent(resolvedSlugKey, 'recall', { workspaceRoot, layer: resolvedLayer, teamSlug: resolvedTeamSlug });
+  }
 
   const relatedList = Array.isArray(parsed.frontmatter.related) ? parsed.frontmatter.related : [];
 

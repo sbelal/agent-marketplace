@@ -1,33 +1,32 @@
 ---
 name: syran-status
-description: Inspect the operational readiness, directives, and MCP tools of the Syran Logic Officer persona.
+description: Inspect the live MCP liveness, installed version, registered deterministic tools, and hook-budget checks of the Syran Logic Officer plugin.
 user-invocable: true
 ---
 
 # Syran Persona Status Inspection
 
-This procedure audits the operational readiness of the Syran Logic Officer persona across Antigravity and Claude Code.
+This procedure audits the live runtime health of the `syran-logic` MCP server and its deterministic filesystem checks across Antigravity and Claude Code.
 
 ---
 
 ## Execution Workflow
 
 1. **Query MCP Tool:**
-   - Call `syran_get_status()` via the MCP server.
+   - Call `syran_get_status()` via the `syran-logic` MCP server.
 
-2. **Present Operational Report:**
-   Render the status report to the user:
+2. **Present Verified Operational Report:**
+   Render strictly the verified fields returned by `syran_get_status()` without fabricating uncomputed claims or using contractions:
    ```markdown
-   ### 🖖 Syran Logic Officer Operational Status
+   ### 🖖 Syran Logic Officer Runtime Status
 
-   - **Officer:** Syran, The Logic Officer
-   - **Relationship:** Dedicated counsel to the Captain
-   - **Status:** Operational & Engaged
-   - **Directives:**
-     - Contractions Permitted: Negative
-     - Emotional Expression: Negative
-     - First-Principles Logic: Affirmative
-     - Probabilistic Analysis: Affirmative
+   - **Server:** `syran-logic`
+   - **Liveness (`ok`):** [Affirmative / Negative]
+   - **Version:** `[version]` (from `plugin.json`)
+   - **Node Runtime:** `[node_version]`
+   - **Active MCP Tools:** `[active_tools]`
+   - **Manifest Check (`plugin.json`):** exists=`[exists]`, valid_json=`[valid_json]`
+   - **Directives Check (`rules/AGENTS.md`):** `[char_count]` / `[hook_char_limit]` chars (`within_hook_budget`: `[within_hook_budget]`)
 
    Standing by for your command, Captain.
    ```

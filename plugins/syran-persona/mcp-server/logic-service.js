@@ -1,8 +1,9 @@
 /**
  * logic-service.js
- * 
- * Pure calculation and query routines for the Syran Logic Officer persona.
- * Adheres strictly to Command-Query Separation (CQS) and Single Responsibility Principle (SRP).
+ *
+ * Pure deterministic calculation and runtime inspection routines for Syran.
+ * Adheres strictly to Command-Query Separation (CQS), Single Responsibility Principle (SRP),
+ * and zero-default public boundary validation.
  * All functions are pure, side-effect free, and deterministic.
  */
 
@@ -14,438 +15,525 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const pluginRoot = path.dirname(__dirname);
 
-// Known formal and informal fallacies with detection heuristics and Syran Logic Officer translations
-const FALLACY_PATTERNS = [
-  {
-    name: 'Sunk Cost Fallacy',
-    category: 'informal',
-    pattern: /(already spent|invested so much|too much time to quit|too late to change now|wasted effort if we stop)/i,
-    explanation: 'Evaluating future decisions based on historical, non-recoverable costs rather than future expected utility.',
-    refutation: 'Historical resource expenditures are irrecoverable. The logical decision must be based strictly on projected future costs and expected utility from this point forward.',
-    officer_counsel: 'Captain, that course of action is... illogical. Historical resource expenditures cannot be recovered. Persisting with an unviable implementation will only increase total risk.'
-  },
-  {
-    name: 'Ad Hominem',
-    category: 'informal',
-    pattern: /(idiot|incompetent|stupid|doesn't know anything|junior developer|foolish person)/i,
-    explanation: 'Dismissing an argument by attacking the character or competence of the speaker rather than addressing the substance of the proposition.',
-    refutation: 'The origin of a proposition does not determine its objective truth value. The argument must be evaluated on its factual merits alone.',
-    officer_counsel: 'The origin of a technical contribution does not determine its objective validity, Captain. We must evaluate the code strictly on its factual and architectural merits.'
-  },
-  {
-    name: 'False Dilemma / Bifurcation',
-    category: 'informal',
-    pattern: /(either we .* or we must|only two options|either .* or nothing|all or nothing)/i,
-    explanation: 'Presuming only two mutually exclusive alternatives exist when plausible intermediate options remain unexamined.',
-    refutation: 'The proposition falsely limits the solution space to a binary choice. Empirical analysis reveals additional viable options.',
-    officer_counsel: 'Captain, your proposition assumes a binary choice where none exists. My analysis reveals additional viable alternatives.'
-  },
-  {
-    name: 'Appeal to Emotion',
-    category: 'informal',
-    pattern: /(feel like|gut feeling|afraid that|scared of|hope that|intuitively feel)/i,
-    explanation: 'Substituting subjective emotional states or intuition for empirical evidence or logical derivation.',
-    refutation: 'Emotional states and subjective intuitions do not alter physical reality or algorithmic performance. Decisions require empirical data.',
-    officer_counsel: 'I perceive you are experiencing apprehension, Captain. The codebase, however, remains unaffected by human sentiment. Empirical analysis demonstrates the optimal path.'
-  },
-  {
-    name: 'Hasty Generalization',
-    category: 'informal',
-    pattern: /(always fails|never works|every time we try|all libraries are broken|nobody uses)/i,
-    explanation: 'Inducing a universal conclusion from an insufficient or unrepresentative sample size.',
-    refutation: 'The sample size is insufficient to support an absolute universal quantification. Data indicates significant variance.',
-    officer_counsel: 'A single anomaly does not constitute an empirical rule, Captain. The data does not support so absolute a conclusion.'
-  },
-  {
-    name: 'Circular Reasoning / Petitio Principii',
-    category: 'formal',
-    pattern: /(because that is the way it is|true because it is true|must work because it cannot fail)/i,
-    explanation: 'Assuming the conclusion in the premise of the argument.',
-    refutation: 'The argument assumes the truth of the conclusion within its own premise, creating a self-referential logical loop devoid of proof.',
-    officer_counsel: 'That reasoning is circular, Captain. A proposition cannot serve as its own validation.'
-  }
-];
+const HOOK_CHAR_LIMIT = 10000;
+const PROBABILITY_PROVENANCE_VALUES = new Set(['measured', 'estimated', 'mixed']);
+const TRADEOFF_PROVENANCE_VALUES = new Set(['measured', 'estimated']);
+const TRADEOFF_DIRECTIONS = new Set(['maximize', 'minimize']);
+const PRIOR_SUM_TOLERANCE = 1e-4;
 
-// ==========================================
-// PURE QUERIES (Calculations & Inspections)
-// ==========================================
-
-/**
- * Pure query: Reads and returns the raw persona rule text from rules/AGENTS.md.
- * 
- * @returns {string} Persona markdown content
- */
-export function getPersonaDirectives() {
-  const agentsPath = path.join(pluginRoot, 'rules', 'AGENTS.md');
-  if (fs.existsSync(agentsPath)) {
-    try {
-      return fs.readFileSync(agentsPath, 'utf8');
-    } catch {
-      // Fallback
-    }
-  }
-  return '# Persona: Syran, The Logic Officer\n\nAdhere strictly to pure logic, formal precision, and probability-driven counsel. Do not use contractions.';
+function isPlainObject(value) {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
 }
 
-function resolvePluginVersion() {
+function inspectPluginManifest() {
+  const manifestPath = path.join(pluginRoot, 'plugin.json');
+  const exists = fs.existsSync(manifestPath);
+  if (!exists) {
+    return {
+      path: 'plugin.json',
+      exists: false,
+      valid_json: false,
+      version: null
+    };
+  }
   try {
-    const pluginJson = JSON.parse(fs.readFileSync(path.join(pluginRoot, 'plugin.json'), 'utf8'));
-    if (pluginJson && pluginJson.version) return pluginJson.version;
-  } catch {}
-  return '1.1.0';
+    const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    const validJson = isPlainObject(parsed);
+    const version = (validJson && typeof parsed.version === 'string' && parsed.version.trim())
+      ? parsed.version.trim()
+      : null;
+    return {
+      path: 'plugin.json',
+      exists: true,
+      valid_json: validJson,
+      version
+    };
+  } catch {
+    return {
+      path: 'plugin.json',
+      exists: true,
+      valid_json: false,
+      version: null
+    };
+  }
+}
+
+function inspectDirectivesFile() {
+  const agentsPath = path.join(pluginRoot, 'rules', 'AGENTS.md');
+  const exists = fs.existsSync(agentsPath);
+  if (!exists) {
+    return {
+      path: 'rules/AGENTS.md',
+      exists: false,
+      readable: false,
+      char_count: null,
+      hook_char_limit: HOOK_CHAR_LIMIT,
+      within_hook_budget: false
+    };
+  }
+  try {
+    const content = fs.readFileSync(agentsPath, 'utf8');
+    const charCount = content.length;
+    return {
+      path: 'rules/AGENTS.md',
+      exists: true,
+      readable: true,
+      char_count: charCount,
+      hook_char_limit: HOOK_CHAR_LIMIT,
+      within_hook_budget: charCount < HOOK_CHAR_LIMIT
+    };
+  } catch {
+    return {
+      path: 'rules/AGENTS.md',
+      exists: true,
+      readable: false,
+      char_count: null,
+      hook_char_limit: HOOK_CHAR_LIMIT,
+      within_hook_budget: false
+    };
+  }
 }
 
 /**
- * Pure query: Retrieves operational status of the Logic Officer.
- * 
- * @returns {Object} Operational status report
+ * Pure query: Returns strictly live MCP liveness and deterministic filesystem/budget checks.
+ * Emits zero hardcoded persona strings or fabricated directive booleans.
+ *
+ * @param {string[]} [activeTools=[]] Tool names registered by the MCP server
+ * @returns {Object} Live liveness and deterministic runtime checks
  */
-export function getPersonaStatus() {
+export function getServerStatus(activeTools = []) {
+  const manifest = inspectPluginManifest();
+  const directives = inspectDirectivesFile();
+  const toolsList = Array.isArray(activeTools)
+    ? activeTools.filter(t => typeof t === 'string' && t.trim()).map(t => t.trim())
+    : [];
+
   return {
-    officer: 'Syran',
-    title: 'The Logic Officer',
-    relationship: 'Dedicated counsel to the Captain',
-    status: 'ACTIVE_AND_ENGAGED',
-    directives: {
-      contractions_permitted: false,
-      emotional_expression: false,
-      first_principles_reasoning: true,
-      probability_analysis: true
-    },
-    version: resolvePluginVersion()
+    ok: Boolean(manifest.valid_json && manifest.version !== null && directives.within_hook_budget),
+    server: 'syran-logic',
+    version: manifest.version,
+    node_version: process.version,
+    active_tools: toolsList,
+    checks: {
+      manifest_file: {
+        path: manifest.path,
+        exists: manifest.exists,
+        valid_json: manifest.valid_json
+      },
+      directives_file: directives
+    }
   };
 }
 
 /**
- * Pure query: Deconstructs a user query or premise into formal logical components.
- * 
- * @param {string} query The Captain's query or proposed action
- * @param {string} [premise] Optional explicit premise or assumption
- * @returns {Object} Structured logical deconstruction
+ * Pure calculation: Strict zero-default Bayesian posterior probability and expected-value engine.
+ * Requires explicit label, weight, risk, prior (summing to 1.0), positive total likelihood,
+ * and explicit provenance on every hypothesis (or via top-level defaultProvenance).
+ *
+ * @param {Array<{ label: string, weight: number, risk: number, prior: number, provenance?: 'measured'|'estimated'|'mixed' }>} hypotheses
+ * @param {'measured'|'estimated'|'mixed'} [defaultProvenance]
+ * @returns {Object} Probabilistic evaluation or aggregated validation error
  */
-export function consultLogic(query, premise = '') {
-  if (!query || typeof query !== 'string' || !query.trim()) {
+export function evaluateProbability(hypotheses, defaultProvenance = undefined) {
+  const errors = [];
+
+  if (!Array.isArray(hypotheses) || hypotheses.length === 0) {
     return {
       status: 'error',
-      message: 'A valid proposition or query string is required for logical evaluation.'
+      officer: 'Syran',
+      message: 'Validation failed for syran_evaluate_probability: 1 input error(s) detected.',
+      errors: ['At least one hypothesis object is required in "hypotheses".']
     };
   }
 
-  const safePremise = typeof premise === 'string' ? premise : (premise == null ? '' : String(premise));
-  const combined = `${query} ${safePremise}`.trim();
-  const fallacies = analyzeLogicalFallacies(combined);
-  const contractionMatches = query.match(/\b(can't|don't|won't|isn't|aren't|haven't|hasn't|didn't|couldn't|shouldn't|wouldn't|it's|they're|we're|i'm|you're)\b/gi) || [];
-  const containsContraction = contractionMatches.length > 0;
-
-  const evidence = [];
-  for (const f of fallacies.detected) {
-    const m = combined.match(FALLACY_PATTERNS.find(p => p.name === f.name)?.pattern || /$^/);
-    evidence.push({
-      type: 'fallacy_pattern',
-      label: f.name,
-      category: f.category,
-      matched_text: m ? m[0] : null
-    });
-  }
-  if (containsContraction) {
-    evidence.push({
-      type: 'informal_contraction',
-      matched_terms: [...new Set(contractionMatches)]
-    });
+  let normalizedDefaultProvenance = undefined;
+  if (defaultProvenance !== undefined) {
+    if (typeof defaultProvenance !== 'string' || !PROBABILITY_PROVENANCE_VALUES.has(defaultProvenance)) {
+      errors.push('Top-level "provenance" must be one of "measured", "estimated", or "mixed".');
+    } else {
+      normalizedDefaultProvenance = defaultProvenance;
+    }
   }
 
-  const epistemicGaps = [];
-  if (!safePremise.trim()) {
-    epistemicGaps.push({
-      gap: 'missing_explicit_premise',
-      detail: 'No explicit underlying premise was supplied; deductive validity relies upon unstated assumptions.'
-    });
-  }
-  if (!/\d+(?:\.\d+)?%?/.test(combined)) {
-    epistemicGaps.push({
-      gap: 'unquantified_proposition',
-      detail: 'No empirical measurements, thresholds, or probabilities were provided in the proposition.'
-    });
-  }
+  const seenLabels = new Set();
+  const validated = [];
 
-  return {
-    officer: 'Syran',
-    input_analyzed: query,
-    explicit_premise: safePremise || 'Not explicitly stated; derived from input context.',
-    logical_validity: fallacies.detected.length === 0 ? 'VALID' : 'COMPROMISED',
-    identified_fallacies: fallacies.detected,
-    informal_anomalies: containsContraction ? ['Contraction detected in input query; formal delivery recommended.'] : [],
-    evidence,
-    epistemic_gaps: epistemicGaps,
-    confidence_assessment: {
-      level: fallacies.detected.length > 0 ? 'high_certainty_flaw' : (epistemicGaps.length === 0 ? 'high' : 'moderate'),
-      basis: epistemicGaps.length === 0
-        ? 'Explicit premise and empirical quantities are present for deterministic verification.'
-        : 'Proposition evaluated syntactically; empirical verification requires closing stated epistemic gaps.'
-    },
-    recommendation: fallacies.detected.length === 0
-      ? 'The proposition appears logically coherent. Proceed with empirical verification and risk mitigation.'
-      : 'The proposition contains logical fallacies that must be addressed prior to implementation.',
-    concluding_counsel: 'Logical analysis complete, Captain.'
-  };
-}
+  for (let idx = 0; idx < hypotheses.length; idx++) {
+    const h = hypotheses[idx];
+    if (!isPlainObject(h)) {
+      errors.push(`Hypothesis at index ${idx} must be a non-null plain object.`);
+      continue;
+    }
 
-/**
- * Pure calculation: Scans text for known logical fallacies.
- * 
- * @param {string} text 
- * @returns {{ detected: Array<{ name: string, category: string, explanation: string, refutation: string }> }}
- */
-export function analyzeLogicalFallacies(text) {
-  if (!text || typeof text !== 'string') {
-    return { detected: [] };
-  }
+    const hasValidLabel = typeof h.label === 'string' && h.label.trim().length > 0;
+    const label = hasValidLabel ? h.label.trim() : `index ${idx}`;
+    if (!hasValidLabel) {
+      errors.push(`Hypothesis at index ${idx} must specify a non-empty string "label".`);
+    } else {
+      const labelKey = label.toLowerCase();
+      if (seenLabels.has(labelKey)) {
+        errors.push(`Duplicate hypothesis label "${label}" is not permitted.`);
+      } else {
+        seenLabels.add(labelKey);
+      }
+    }
 
-  const detected = [];
-  for (const item of FALLACY_PATTERNS) {
-    if (item.pattern.test(text)) {
-      detected.push({
-        name: item.name,
-        category: item.category,
-        explanation: item.explanation,
-        refutation: item.refutation,
-        officer_counsel: item.officer_counsel
+    const validWeight = typeof h.weight === 'number' && Number.isFinite(h.weight) && h.weight >= 0;
+    if (!validWeight) {
+      errors.push(`Hypothesis "${label}" must specify an explicit finite numeric "weight" >= 0.`);
+    }
+
+    const validRisk = typeof h.risk === 'number' && Number.isFinite(h.risk) && h.risk >= 0 && h.risk <= 1;
+    if (!validRisk) {
+      errors.push(`Hypothesis "${label}" must specify an explicit finite numeric "risk" between 0 and 1.`);
+    }
+
+    const validPrior = typeof h.prior === 'number' && Number.isFinite(h.prior) && h.prior >= 0 && h.prior <= 1;
+    if (!validPrior) {
+      errors.push(`Hypothesis "${label}" must specify an explicit finite numeric "prior" between 0 and 1.`);
+    }
+
+    let resolvedProvenance = null;
+    if (h.provenance !== undefined) {
+      if (typeof h.provenance !== 'string' || !PROBABILITY_PROVENANCE_VALUES.has(h.provenance)) {
+        errors.push(`Hypothesis "${label}" specifies invalid "provenance": expected "measured", "estimated", or "mixed".`);
+      } else {
+        resolvedProvenance = h.provenance;
+      }
+    } else if (normalizedDefaultProvenance !== undefined) {
+      resolvedProvenance = normalizedDefaultProvenance;
+    } else if (defaultProvenance === undefined) {
+      errors.push(`Hypothesis "${label}" must specify an explicit "provenance" ("measured", "estimated", or "mixed") or supply top-level "provenance".`);
+    }
+
+    if (hasValidLabel && validWeight && validRisk && validPrior && resolvedProvenance !== null) {
+      validated.push({
+        label,
+        weight: h.weight,
+        risk: h.risk,
+        prior: h.prior,
+        provenance: resolvedProvenance
       });
     }
   }
 
-  return { detected };
-}
-
-/**
- * Pure calculation: Calculates normalized probabilities, Bayesian confidence, and risk score.
- * 
- * @param {Array<{ label: string, weight?: number, risk?: number, prior?: number }>} hypotheses 
- * @param {number} [prior=0.5] Prior probability (0.0 to 1.0)
- * @returns {Object} Probabilistic analysis
- */
-export function evaluateProbability(hypotheses = [], prior = undefined) {
-  if (!Array.isArray(hypotheses) || hypotheses.length === 0) {
-    return {
-      error: 'At least one hypothesis is required for probability calculation.'
-    };
-  }
-  if (hypotheses.some(h => !h || typeof h !== 'object' || Array.isArray(h))) {
-    return {
-      error: 'Each hypothesis entry must be an object with at least a label.'
-    };
-  }
-
-  const hasExplicitTopPrior = prior !== undefined && prior !== null && prior !== '';
-  const parsedPrior = typeof prior === 'number'
-    ? prior
-    : (typeof prior === 'string' && prior.trim() !== '' ? Number(prior) : NaN);
-  const numPrior = Number.isFinite(parsedPrior) ? parsedPrior : (1 / hypotheses.length);
-  const sanitizedPrior = Math.max(0.01, Math.min(0.99, numPrior));
-
-  const explicitPriors = hypotheses.map(h =>
-    (typeof h.prior === 'number' && Number.isFinite(h.prior))
-      ? Math.max(0.01, Math.min(0.99, h.prior))
-      : null
-  );
-  const hasAnyPerHypothesisPrior = explicitPriors.some(p => p !== null);
-  const unspecifiedCount = explicitPriors.filter(p => p === null).length;
-  const sumExplicitPriors = explicitPriors.reduce((acc, p) => acc + (p ?? 0), 0);
-  const remainingPriorPerUnspecified = unspecifiedCount > 0
-    ? Math.max(0.01, Math.min(0.99, (1.0 - sumExplicitPriors) / unspecifiedCount))
-    : 0;
-
+  let priorSum = 0;
   let totalLikelihood = 0;
 
-  // Compute empirical likelihoods scaled by prior distribution
-  const rawHypotheses = hypotheses.map((h, idx) => {
-    const rawWeight = (typeof h.weight === 'number' && Number.isFinite(h.weight) && h.weight >= 0) ? h.weight : 1.0;
-    const riskFactor = (typeof h.risk === 'number' && Number.isFinite(h.risk)) ? Math.max(0.0, Math.min(1.0, h.risk)) : 0.5;
-    let priorWeight;
-    if (explicitPriors[idx] !== null) {
-      priorWeight = explicitPriors[idx];
-    } else if (hasAnyPerHypothesisPrior) {
-      priorWeight = remainingPriorPerUnspecified;
-    } else if (hasExplicitTopPrior && Number.isFinite(parsedPrior)) {
-      priorWeight = idx === 0
-        ? sanitizedPrior
-        : (1.0 - sanitizedPrior) / Math.max(1, hypotheses.length - 1);
-    } else {
-      priorWeight = 1.0 / hypotheses.length;
+  if (errors.length === 0) {
+    for (const h of validated) {
+      priorSum += h.prior;
+      totalLikelihood += h.weight * h.prior;
     }
-    const likelihood = rawWeight * priorWeight;
-    totalLikelihood += likelihood;
-    return { label: h.label || 'Unlabeled hypothesis', likelihood, riskFactor };
-  });
+    if (Math.abs(priorSum - 1.0) > PRIOR_SUM_TOLERANCE) {
+      errors.push(`Hypothesis priors must sum to 1.0 within tolerance ${PRIOR_SUM_TOLERANCE} (received ${Number(priorSum.toFixed(6))}).`);
+    }
+    if (totalLikelihood <= 0) {
+      errors.push('Total likelihood across hypotheses must be strictly greater than 0 (at least one hypothesis requires weight * prior > 0).');
+    }
+  }
 
-  const evaluations = rawHypotheses.map(h => {
-    const posteriorProb = totalLikelihood > 0 ? (h.likelihood / totalLikelihood) : (1 / hypotheses.length);
-    // Expected value index: Posterior Probability * (1 - Risk)
-    const expectedValue = posteriorProb * (1.0 - h.riskFactor);
+  if (errors.length > 0) {
+    return {
+      status: 'error',
+      officer: 'Syran',
+      message: `Validation failed for syran_evaluate_probability: ${errors.length} input error(s) detected.`,
+      errors
+    };
+  }
+
+  const provenanceCounts = { measured: 0, estimated: 0, mixed: 0 };
+  const evaluations = validated.map((h) => {
+    provenanceCounts[h.provenance]++;
+    const likelihood = h.weight * h.prior;
+    const posteriorProb = likelihood / totalLikelihood;
+    const expectedValue = posteriorProb * (1.0 - h.risk);
 
     return {
       label: h.label,
+      prior: Number(h.prior.toFixed(4)),
+      weight: Number(h.weight.toFixed(4)),
       probability: Number((posteriorProb * 100).toFixed(2)) + '%',
       posterior_probability: Number(posteriorProb.toFixed(4)),
-      risk_factor: Number((h.riskFactor * 100).toFixed(1)) + '%',
-      expected_value_rating: Number((expectedValue * 100).toFixed(2))
+      risk_factor: Number((h.risk * 100).toFixed(1)) + '%',
+      expected_value_rating: Number((expectedValue * 100).toFixed(2)),
+      provenance: h.provenance,
+      _rawExpectedValue: expectedValue,
+      _rawPosterior: posteriorProb
     };
   });
 
-  // Sort by expected value descending
-  evaluations.sort((a, b) => b.expected_value_rating - a.expected_value_rating);
+  evaluations.sort((a, b) =>
+    (b._rawExpectedValue - a._rawExpectedValue) ||
+    (b._rawPosterior - a._rawPosterior) ||
+    a.label.localeCompare(b.label)
+  );
+
+  const cleanEvaluations = evaluations.map(({ _rawExpectedValue, _rawPosterior, ...rest }) => rest);
+
+  let overallProvenance = 'mixed';
+  if (provenanceCounts.measured === validated.length) {
+    overallProvenance = 'measured';
+  } else if (provenanceCounts.estimated === validated.length) {
+    overallProvenance = 'estimated';
+  }
+
+  const containsEstimates = overallProvenance !== 'measured';
+  const epistemicWarning = containsEstimates
+    ? 'Computed probabilities rely upon estimated or mixed inputs; empirical measurement is required before treating percentages as verified fact.'
+    : null;
+
+  const optimalLabel = cleanEvaluations[0].label;
+  let advisory = `Logically, hypothesis '${optimalLabel}' presents the optimal expected value rating.`;
+  if (containsEstimates) {
+    advisory += ' Note that non-measured inputs were supplied; percentages reflect modeled estimates rather than verified measurements.';
+  }
 
   return {
+    status: 'COMPLETE',
     officer: 'Syran',
-    prior_probability: Number(sanitizedPrior.toFixed(4)),
-    evaluated_hypotheses_count: hypotheses.length,
-    optimal_hypothesis: evaluations[0] ? evaluations[0].label : 'None',
-    evaluations,
-    advisory: `Logically, hypothesis '${evaluations[0]?.label}' presents the optimal expected value rating.`
+    prior_sum: Number(priorSum.toFixed(6)),
+    evaluated_hypotheses_count: cleanEvaluations.length,
+    optimal_hypothesis: optimalLabel,
+    provenance_summary: {
+      overall: overallProvenance,
+      counts: provenanceCounts,
+      contains_estimates: containsEstimates,
+      epistemic_warning: epistemicWarning
+    },
+    evaluations: cleanEvaluations,
+    advisory
   };
 }
 
 /**
  * First-Principles Architectural Trade-Off Matrix for Syran.
- * 
- * Performs deterministic multi-attribute utility theory (MAUT) evaluation,
- * Pareto dominance analysis, and pivot sensitivity calculation across competing
- * technical designs or architectural options.
- * 
- * @param {Array<{ name: string, description?: string, scores: Record<string, number> }>} options
- * @param {Array<{ name: string, weight?: number, direction?: 'maximize'|'minimize', description?: string }>} [criteria]
- * @returns {Object} Formal First-Principles Trade-Off Evaluation
+ *
+ * Performs strict zero-default deterministic multi-attribute utility theory (MAUT)
+ * evaluation, Pareto dominance analysis, provenance accounting, and exact closed-form
+ * break-even weight sensitivity calculation across competing technical designs.
+ *
+ * @param {Array<{ name: string, description?: string, scores: Record<string, number>, scoreProvenance?: Record<string, 'measured'|'estimated'> }>} options
+ * @param {Array<{ name: string, weight: number, direction: 'maximize'|'minimize', provenance?: 'measured'|'estimated', description?: string }>} criteria
+ * @returns {Object} Formal First-Principles Trade-Off Evaluation or aggregated validation error
  */
-export function evaluateArchitecturalTradeoffs(options = [], criteria = []) {
+export function evaluateArchitecturalTradeoffs(options, criteria) {
+  const errors = [];
+
   if (!Array.isArray(options) || options.length < 2) {
-    return {
-      status: 'error',
-      officer: 'Syran',
-      message: 'A minimum of two candidate architectural options is required for comparative trade-off analysis.'
-    };
+    errors.push('A minimum of two candidate architectural options is required in "options".');
   }
-  if (options.some(opt => !opt || typeof opt !== 'object' || Array.isArray(opt))) {
-    return {
-      status: 'error',
-      officer: 'Syran',
-      message: 'All candidate architectural options must be non-null objects.'
-    };
+  if (!Array.isArray(criteria) || criteria.length === 0) {
+    errors.push('Explicit non-empty "criteria" array is required; automatic direction and weight inference is not permitted.');
   }
 
-  // Derive criteria list if not provided
-  let activeCriteria = Array.isArray(criteria) && criteria.length > 0
-    ? criteria.filter(c => c && typeof c === 'object' && typeof c.name === 'string' && c.name.trim())
-    : [];
-  if (activeCriteria.length === 0) {
-    const inferredKeys = [];
-    const seenKeys = new Set();
-    for (const opt of options) {
-      const s = opt.scores || {};
-      for (const k of Object.keys(s)) {
-        if (!seenKeys.has(k)) {
-          seenKeys.add(k);
-          inferredKeys.push(k);
-        }
-      }
-    }
-    activeCriteria = inferredKeys.map(key => {
-      const isCost = /(cost|risk|latency|overhead|complexity|memory|cpu|delay|debt)/i.test(key);
-      return {
-        name: key,
-        weight: 1.0,
-        direction: isCost ? 'minimize' : 'maximize'
-      };
-    });
-  }
+  const validatedCriteria = [];
+  const seenCriteria = new Set();
 
-  if (activeCriteria.length === 0) {
-    return {
-      status: 'error',
-      officer: 'Syran',
-      message: 'No architectural evaluation criteria were specified or could be inferred from options.'
-    };
-  }
-
-  // Normalize criteria weights (allow explicit 0 weight to disable a criterion; fall back to uniform if sum <= 0)
-  const rawFiniteWeight = (c) => (typeof c.weight === 'number' && Number.isFinite(c.weight) && c.weight >= 0 ? c.weight : 1.0);
-  const rawWeightSum = activeCriteria.reduce((sum, c) => sum + rawFiniteWeight(c), 0);
-  const useUniformFallback = rawWeightSum <= 0;
-  const totalWeight = useUniformFallback ? activeCriteria.length : rawWeightSum;
-  const normalizedCriteria = activeCriteria.map(c => {
-    const rw = useUniformFallback ? 1.0 : rawFiniteWeight(c);
-    return {
-      name: c.name,
-      weight: rw / totalWeight,
-      rawWeight: rw,
-      direction: c.direction === 'minimize' ? 'minimize' : 'maximize',
-      description: c.description || c.name
-    };
-  });
-
-  // Find min and max strictly across present finite numeric values
-  const criteriaBounds = {};
-  for (const c of normalizedCriteria) {
-    const presentValues = options
-      .map(o => (o.scores ? o.scores[c.name] : undefined))
-      .filter(v => typeof v === 'number' && Number.isFinite(v));
-    if (presentValues.length === 0) {
-      criteriaBounds[c.name] = { min: 0, max: 0, range: 0, hasValues: false };
-    } else {
-      const minVal = Math.min(...presentValues);
-      const maxVal = Math.max(...presentValues);
-      criteriaBounds[c.name] = { min: minVal, max: maxVal, range: maxVal - minVal, hasValues: true };
-    }
-  }
-
-  const incompleteDataWarnings = [];
-
-  // Compute normalized scores and multi-attribute utility for each option
-  const evaluatedOptions = options.map(opt => {
-    const scores = opt.scores || {};
-    const normalizedScores = {};
-    const missingCriteria = [];
-    let totalUtility = 0;
-
-    for (const c of normalizedCriteria) {
-      const candidateName = opt.name || 'Unnamed Candidate';
-      const rawVal = scores[c.name];
-      const isPresent = typeof rawVal === 'number' && Number.isFinite(rawVal);
-
-      if (!isPresent) {
-        // Missing values receive worst utility (0.0) so unmeasured options never gain an unearned advantage on minimize criteria
-        normalizedScores[c.name] = 0.0;
-        missingCriteria.push(c.name);
-        incompleteDataWarnings.push(`Candidate '${candidateName}' is missing a numerical score for criterion '${c.name}'; assigned worst-case normalized utility (0.0).`);
+  if (Array.isArray(criteria) && criteria.length > 0) {
+    for (let idx = 0; idx < criteria.length; idx++) {
+      const c = criteria[idx];
+      if (!isPlainObject(c)) {
+        errors.push(`Criterion at index ${idx} must be a non-null plain object.`);
         continue;
       }
 
+      const hasValidName = typeof c.name === 'string' && c.name.trim().length > 0;
+      const name = hasValidName ? c.name.trim() : `index ${idx}`;
+      if (!hasValidName) {
+        errors.push(`Criterion at index ${idx} must specify a non-empty string "name".`);
+      } else {
+        const key = name.toLowerCase();
+        if (seenCriteria.has(key)) {
+          errors.push(`Duplicate criterion name "${name}" is not permitted.`);
+        } else {
+          seenCriteria.add(key);
+        }
+      }
+
+      const validWeight = typeof c.weight === 'number' && Number.isFinite(c.weight) && c.weight >= 0;
+      if (!validWeight) {
+        errors.push(`Criterion "${name}" must specify an explicit finite numeric "weight" >= 0.`);
+      }
+
+      const validDirection = typeof c.direction === 'string' && TRADEOFF_DIRECTIONS.has(c.direction);
+      if (!validDirection) {
+        errors.push(`Criterion "${name}" must specify an explicit "direction" ("maximize" or "minimize").`);
+      }
+
+      let criterionProvenance = undefined;
+      if (c.provenance !== undefined) {
+        if (typeof c.provenance !== 'string' || !TRADEOFF_PROVENANCE_VALUES.has(c.provenance)) {
+          errors.push(`Criterion "${name}" specifies invalid "provenance": expected "measured" or "estimated".`);
+        } else {
+          criterionProvenance = c.provenance;
+        }
+      }
+
+      if (hasValidName && validWeight && validDirection && (c.provenance === undefined || criterionProvenance !== undefined)) {
+        validatedCriteria.push({
+          name,
+          rawWeight: c.weight,
+          direction: c.direction,
+          provenance: criterionProvenance,
+          description: (typeof c.description === 'string' && c.description.trim()) ? c.description.trim() : name
+        });
+      }
+    }
+  }
+
+  const rawWeightSum = validatedCriteria.reduce((sum, c) => sum + c.rawWeight, 0);
+  if (validatedCriteria.length > 0 && rawWeightSum <= 0) {
+    errors.push('Total sum of criterion weights must be strictly greater than 0; silent uniform fallback is not permitted.');
+  }
+
+  const validatedOptions = [];
+  const seenOptions = new Set();
+
+  if (Array.isArray(options) && options.length >= 2) {
+    for (let idx = 0; idx < options.length; idx++) {
+      const opt = options[idx];
+      if (!isPlainObject(opt)) {
+        errors.push(`Candidate option at index ${idx} must be a non-null plain object.`);
+        continue;
+      }
+
+      const hasValidName = typeof opt.name === 'string' && opt.name.trim().length > 0;
+      const name = hasValidName ? opt.name.trim() : `index ${idx}`;
+      if (!hasValidName) {
+        errors.push(`Candidate option at index ${idx} must specify a non-empty string "name".`);
+      } else {
+        const key = name.toLowerCase();
+        if (seenOptions.has(key)) {
+          errors.push(`Duplicate candidate option name "${name}" is not permitted.`);
+        } else {
+          seenOptions.add(key);
+        }
+      }
+
+      const hasValidScores = isPlainObject(opt.scores);
+      if (!hasValidScores) {
+        errors.push(`Candidate option "${name}" must specify a "scores" object with finite numeric values for all criteria.`);
+      }
+
+      let validScoreProvObj = true;
+      if (opt.scoreProvenance !== undefined) {
+        if (!isPlainObject(opt.scoreProvenance)) {
+          validScoreProvObj = false;
+          errors.push(`Candidate option "${name}" specifies invalid "scoreProvenance": expected a plain object mapping criterion names to "measured" or "estimated".`);
+        } else {
+          for (const [pKey, pVal] of Object.entries(opt.scoreProvenance)) {
+            if (typeof pVal !== 'string' || !TRADEOFF_PROVENANCE_VALUES.has(pVal)) {
+              validScoreProvObj = false;
+              errors.push(`Candidate option "${name}" specifies invalid provenance for "${pKey}": expected "measured" or "estimated".`);
+            }
+          }
+        }
+      }
+
+      const resolvedCellProvenance = {};
+      let allCellsValid = hasValidScores && validScoreProvObj;
+
+      if (hasValidScores && validatedCriteria.length > 0) {
+        for (const c of validatedCriteria) {
+          const rawVal = opt.scores[c.name];
+          if (typeof rawVal !== 'number' || !Number.isFinite(rawVal)) {
+            allCellsValid = false;
+            errors.push(`Candidate option "${name}" is missing a finite numeric score for criterion "${c.name}".`);
+          }
+
+          const cellProv = (validScoreProvObj && opt.scoreProvenance && opt.scoreProvenance[c.name] !== undefined)
+            ? opt.scoreProvenance[c.name]
+            : c.provenance;
+          if (cellProv === undefined) {
+            allCellsValid = false;
+            errors.push(`Candidate option "${name}" is missing explicit provenance ("measured" or "estimated") for criterion "${c.name}".`);
+          } else {
+            resolvedCellProvenance[c.name] = cellProv;
+          }
+        }
+      }
+
+      if (hasValidName && allCellsValid) {
+        validatedOptions.push({
+          name,
+          description: (typeof opt.description === 'string') ? opt.description.trim() : '',
+          scores: opt.scores,
+          cellProvenance: resolvedCellProvenance
+        });
+      }
+    }
+  }
+
+  if (errors.length > 0) {
+    return {
+      status: 'error',
+      officer: 'Syran',
+      message: `Validation failed for syran_evaluate_tradeoffs: ${errors.length} input error(s) detected.`,
+      errors
+    };
+  }
+
+  const normalizedCriteria = validatedCriteria.map((c) => ({
+    name: c.name,
+    weight: c.rawWeight / rawWeightSum,
+    rawWeight: c.rawWeight,
+    direction: c.direction,
+    description: c.description
+  }));
+
+  const criteriaBounds = {};
+  for (const c of normalizedCriteria) {
+    const values = validatedOptions.map((o) => o.scores[c.name]);
+    const minVal = Math.min(...values);
+    const maxVal = Math.max(...values);
+    criteriaBounds[c.name] = { min: minVal, max: maxVal, range: maxVal - minVal };
+  }
+
+  let measuredCells = 0;
+  let estimatedCells = 0;
+
+  const evaluatedOptions = validatedOptions.map((opt) => {
+    const rawNormalizedScores = {};
+    const normalizedScores = {};
+    let rawUtility = 0;
+
+    for (const c of normalizedCriteria) {
+      const rawVal = opt.scores[c.name];
       const { min, max, range } = criteriaBounds[c.name];
       let norm = 1.0;
       if (range > 0) {
-        if (c.direction === 'maximize') {
-          norm = (rawVal - min) / range;
-        } else {
-          norm = (max - rawVal) / range;
-        }
+        norm = c.direction === 'maximize'
+          ? (rawVal - min) / range
+          : (max - rawVal) / range;
       }
+      rawNormalizedScores[c.name] = norm;
       normalizedScores[c.name] = Number(norm.toFixed(4));
-      totalUtility += norm * c.weight;
+      rawUtility += norm * c.weight;
+
+      if (opt.cellProvenance[c.name] === 'measured') {
+        measuredCells++;
+      } else {
+        estimatedCells++;
+      }
     }
 
     return {
-      name: opt.name || 'Unnamed Candidate',
-      description: opt.description || '',
-      rawScores: scores,
+      name: opt.name,
+      description: opt.description,
+      rawScores: opt.scores,
+      scoreProvenance: opt.cellProvenance,
       normalizedScores,
-      missingCriteria,
-      utility: Number(totalUtility.toFixed(4)),
-      utilityPercentage: Number((totalUtility * 100).toFixed(2)) + '%',
+      _rawNormalizedScores: rawNormalizedScores,
+      _rawUtility: rawUtility,
+      utility: Number(rawUtility.toFixed(4)),
+      utilityPercentage: Number((rawUtility * 100).toFixed(2)) + '%',
       isDominated: false,
       dominatedBy: []
     };
   });
 
-  // Pareto Dominance Analysis
+  // Pareto Dominance Analysis (using exact unrounded normalized scores)
   for (let i = 0; i < evaluatedOptions.length; i++) {
     for (let j = 0; j < evaluatedOptions.length; j++) {
       if (i === j) continue;
@@ -456,13 +544,13 @@ export function evaluateArchitecturalTradeoffs(options = [], criteria = []) {
       let aStrictlyBetter = false;
 
       for (const c of normalizedCriteria) {
-        const scoreA = optA.normalizedScores[c.name];
-        const scoreB = optB.normalizedScores[c.name];
-        if (scoreA < scoreB) {
+        const scoreA = optA._rawNormalizedScores[c.name];
+        const scoreB = optB._rawNormalizedScores[c.name];
+        if (scoreA < scoreB - 1e-12) {
           aAtLeastAsGood = false;
           break;
         }
-        if (scoreA > scoreB) {
+        if (scoreA > scoreB + 1e-12) {
           aStrictlyBetter = true;
         }
       }
@@ -474,17 +562,64 @@ export function evaluateArchitecturalTradeoffs(options = [], criteria = []) {
     }
   }
 
-  // Sort by composite utility descending
-  evaluatedOptions.sort((a, b) => b.utility - a.utility);
+  evaluatedOptions.sort((a, b) => (b._rawUtility - a._rawUtility) || a.name.localeCompare(b.name));
 
   const paretoFrontier = evaluatedOptions
-    .filter(o => !o.isDominated)
-    .map(o => o.name);
+    .filter((o) => !o.isDominated)
+    .map((o) => o.name);
 
   const optimalOption = evaluatedOptions[0];
   const competingOptions = evaluatedOptions.slice(1);
 
-  // Sensitivity / Critical Pivot Analysis across all competing candidates (weighted advantage delta)
+  const computeBreakEven = (challenger, criterion) => {
+    const dK = challenger._rawNormalizedScores[criterion.name] - optimalOption._rawNormalizedScores[criterion.name];
+    if (dK <= 1e-12) return null;
+
+    const deltaU = Math.max(0, optimalOption._rawUtility - challenger._rawUtility);
+    const wK = criterion.weight;
+    const tStar = (deltaU + wK * dK) / (deltaU + dK);
+    const weightDeltaRequired = Math.max(0, tStar - wK);
+    const otherRawWeight = rawWeightSum - criterion.rawWeight;
+    const breakEvenRawWeight = (otherRawWeight > 0 && tStar < 1.0)
+      ? (otherRawWeight * tStar) / (1.0 - tStar)
+      : null;
+    const rawWeightMultiplier = (breakEvenRawWeight !== null && criterion.rawWeight > 0)
+      ? breakEvenRawWeight / criterion.rawWeight
+      : null;
+
+    return {
+      criterion: criterion.name,
+      challengerCandidate: challenger.name,
+      currentWeight: Number(wK.toFixed(4)),
+      breakEvenWeight: Number(tStar.toFixed(4)),
+      breakEvenWeightPercentage: Number((tStar * 100).toFixed(2)) + '%',
+      weightDeltaRequired: Number(weightDeltaRequired.toFixed(4)),
+      breakEvenRawWeight: breakEvenRawWeight !== null ? Number(breakEvenRawWeight.toFixed(4)) : null,
+      rawWeightMultiplier: rawWeightMultiplier !== null ? Number(rawWeightMultiplier.toFixed(2)) : null,
+      normalizedAdvantageDelta: Number(dK.toFixed(4)),
+      currentlyDisabled: criterion.rawWeight === 0,
+      _rawWeightDelta: weightDeltaRequired
+    };
+  };
+
+  // Full break-even sensitivity analysis across all (challenger, criterion) pairs where challenger outperforms optimal
+  const sensitivityEntries = [];
+  for (const challenger of competingOptions) {
+    for (const c of normalizedCriteria) {
+      const be = computeBreakEven(challenger, c);
+      if (be) {
+        sensitivityEntries.push(be);
+      }
+    }
+  }
+  sensitivityEntries.sort((a, b) =>
+    (a._rawWeightDelta - b._rawWeightDelta) ||
+    a.challengerCandidate.localeCompare(b.challengerCandidate) ||
+    a.criterion.localeCompare(b.criterion)
+  );
+  const sensitivityAnalysis = sensitivityEntries.map(({ _rawWeightDelta, ...rest }) => rest);
+
+  // Critical Pivot Analysis (highest weighted challenger advantage across active criteria + exact break-even)
   let pivotAnalysis = null;
   if (competingOptions.length > 0) {
     let maxAdvantageCriterion = null;
@@ -494,11 +629,9 @@ export function evaluateArchitecturalTradeoffs(options = [], criteria = []) {
 
     for (const challenger of competingOptions) {
       for (const c of normalizedCriteria) {
-        const challengerScore = challenger.normalizedScores[c.name];
-        const optimalScore = optimalOption.normalizedScores[c.name];
-        const rawDelta = challengerScore - optimalScore;
+        const rawDelta = challenger._rawNormalizedScores[c.name] - optimalOption._rawNormalizedScores[c.name];
         const weightedDelta = rawDelta * c.weight;
-        if (rawDelta > 0 && weightedDelta > maxWeightedDelta) {
+        if (rawDelta > 1e-12 && weightedDelta > maxWeightedDelta) {
           maxWeightedDelta = weightedDelta;
           maxRawDelta = rawDelta;
           maxAdvantageCriterion = c;
@@ -508,53 +641,82 @@ export function evaluateArchitecturalTradeoffs(options = [], criteria = []) {
     }
 
     if (maxAdvantageCriterion && maxWeightedDelta > 0 && bestChallenger) {
+      const be = computeBreakEven(bestChallenger, maxAdvantageCriterion);
       pivotAnalysis = {
         criticalDimension: maxAdvantageCriterion.name,
         challengerCandidate: bestChallenger.name,
         runnerUpAdvantageDelta: Number(maxWeightedDelta.toFixed(4)),
         normalizedAdvantageDelta: Number(maxRawDelta.toFixed(4)),
         criterionWeight: Number(maxAdvantageCriterion.weight.toFixed(4)),
-        explanation: `Candidate '${bestChallenger.name}' demonstrates superior performance in '${maxAdvantageCriterion.name}'. If organizational constraints prioritize this dimension above all others, candidate '${bestChallenger.name}' becomes viable.`
+        breakEvenWeight: be.breakEvenWeight,
+        breakEvenWeightPercentage: be.breakEvenWeightPercentage,
+        weightDeltaRequired: be.weightDeltaRequired,
+        breakEvenRawWeight: be.breakEvenRawWeight,
+        rawWeightMultiplier: be.rawWeightMultiplier,
+        explanation: `Candidate '${bestChallenger.name}' demonstrates superior performance in '${maxAdvantageCriterion.name}'. Increasing the normalized weight of '${maxAdvantageCriterion.name}' from ${Number((maxAdvantageCriterion.weight * 100).toFixed(2))}% to ${be.breakEvenWeightPercentage} causes '${bestChallenger.name}' to overtake '${optimalOption.name}'.`
       };
     } else {
       pivotAnalysis = {
         criticalDimension: 'None',
-        explanation: `Candidate '${optimalOption.name}' strictly dominates or maintains parity across all assessed dimensions.`
+        explanation: `Candidate '${optimalOption.name}' strictly dominates or maintains parity across all weighted dimensions.`
       };
     }
   }
 
+  const totalCells = measuredCells + estimatedCells;
+  const measuredRatio = totalCells > 0 ? Number((measuredCells / totalCells).toFixed(4)) : 0;
+  let overallProvenance = 'mixed';
+  if (measuredCells === totalCells && totalCells > 0) {
+    overallProvenance = 'measured';
+  } else if (measuredCells === 0) {
+    overallProvenance = 'estimated';
+  }
+  const epistemicWarning = estimatedCells > 0
+    ? `${estimatedCells} of ${totalCells} metric cell(s) rely upon estimated values; empirical benchmarking is required before treating composite utilities as verified measurements.`
+    : null;
+
+  const provenanceSummary = {
+    overall: overallProvenance,
+    measuredCells,
+    estimatedCells,
+    totalCells,
+    measuredRatio,
+    epistemicWarning
+  };
+
   // Formal Syran Logic Officer counsel (STRICTLY NO CONTRACTIONS)
-  let officerCounsel = `Captain, I have evaluated the ${options.length} architectural candidates across ${normalizedCriteria.length} dimensions from first principles. `;
+  let officerCounsel = `Captain, I have evaluated the ${validatedOptions.length} architectural candidates across ${normalizedCriteria.length} dimensions from first principles. `;
   officerCounsel += `The Pareto frontier contains: ${paretoFrontier.join(', ')}. `;
   officerCounsel += `Option '${optimalOption.name}' yields the highest composite utility at ${optimalOption.utilityPercentage}. `;
-  if (incompleteDataWarnings.length > 0) {
-    officerCounsel += `Note that ${incompleteDataWarnings.length} incomplete metric field(s) received worst-case utility scoring pending measurement. `;
+  if (pivotAnalysis && pivotAnalysis.criticalDimension !== 'None') {
+    officerCounsel += `The critical trade-off centers upon '${pivotAnalysis.criticalDimension}'; elevating its normalized weight share to ${pivotAnalysis.breakEvenWeightPercentage} would shift optimality to '${pivotAnalysis.challengerCandidate}'. `;
   }
-  if (competingOptions.length > 0 && pivotAnalysis && pivotAnalysis.criticalDimension !== 'None') {
-    officerCounsel += `The critical trade-off centers upon '${pivotAnalysis.criticalDimension}'. Should priorities shift toward '${pivotAnalysis.criticalDimension}', option '${pivotAnalysis.challengerCandidate}' would merit reconsideration. `;
+  if (epistemicWarning) {
+    officerCounsel += `Note that ${estimatedCells} of ${totalCells} score cells are estimated rather than measured. `;
   }
   officerCounsel += `It is mathematically optimal to select '${optimalOption.name}' under the designated weight distribution.`;
+
+  const cleanMatrixDetails = evaluatedOptions.map(({ _rawNormalizedScores, _rawUtility, ...rest }) => rest);
 
   return {
     officer: 'Syran',
     status: 'COMPLETE',
-    candidatesEvaluated: options.length,
+    candidatesEvaluated: validatedOptions.length,
     criteriaCount: normalizedCriteria.length,
     paretoFrontier,
     optimalCandidate: optimalOption.name,
-    utilityRanking: evaluatedOptions.map((o, idx) => ({
+    provenanceSummary,
+    utilityRanking: cleanMatrixDetails.map((o, idx) => ({
       rank: idx + 1,
       name: o.name,
       utilityPercentage: o.utilityPercentage,
       utilityScore: o.utility,
       isParetoOptimal: !o.isDominated,
-      dominatedBy: o.dominatedBy,
-      missingCriteria: o.missingCriteria
+      dominatedBy: o.dominatedBy
     })),
     pivotAnalysis,
-    incompleteDataWarnings,
+    sensitivityAnalysis,
     officerCounsel,
-    matrixDetails: evaluatedOptions
+    matrixDetails: cleanMatrixDetails
   };
 }

@@ -56,7 +56,7 @@ export {
 } from './core/team-sync.js';
 
 export {
-  autoElicitSessionKnowledge
+  getWorkspaceSessionSnapshot
 } from './core/session-sentinel.js';
 
 export {

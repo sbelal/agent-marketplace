@@ -1,22 +1,21 @@
 ---
 name: kc-dream
-description: Execute automated "Memory Dreaming" & Semantic Synthesis to discover fragmented, overlapping, or co-triggered memories across layers, cluster them via dense semantic multi-vectors, and synthesize consolidated master architectural guidelines. Triggered by /kc-dream [domain|threshold].
+description: Execute automated "Memory Dreaming" & Consolidation to discover overlapping or fragmented memories via deterministic vector clustering and telemetry recommendations, then synthesize unified master architectural guidelines on the host agent. Triggered by /kc-dream [domain|threshold].
 user-invocable: true
 ---
 
-# Automated Memory Dreaming & Semantic Synthesis (`/kc-dream`)
+# Memory Dreaming & Consolidation (`/kc-dream`)
 
-This skill executes autonomous semantic consolidation ("Memory Dreaming") across persistent memory layers. It identifies fragmented facets of common systems, clusters semantically overlapping rules using dense multi-vectors, and synthesizes unified master guidelines to optimize token efficiency and eliminate architectural fragmentation.
+This skill pairs deterministic multi-vector clustering from the MCP server with host-agent semantic synthesis to consolidate overlapping rules, optimize `always_load` allocations, and eliminate memory fragmentation.
 
 ## Workflow
 
 ### 1. Identify Scope & Clustering Parameters
-Determine the dream scope and optional thresholds from user input (`/kc-dream [domain] [threshold]`):
-- **Domain Filter (Optional):** Restricts semantic clustering to a single domain (e.g. `kubernetes`, `terraform`, `go`, `ci-cd`). Defaults to analyzing all domains.
-- **Similarity Threshold (Optional):** Cosine similarity threshold for clustering (default: `0.65`).
-- **Workspace Scope:** Current project root (`workspaceRoot`).
+Determine the dream scope and optional threshold from user input (`/kc-dream [domain] [threshold]`):
+- **Domain Filter (Optional):** Restricts clustering to a single domain (e.g., `kubernetes`, `terraform`, `go`, `ci-cd`).
+- **Similarity Threshold (Optional):** Finite cosine similarity threshold in `[0.0, 1.0]` (default: `0.65`).
 
-### 2. Run Semantic Dreaming Engine
+### 2. Run Deterministic Clustering & Telemetry Audit (`dream_memory_consolidation`)
 Invoke the MCP tool:
 ```json
 {
@@ -28,35 +27,22 @@ Invoke the MCP tool:
 }
 ```
 
-The dreaming engine performs:
-1. **Multi-Vector Semantic Profiling:** Computes dense vector embeddings across trigger descriptions, rule content, and entity tags for all active memories.
-2. **Dense Cosine Clustering:** Groups entries sharing semantic intent, overlapping triggers, or fragmented sub-rules of the same architectural subsystem.
-3. **Synthesis & Deduplication:** Generates a unified trigger description, merged guidelines body, and calculates projected token savings.
-4. **Always-Load Governance (`alwaysLoadRecommendations`):** Evaluates telemetry (`recalled_count`, `applied_count`, `efficacy_score`) and staleness to recommend promoting high-value rules to `always_load: true`, demoting stale/unused `always_load` rules, or merging `always_load` entries when a domain approaches its cap (20/domain, 10 for `general`).
+The MCP tool returns strictly deterministic facts:
+1. **`embeddingProvider` & `thresholdUsed`:** Exact vector provider (`onnx-384`, `heuristic-128`, or `heuristic-384`) and threshold applied.
+2. **`clusters`:** Same-layer writable clusters containing `memberSlugs`, `members` (with `byteLength`, `verified`, `alwaysLoad`, `trigger`), exact `similarityStats` (`minTriggerSim`, `maxTriggerSim`, `maxContentSim`), `preserveAlwaysLoad`, `related`, and `overrides`.
+3. **`alwaysLoadRecommendations`:** Usage and verified/unverified efficacy telemetry recommendations (`promote`, `demote`, `overCapDomains`) respecting hard caps (`20`/domain, `10` for `general`).
 
-### 3. Review Proposed Dream Consolidations
-Present the discovered clusters, `alwaysLoadRecommendations` (promotions, demotions, and over-cap domain merges), and synthesized candidate proposals clearly to the user:
-
-```markdown
-### 🌙 Autonomous Memory Dreaming & Synthesis Report
-
-| Cluster | Domain | Member Slugs | Proposed Master Slug | Token Savings | Recommendation |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **cluster-1** | `kubernetes` | `k8s-cpu-limits`, `k8s-mem-limits` | `k8s-resource-governance` | ~20% | Consolidate narrow limit rules into a master governance rule |
-| **cluster-2** | `ci-cd` | `github-actions-caching`, `npm-ci-cache` | `ci-cache-optimization` | ~25% | Synthesize unified caching guideline |
-
-#### Proposed Master Entry: `k8s-resource-governance`
-- **Domain:** `kubernetes`
-- **Trigger Description:** When configuring Kubernetes CPU and memory requests, limits, or Quality of Service (QoS) classes
-- **Unified Body Preview:**
-  [Synthesized guideline preview]
-```
+### 3. Synthesize Master Proposals on Host Agent
+For each discovered cluster:
+1. Load full bodies of all `memberSlugs` via `get_memory_content(slugs=cluster.memberSlugs)`.
+2. Author a coherent consolidated `targetSlug`, expanded one-line `description` trigger, and deduplicated Markdown body (`# Title`, `## Why`, `## How to apply`) on the host agent.
+3. Present the proposed consolidations and `alwaysLoadRecommendations` clearly in a review table.
 
 ### 4. Await User Confirmation & Apply
 Ask the user:
-> *"Do you approve consolidating these memory clusters into master guidelines?"*
+> *"Do you approve consolidating these memory clusters and applying the `always_load` updates?"*
 
 Upon user approval:
-1. For clusters of same-layer writable entries (`workspace` or `private`), consolidate atomically via `merge_memory_entries` (`layer`, `targetSlug`, `sourceSlugs`, `description`, `body`, etc.) so incoming `related:`/`overrides:` references are re-wired automatically.
-2. When superseding read-only `team` entries (or consolidating across mixed layers where read-only team sources cannot be deleted), save the synthesized master rule via `save_memory_entry` (`layer="workspace"` or `"private"`) with `overrides:` listing the superseded slugs, and delete any redundant writable member slugs with `delete_memory_entry`.
-3. Verify SQLite index synchronization via `search_memories`.
+1. For same-layer writable clusters (`workspace` or `private`), execute `merge_memory_entries(layer, targetSlug, sourceSlugs, type, domain, description, body, always_load, related, overrides)`.
+2. For `always_load` promotions/demotions, update entries via `save_memory_entry` with explicit `type` and `domain`.
+3. Verify index state via `get_layer_statistics` or `search_memories`.
