@@ -6168,6 +6168,476 @@ related: [keep-target-53]
   }
   console.log('  ✔ Passed: Deterministic get_memory_summary pagination, per-domain & aggregate always_load read caps, round-robin fairness, and overflow re-entry verified.\n');
 
+  // ==========================================
+  console.log('Test 64: High-Severity Audit Regression Suite (All 12 Fixes)...');
+  {
+    const {
+      syncSingleRepo
+    } = await import('../plugins/syran-persona/skills/syran-clean-repos/scripts/clean-repos.mjs');
+    const {
+      runOnnxInstallWorker,
+      triggerOnnxBackgroundInstall,
+      evaluateOnnxBootstrapNeed,
+      ONNX_LOCK_FILENAME,
+      ONNX_FAIL_FILENAME
+    } = await import('../plugins/knowledge-capture/bin/onnx-bootstrap.js');
+    const {
+      searchMemoriesBounded
+    } = await import('../plugins/knowledge-capture/mcp-server/retrieval/hybrid-search.js');
+    const {
+      flushPendingTelemetry,
+      loadScopedTelemetryMap,
+      pickTelemetryEntry
+    } = await import('../plugins/knowledge-capture/mcp-server/db/telemetry.js');
+    const { createHash } = await import('node:crypto');
+
+    const t64Root = path.join(tempRoot, 't64-high-severity');
+    const storage64 = path.join(t64Root, 'kc-storage');
+    fs.mkdirSync(path.join(storage64, 'private'), { recursive: true });
+    fs.mkdirSync(path.join(storage64, 'team'), { recursive: true });
+    const prevStorage64 = process.env.KC_STORAGE_DIR;
+    const prevConvId64 = process.env.ANTIGRAVITY_CONVERSATION_ID;
+    process.env.KC_STORAGE_DIR = storage64;
+
+    try {
+      // 64.1 Bug 1: clean-repos.mjs --include-squash-merged verifies headRefOid SHA before git branch -D
+      const bare64 = path.join(t64Root, 'bare.git');
+      const repo64 = path.join(t64Root, 'repo64');
+      fs.mkdirSync(bare64, { recursive: true });
+      fs.mkdirSync(repo64, { recursive: true });
+      const gitEnv64 = {
+        ...process.env,
+        GIT_AUTHOR_NAME: 'Test',
+        GIT_AUTHOR_EMAIL: 'test@example.com',
+        GIT_COMMITTER_NAME: 'Test',
+        GIT_COMMITTER_EMAIL: 'test@example.com'
+      };
+      const runGit64 = (cwd, args) => {
+        const res = spawnSync('git', args, { cwd, env: gitEnv64, encoding: 'utf8', windowsHide: true });
+        assert.equal(res.status, 0, `git ${args.join(' ')} failed: ${res.stderr}`);
+        return (res.stdout || '').trim();
+      };
+      runGit64(bare64, ['init', '--bare', '-b', 'main']);
+      runGit64(repo64, ['init', '-b', 'main']);
+      runGit64(repo64, ['remote', 'add', 'origin', bare64]);
+      fs.writeFileSync(path.join(repo64, 'README.md'), 'init\n', 'utf8');
+      runGit64(repo64, ['add', '.']);
+      runGit64(repo64, ['commit', '-m', 'init']);
+      runGit64(repo64, ['push', '-u', 'origin', 'main']);
+
+      // Branch A: tip SHA matches merged PR headRefOid -> safe to delete
+      runGit64(repo64, ['checkout', '-b', 'feature/squash-exact']);
+      fs.writeFileSync(path.join(repo64, 'a.txt'), 'squash\n', 'utf8');
+      runGit64(repo64, ['add', '.']);
+      runGit64(repo64, ['commit', '-m', 'squash branch commit']);
+      const exactSha = runGit64(repo64, ['rev-parse', 'HEAD']);
+
+      // Branch B: reused branch name with NEW unmerged commit whose SHA != old merged PR headRefOid -> MUST NOT delete
+      runGit64(repo64, ['checkout', 'main']);
+      runGit64(repo64, ['checkout', '-b', 'feature/reused-name']);
+      fs.writeFileSync(path.join(repo64, 'b.txt'), 'old pr commit\n', 'utf8');
+      runGit64(repo64, ['add', '.']);
+      runGit64(repo64, ['commit', '-m', 'old merged pr tip']);
+      const oldReusedSha = runGit64(repo64, ['rev-parse', 'HEAD']);
+      fs.writeFileSync(path.join(repo64, 'b2.txt'), 'brand new unmerged work\n', 'utf8');
+      runGit64(repo64, ['add', '.']);
+      runGit64(repo64, ['commit', '-m', 'new unmerged work on reused branch']);
+
+      runGit64(repo64, ['checkout', 'main']);
+      const cleanRes64 = syncSingleRepo(repo64, {
+        includeSquashMerged: true,
+        fetchMergedPRBranchesFn: () => new Map([
+          ['feature/squash-exact', new Set([exactSha])],
+          ['feature/reused-name', new Set([oldReusedSha])]
+        ])
+      });
+      assert.equal(cleanRes64.status, 'synced');
+      assert.ok(cleanRes64.deletedBranches.includes('feature/squash-exact'), 'Exact SHA squash-merged branch must be deleted');
+      assert.equal(cleanRes64.deletedBranches.includes('feature/reused-name'), false, 'Reused branch name with new unmerged commits must NOT be deleted');
+      assert.ok(cleanRes64.remainingBranches.includes('feature/reused-name'), 'Reused branch with unmerged commits must remain intact');
+
+      // 64.2 Bugs 2 & 11: Stop Capture Gate checkpoint progression, >5MB streaming, and conversationKey traversal guard
+      const wsGate64 = path.join(t64Root, 'ws-gate64');
+      fs.mkdirSync(wsGate64, { recursive: true });
+      const transcript64 = path.join(t64Root, 'transcript-big.jsonl');
+      const convKey64 = 'conv_bug2_progression';
+      const pad64 = 'x'.repeat(1024 * 64);
+      const bigLines = [
+        JSON.stringify({ type: 'tool_use', name: 'write_file', id: 't1' })
+      ];
+      for (let i = 0; i < 86; i++) {
+        bigLines.push(JSON.stringify({ type: 'assistant', text: pad64 }));
+      }
+      bigLines.push(JSON.stringify({ type: 'tool_use', name: 'edit_file', id: 't2' }));
+      fs.writeFileSync(transcript64, bigLines.join('\n') + '\n', 'utf8');
+      assert.ok(fs.statSync(transcript64).size > 5 * 1024 * 1024, 'Synthetic transcript must exceed 5 MB');
+
+      const sig64 = inspectTranscriptSignals(transcript64);
+      assert.equal(sig64.mutatingToolCount, 2, 'Chunked JSONL reader must count mutating tool calls across >5MB transcripts without tail truncation');
+
+      // Verify capture checkpoint progression: after memory_already_captured, subsequent edits MUST trigger again
+      const wsMem64 = path.join(wsGate64, '.agents', 'rules', 'memory');
+      fs.mkdirSync(wsMem64, { recursive: true });
+      const baseSnap64 = recordSessionBaseline(wsGate64, { session_id: convKey64 });
+      assert.ok(baseSnap64);
+
+      // Simulate first edit + memory capture
+      const shortTranscript64 = path.join(t64Root, 'transcript-short.jsonl');
+      fs.writeFileSync(
+        shortTranscript64,
+        JSON.stringify({ type: 'tool_use', name: 'write_file', id: 'm1' }) + '\n',
+        'utf8'
+      );
+      const memFile1 = path.join(wsMem64, 'lesson-one.md');
+      fs.writeFileSync(memFile1, '---\nname: lesson-one\ntype: convention\ndomain: general\ndescription: first\nverified: 2026-01-01\n---\n# One\n', 'utf8');
+      const future1 = new Date(Date.now() + 2000);
+      fs.utimesSync(memFile1, future1, future1);
+
+      const evalCaptured = evaluateStopCaptureGate(wsGate64, {
+        platform: 'claude',
+        session_id: convKey64,
+        transcript_path: shortTranscript64
+      });
+      assert.equal(evalCaptured.shouldContinue, false);
+      assert.equal(evalCaptured.skipReason, 'memory_already_captured');
+      assert.equal(evalCaptured.recordCaptureCheckpoint, true);
+      clearCaptureGateFollowup(evalCaptured.conversationKey, evalCaptured);
+
+      // Now simulate a SECOND edit later in the same conversation (without capturing another memory yet)
+      fs.appendFileSync(
+        shortTranscript64,
+        JSON.stringify({ type: 'tool_use', name: 'edit_file', id: 'm2' }) + '\n',
+        'utf8'
+      );
+      const evalNextWork = evaluateStopCaptureGate(wsGate64, {
+        platform: 'claude',
+        session_id: convKey64,
+        transcript_path: shortTranscript64
+      });
+      assert.equal(evalNextWork.shouldContinue, true, 'Subsequent edits after a prior memory capture in the same conversation must re-enable the capture gate');
+      assert.ok(evalNextWork.signals.includes('artifact_mutated'));
+
+      // conversationKey traversal rejection
+      assert.throws(
+        () => clearCaptureGateFollowup('../../escape-key'),
+        /Invalid conversationKey/
+      );
+      assert.equal(readCaptureGateState('../../escape-key'), null, 'readCaptureGateState must refuse traversal keys');
+
+      // 64.3 Bug 3: ONNX worker verifies @xenova/transformers actually installed + lockfile child PID handoff
+      const onnxPlugin64 = path.join(t64Root, 'onnx-plugin');
+      const onnxMcp64 = path.join(onnxPlugin64, 'mcp-server');
+      const onnxStorage64 = path.join(t64Root, 'onnx-storage');
+      fs.mkdirSync(onnxMcp64, { recursive: true });
+      fs.mkdirSync(onnxStorage64, { recursive: true });
+      fs.writeFileSync(path.join(onnxMcp64, 'package.json'), JSON.stringify({ name: 'mock-mcp', version: '1.0.0' }), 'utf8');
+
+      const workerFail64 = await runOnnxInstallWorker({
+        mcpServerDir: onnxMcp64,
+        storageDir: onnxStorage64,
+        execFn: () => ({ status: 0 }),
+        isInstalledFn: () => false,
+        now: 1_700_000_000_000
+      });
+      assert.equal(workerFail64.ok, false, 'Worker must fail when npm exits 0 but @xenova/transformers is still missing');
+      assert.equal(fs.existsSync(path.join(onnxStorage64, ONNX_FAIL_FILENAME)), true, 'Worker must write failure cooldown file to prevent infinite loop');
+      const needAfterFail64 = evaluateOnnxBootstrapNeed({
+        pluginRoot: onnxPlugin64,
+        storageDir: onnxStorage64,
+        isInstalledFn: () => false,
+        now: 1_700_000_001_000
+      });
+      assert.equal(needAfterFail64.reason, 'failure_cooldown');
+
+      const onnxStoragePid64 = path.join(t64Root, 'onnx-storage-pid');
+      fs.mkdirSync(onnxStoragePid64, { recursive: true });
+      const trigRes64 = triggerOnnxBackgroundInstall({
+        pluginRoot: onnxPlugin64,
+        storageDir: onnxStoragePid64,
+        isInstalledFn: () => false,
+        spawnFn: () => ({ pid: 54321, on: () => {}, unref: () => {} }),
+        now: 1_700_000_000_000
+      });
+      assert.equal(trigRes64.status, 'started');
+      const lockPayload64 = JSON.parse(fs.readFileSync(path.join(onnxStoragePid64, ONNX_LOCK_FILENAME), 'utf8'));
+      assert.equal(lockPayload64.pid, 54321, 'Lockfile must immediately record spawned child PID');
+
+      // 64.4 Bug 4: OrderedStdioTransport invalid JSON-RPC envelope never deadlocks + initialize null override fix
+      const kcMcp64 = path.resolve(process.cwd(), 'plugins', 'knowledge-capture', 'mcp-server', 'index.js');
+      const mcpInput64 = [
+        JSON.stringify({ jsonrpc: '1.0', id: 1, method: 'tools/list' }),
+        JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: [] }),
+        JSON.stringify({ jsonrpc: '2.0', id: {}, method: 'tools/list' }),
+        JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'initialize', params: { protocolVersion: '2024-11-05', clientInfo: null, capabilities: null } }),
+        JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'ping' })
+      ].join('\n') + '\n';
+      const mcpRun64 = spawnSync(process.execPath, [kcMcp64], {
+        input: mcpInput64,
+        env: { ...process.env, KC_STORAGE_DIR: storage64, KC_EMBEDDING_ENGINE: 'heuristic' },
+        encoding: 'utf8',
+        timeout: 15000
+      });
+      assert.equal(mcpRun64.status, 0, `MCP server must not hang or crash on malformed JSON-RPC envelopes: ${mcpRun64.stderr}`);
+      const mcpMsgs64 = mcpRun64.stdout.trim().split('\n').map(l => JSON.parse(l));
+      assert.equal(mcpMsgs64.length, 5, 'All 5 JSON-RPC requests must receive responses without deadlocking');
+      assert.equal(mcpMsgs64[0].error?.code, -32600);
+      assert.equal(mcpMsgs64[1].error?.code, -32600);
+      assert.equal(mcpMsgs64[2].error?.code, -32600);
+      assert.ok(mcpMsgs64[3].result?.serverInfo?.name === 'knowledge-capture', 'initialize with null clientInfo/capabilities must succeed via fixed spread');
+      assert.deepEqual(mcpMsgs64[4].result, {}, 'Subsequent ping after malformed requests must succeed');
+
+      // 64.5 Bug 5: Basename collision protection in saveMemoryEntry, deleteMemoryEntry, and mergeMemoryEntries
+      const wsStore64 = path.join(t64Root, 'ws-store64');
+      const wsStoreMem64 = path.join(wsStore64, '.agents', 'rules', 'memory');
+      fs.mkdirSync(path.join(wsStoreMem64, 'nested'), { recursive: true });
+      const fooFile64 = path.join(wsStoreMem64, 'foo.md');
+      fs.writeFileSync(fooFile64, '---\nname: bar\ntype: convention\ndomain: general\ndescription: Bar memory\nverified: 2026-01-01\n---\n# Bar\n', 'utf8');
+      const nestedBaz64 = path.join(wsStoreMem64, 'nested', 'baz.md');
+      fs.writeFileSync(nestedBaz64, '---\nname: qux\ntype: convention\ndomain: general\ndescription: Qux memory\nverified: 2026-01-01\n---\n# Qux\n', 'utf8');
+
+      const badDel64 = deleteMemoryEntry(wsStore64, { layer: 'workspace', slug: 'foo' });
+      assert.equal(badDel64.success, false, 'deleteMemoryEntry must refuse to delete foo.md when its canonical slug is bar');
+      assert.equal(fs.existsSync(fooFile64), true, 'foo.md (slug bar) must remain on disk');
+
+      assert.throws(
+        () => saveMemoryEntry(wsStore64, { layer: 'workspace', slug: 'foo', title: 'Foo', why: 'w', howToApply: 'h', description: 'd' }),
+        /belongs to memory 'bar'/
+      );
+      assert.equal(fs.readFileSync(fooFile64, 'utf8').includes('name: bar'), true, 'foo.md must not be overwritten');
+
+      const saveBaz64 = saveMemoryEntry(wsStore64, { layer: 'workspace', slug: 'baz', title: 'Baz', why: 'w', howToApply: 'h', description: 'd' });
+      assert.equal(saveBaz64.success, true);
+      assert.equal(fs.existsSync(nestedBaz64), true, 'Saving flat baz must NOT unlink unrelated nested/baz.md (slug qux)');
+      assert.equal(fs.existsSync(path.join(wsStoreMem64, 'baz.md')), true);
+
+      mergeMemoryEntries(wsStore64, {
+        layer: 'workspace',
+        targetSlug: 'merged-target',
+        sourceSlugs: ['foo'],
+        title: 'Merged',
+        why: 'w',
+        howToApply: 'h',
+        description: 'd'
+      });
+      assert.equal(fs.existsSync(fooFile64), true, 'mergeMemoryEntries must NOT unlink foo.md when its canonical slug is bar');
+
+      // 64.6 Bug 6: searchMemoriesBounded emits recall telemetry once per returned match (no multi-query inflation or dropped-hit telemetry)
+      const wsTel64 = path.join(t64Root, 'ws-tel64');
+      saveMemoryEntry(wsTel64, {
+        layer: 'workspace',
+        slug: 'tel-winner',
+        domain: 'telemetry',
+        title: 'Telemetry Winner',
+        description: 'zephyr-alpha zephyr-beta zephyr-gamma canonical rule',
+        why: 'zephyr-alpha zephyr-beta zephyr-gamma',
+        howToApply: 'zephyr-alpha zephyr-beta zephyr-gamma'
+      });
+      saveMemoryEntry(wsTel64, {
+        layer: 'workspace',
+        slug: 'tel-loser',
+        domain: 'telemetry',
+        title: 'Telemetry Loser',
+        description: 'zephyr-alpha secondary note',
+        why: 'minor note',
+        howToApply: 'minor note'
+      });
+      await syncSqliteIndex(wsTel64);
+      const bounded64 = await searchMemoriesBounded(wsTel64, {
+        queries: ['zephyr-alpha', 'zephyr-beta', 'zephyr-gamma'],
+        limit: 1,
+        recordRecall: true
+      });
+      flushPendingTelemetry();
+      assert.equal(bounded64.matches.length, 1);
+      const winnerSlug64 = bounded64.matches[0].slug;
+      const loserSlug64 = winnerSlug64 === 'tel-winner' ? 'tel-loser' : 'tel-winner';
+      const telMap64 = loadScopedTelemetryMap(wsTel64);
+      const wsId64 = normalizeWorkspaceId(wsTel64);
+      const winnerStats64 = pickTelemetryEntry(telMap64, wsId64, 'workspace', '', winnerSlug64);
+      const loserStats64 = pickTelemetryEntry(telMap64, wsId64, 'workspace', '', loserSlug64);
+      assert.equal(winnerStats64?.recalled_count, 1, 'Returned match across 3 queries must record exactly 1 recall event, not 3');
+      assert.equal(loserStats64?.recalled_count || 0, 0, 'Truncated non-returned hit must record 0 recall events');
+
+      // 64.7 Bug 7: setup.js uses --no-package-lock --omit=dev & kc-init/SKILL.md passes --no-install
+      const setupSrc64 = fs.readFileSync(path.resolve(process.cwd(), 'plugins', 'knowledge-capture', 'bin', 'setup.js'), 'utf8');
+      assert.ok(setupSrc64.includes("'--no-package-lock'") && setupSrc64.includes("'--omit=dev'"), 'setup.js must install optional deps without mutating package.json or lockfile');
+      assert.equal(setupSrc64.includes("'@xenova/transformers']"), false, 'setup.js must not run npm install @xenova/transformers directly into dependencies');
+      const kcInitMd64 = fs.readFileSync(path.resolve(process.cwd(), 'plugins', 'knowledge-capture', 'skills', 'kc-init', 'SKILL.md'), 'utf8');
+      assert.ok(kcInitMd64.includes('setup.js" --no-install --private-url'), 'kc-init Step 5 must pass --no-install');
+
+      // 64.8 Bug 8: YAML parser preserves multiline block scalars, multiline flow arrays, leading @, multi-quoted scalars, and inline comments
+      const yamlAt64 = parseYamlFrontmatter(
+        '---\nname: at-rule\ntype: convention\ndomain: general\ndescription: @scope/pkg rule with "foo" or "bar"\nverified: 2026-01-01\n---\n# Body\n'
+      );
+      assert.equal(yamlAt64.frontmatter.description, '@scope/pkg rule with "foo" or "bar"');
+
+      const yamlLenient64 = parseYamlFrontmatter(
+        [
+          '---',
+          'name: lenient-rule',
+          'type: convention',
+          'domain: general',
+          'always_load: true # optional',
+          'broken: [unclosed',
+          'description: |',
+          '  First line of description',
+          '  Second line of description',
+          'related: [',
+          '  alpha-rule,',
+          '  beta-rule',
+          ']',
+          'verified: 2026-01-01',
+          '---',
+          '# Body'
+        ].join('\n')
+      );
+      assert.equal(yamlLenient64.frontmatter.always_load, true, 'Lenient fallback must strip inline # comments from unquoted booleans');
+      assert.ok(yamlLenient64.frontmatter.description.includes('First line') && yamlLenient64.frontmatter.description.includes('Second line'), 'Lenient fallback must preserve multiline | block scalars');
+      assert.deepEqual(yamlLenient64.frontmatter.related, ['alpha-rule', 'beta-rule'], 'Lenient fallback must preserve multiline [...] flow arrays');
+
+      // 64.9 Bug 9: validate_drawio.py handles parent cycles, bad numbers, multi-diagram XML, and 0-width SVG
+      let pyCmd64 = null;
+      for (const candidate of ['python3', 'python']) {
+        const probe = spawnSync(candidate, ['--version'], { encoding: 'utf8' });
+        if (probe.status === 0 && /Python 3\./.test(`${probe.stdout}${probe.stderr}`)) {
+          pyCmd64 = candidate;
+          break;
+        }
+      }
+      assert.ok(pyCmd64, 'Python 3 required for Bug 9 verification');
+      const drawioScript64 = path.resolve(process.cwd(), 'plugins', 'architecture-drawings', 'scripts', 'validate_drawio.py');
+      const noAsarEnv64 = { ...process.env, DRAWIO_ASAR: path.join(t64Root, 'no.asar') };
+
+      const cyclicDrawio64 = path.join(t64Root, 'cyclic.drawio');
+      fs.writeFileSync(cyclicDrawio64, [
+        '<mxfile host="Electron"><diagram name="Cyclic"><mxGraphModel pageWidth="bad" pageHeight="600"><root>',
+        '<mxCell id="0"/><mxCell id="1" parent="0"/>',
+        '<mxCell id="a" vertex="1" parent="b"><mxGeometry x="abc" y="0" width="60" height="60" as="geometry"/></mxCell>',
+        '<mxCell id="b" vertex="1" parent="a"><mxGeometry x="10" y="10" width="60" height="60" as="geometry"/></mxCell>',
+        '</root></mxGraphModel></diagram></mxfile>'
+      ].join('\n'), 'utf8');
+      const cyclicRun64 = spawnSync(pyCmd64, [drawioScript64, cyclicDrawio64], { env: noAsarEnv64, encoding: 'utf8', timeout: 10000 });
+      assert.equal(cyclicRun64.status, 1, 'Cyclic/invalid diagram must fail cleanly with exit 1');
+      assert.ok(cyclicRun64.stdout.includes('cyclic parent chain'), 'Validator must report cyclic parent chain');
+      assert.ok(cyclicRun64.stdout.includes('non-numeric mxGeometry'), 'Validator must report non-numeric geometry');
+      assert.equal(cyclicRun64.stderr.includes('Traceback'), false, 'Validator must never raise an uncaught Python traceback');
+
+      const multiPageDrawio64 = path.join(t64Root, 'multi.drawio');
+      fs.writeFileSync(multiPageDrawio64, [
+        '<mxfile host="Electron">',
+        '<diagram name="Tab1"><mxGraphModel pageWidth="800" pageHeight="600"><root><mxCell id="0"/><mxCell id="1" parent="0"/><mxCell id="leg1" value="Flow: data" vertex="1" parent="1"><mxGeometry x="10" y="10" width="120" height="40" as="geometry"/></mxCell></root></mxGraphModel></diagram>',
+        '<diagram name="Tab2"><mxGraphModel pageWidth="800" pageHeight="600"><root><mxCell id="0"/><mxCell id="1" parent="0"/><mxCell id="leg2" value="Flow: control" vertex="1" parent="1"><mxGeometry x="10" y="10" width="120" height="40" as="geometry"/></mxCell></root></mxGraphModel></diagram>',
+        '</mxfile>'
+      ].join('\n'), 'utf8');
+      const multiRun64 = spawnSync(pyCmd64, [drawioScript64, multiPageDrawio64], { env: noAsarEnv64, encoding: 'utf8', timeout: 10000 });
+      assert.equal(multiRun64.status, 0, `Multi-diagram file must not report false Duplicate cell id errors: ${multiRun64.stdout}`);
+      assert.equal(multiRun64.stdout.includes("Duplicate cell id '0'"), false);
+
+      // Zero-width SVG ZeroDivisionError guard with synthetic ASAR
+      const zeroAsar64 = path.join(t64Root, 'zero.asar');
+      const buildAsar64 = (outPath, filesMap) => {
+        const rootTree = { files: {} };
+        const chunks = [];
+        let offset = 0;
+        for (const [relPath, content] of Object.entries(filesMap)) {
+          const buf = Buffer.from(content, 'utf8');
+          const hash = createHash('sha256').update(buf).digest('hex');
+          const parts = relPath.split('/').filter(Boolean);
+          let cur = rootTree;
+          for (let i = 0; i < parts.length - 1; i++) {
+            cur.files[parts[i]] ??= { files: {} };
+            cur = cur.files[parts[i]];
+          }
+          cur.files[parts[parts.length - 1]] = { size: buf.length, offset: String(offset), integrity: { algorithm: 'SHA256', hash } };
+          chunks.push(buf);
+          offset += buf.length;
+        }
+        const jsonBuf = Buffer.from(JSON.stringify(rootTree), 'utf8');
+        const alignedLen = (jsonBuf.length + 3) & ~3;
+        const pad = Buffer.alloc(alignedLen - jsonBuf.length, 0);
+        const header = Buffer.alloc(16);
+        header.writeUInt32LE(4, 0);
+        header.writeUInt32LE(8 + alignedLen, 4);
+        header.writeUInt32LE(4 + alignedLen, 8);
+        header.writeUInt32LE(jsonBuf.length, 12);
+        fs.writeFileSync(outPath, Buffer.concat([header, jsonBuf, pad, ...chunks]));
+      };
+      buildAsar64(zeroAsar64, {
+        'drawio/src/main/webapp/stencils/aws4.xml': '<shapes></shapes>',
+        'drawio/src/main/webapp/img/lib/azure2/compute/zero.svg': '<svg width="0" height="64"></svg>'
+      });
+      const zeroSvgDrawio64 = path.join(t64Root, 'zerosvg.drawio');
+      fs.writeFileSync(zeroSvgDrawio64, [
+        '<mxfile host="Electron"><diagram name="ZeroSvg"><mxGraphModel pageWidth="800" pageHeight="600"><root>',
+        '<mxCell id="0"/><mxCell id="1" parent="0"/>',
+        '<mxCell id="az1" value="Zero" style="shape=image;image=img/lib/azure2/compute/zero.svg;" vertex="1" parent="1"><mxGeometry x="20" y="20" width="64" height="64" as="geometry"/></mxCell>',
+        '<mxCell id="leg" value="Flow: ok" vertex="1" parent="1"><mxGeometry x="20" y="120" width="120" height="40" as="geometry"/></mxCell>',
+        '</root></mxGraphModel></diagram></mxfile>'
+      ].join('\n'), 'utf8');
+      const zeroSvgRun64 = spawnSync(pyCmd64, [drawioScript64, '--asar', zeroAsar64, zeroSvgDrawio64], { encoding: 'utf8', timeout: 10000 });
+      assert.equal(zeroSvgRun64.status, 0, `Zero-width SVG must not trigger ZeroDivisionError: ${zeroSvgRun64.stderr}`);
+      assert.equal(zeroSvgRun64.stderr.includes('ZeroDivisionError'), false);
+
+      // 64.10 Bug 10: Symlink containment on studio-launcher.js and realpath extension check on ingestTeamAdr
+      const wsSym64 = path.join(t64Root, 'ws-sym64');
+      fs.mkdirSync(wsSym64, { recursive: true });
+      const secretEnv64 = path.join(wsSym64, 'secret.env');
+      fs.writeFileSync(secretEnv64, 'SECRET_KEY=topsecret\n', 'utf8');
+      const symlinkAdr64 = path.join(wsSym64, 'disguised-adr.md');
+      let canCreateFileSymlink = false;
+      try {
+        fs.symlinkSync(secretEnv64, symlinkAdr64, 'file');
+        canCreateFileSymlink = true;
+      } catch {}
+      if (canCreateFileSymlink) {
+        assert.throws(
+          () => ingestTeamAdr(wsSym64, symlinkAdr64),
+          /Unsupported ADR file extension/,
+          'ingestTeamAdr must reject .md symlinks whose realpath target is .env'
+        );
+
+        const outsideHtml64 = path.join(t64Root, 'outside-target.html');
+        fs.writeFileSync(outsideHtml64, 'ORIGINAL_SENTINEL', 'utf8');
+        const artDir64 = path.join(t64Root, 'studio-art-sym');
+        fs.mkdirSync(artDir64, { recursive: true });
+        fs.symlinkSync(outsideHtml64, path.join(artDir64, 'memory-studio.html'), 'file');
+        await assert.rejects(
+          () => renderVisualMemoryStudio(wsSym64, { mode: 'in_chat', artifactDir: artDir64, fileName: 'memory-studio.html' }),
+          /Security error/
+        );
+        assert.equal(fs.readFileSync(outsideHtml64, 'utf8'), 'ORIGINAL_SENTINEL', 'Studio launcher must never overwrite symlink targets');
+      }
+
+      // Verify ANTIGRAVITY_CONVERSATION_ID with path separators falls back cleanly
+      process.env.ANTIGRAVITY_CONVERSATION_ID = 'bad/conv\\id';
+      const studioSafe64 = await renderVisualMemoryStudio(wsSym64, { mode: 'in_chat', fileName: 'conv-guard.html' });
+      assert.ok(typeof studioSafe64.artifactPath === 'string' && studioSafe64.artifactPath.length > 0);
+      assert.equal(studioSafe64.artifactPath.includes('bad'), false, 'ANTIGRAVITY_CONVERSATION_ID containing slashes must not be used as artifact path');
+
+      // 64.11 Bug 12: drift-detector.js handles non-string pkg.engines.node without crashing
+      const wsDrift64 = path.join(t64Root, 'ws-drift64');
+      fs.mkdirSync(wsDrift64, { recursive: true });
+      fs.writeFileSync(path.join(wsDrift64, 'package.json'), JSON.stringify({ name: 'bad-engines', engines: { node: 20 } }), 'utf8');
+      saveMemoryEntry(wsDrift64, {
+        layer: 'workspace',
+        slug: 'node-runtime-note',
+        domain: 'general',
+        title: 'Node Version',
+        description: 'When using Node runtime',
+        why: 'Uses Node 18 compatibility',
+        howToApply: 'Test on Node 18'
+      });
+      const driftRes64 = await detectContradictionsAndDrift(wsDrift64, { scope: 'workspace' });
+      assert.equal(driftRes64.total_memories_checked >= 1, true, 'detectContradictionsAndDrift must handle non-string pkg.engines.node gracefully');
+    } finally {
+      if (prevStorage64 === undefined) delete process.env.KC_STORAGE_DIR;
+      else process.env.KC_STORAGE_DIR = prevStorage64;
+      if (prevConvId64 === undefined) delete process.env.ANTIGRAVITY_CONVERSATION_ID;
+      else process.env.ANTIGRAVITY_CONVERSATION_ID = prevConvId64;
+    }
+  }
+  console.log('  ✔ Passed: All 12 High-Severity audit fixes verified via deterministic regression tests.\n');
+
   console.log('============================================================');
   console.log('🎉 ALL TESTS PASSED SUCCESSFULLY!');
   console.log('============================================================\n');

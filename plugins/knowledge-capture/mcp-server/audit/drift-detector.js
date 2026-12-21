@@ -144,8 +144,8 @@ function analyzeDriftsAndOverlaps(workspaceRoot, entryVectors, allKnownSlugs, sh
   if (fs.existsSync(pkgPath)) {
     try {
       const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
-      if (pkg.engines && pkg.engines.node) {
-        targetNodeEngine = pkg.engines.node;
+      if (pkg && typeof pkg.engines === 'object' && pkg.engines !== null && typeof pkg.engines.node === 'string' && pkg.engines.node.trim()) {
+        targetNodeEngine = pkg.engines.node.trim();
       }
     } catch {}
   }
@@ -253,7 +253,7 @@ function analyzeDriftsAndOverlaps(workspaceRoot, entryVectors, allKnownSlugs, sh
       }
     }
 
-    if (targetNodeEngine && /node/i.test(body)) {
+    if (typeof targetNodeEngine === 'string' && targetNodeEngine && /node/i.test(body)) {
       const reqMatch = targetNodeEngine.match(/(?:>=?\s*|\^|~|^v?)([0-9]+)/);
       if (reqMatch) {
         const minRequired = parseInt(reqMatch[1], 10);

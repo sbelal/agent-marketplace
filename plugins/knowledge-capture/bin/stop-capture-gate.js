@@ -35,8 +35,8 @@ async function main(state) {
 
   const evaluation = evaluateStopCaptureGate(workspaceRoot, payload);
   if (!evaluation.shouldContinue) {
-    if (evaluation.clearFollowup) {
-      clearCaptureGateFollowup(evaluation.conversationKey);
+    if (evaluation.clearFollowup || evaluation.recordCaptureCheckpoint) {
+      clearCaptureGateFollowup(evaluation.conversationKey, evaluation);
     }
     emitStopDecision({ shouldContinue: false, isAntigravity });
     return;

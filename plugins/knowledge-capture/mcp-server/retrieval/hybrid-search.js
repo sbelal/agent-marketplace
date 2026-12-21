@@ -849,7 +849,7 @@ export async function searchMemoriesBounded(workspaceRoot, options = {}) {
       limit: fetchLimit,
       mode,
       format,
-      recordRecall
+      recordRecall: false
     });
     for (const hit of hits) {
       if (!detectedProvider && hit.embeddingProvider) {
@@ -882,6 +882,18 @@ export async function searchMemoriesBounded(workspaceRoot, options = {}) {
 
   const totalMatched = fused.length;
   const matches = fused.slice(0, safeLimit);
+
+  if (recordRecall === true) {
+    for (const item of matches) {
+      if (item.slug) {
+        emitTelemetryEvent(item.slug, 'recall', {
+          workspaceRoot,
+          layer: item.layer,
+          teamSlug: item.teamSlug || ''
+        });
+      }
+    }
+  }
 
   return {
     alwaysLoad,

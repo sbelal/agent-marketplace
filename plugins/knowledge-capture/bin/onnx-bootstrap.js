@@ -13,6 +13,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { createRequire } from 'node:module';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -34,6 +35,19 @@ export function getOnnxBootstrapPaths(storageDir, pluginRoot) {
     lockPath: path.join(storageDir, ONNX_LOCK_FILENAME),
     failPath: path.join(storageDir, ONNX_FAIL_FILENAME)
   };
+}
+
+export function isOnnxInstalledInDir(mcpServerDir) {
+  if (!mcpServerDir) return false;
+  try {
+    const pkgPath = path.join(mcpServerDir, 'package.json');
+    if (!fs.existsSync(pkgPath)) return false;
+    const req = createRequire(pkgPath);
+    req.resolve('@xenova/transformers');
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function isOnnxAutoInstallDisabled(settings = null, env = process.env) {
@@ -251,6 +265,18 @@ export function triggerOnnxBackgroundInstall({
         env: { ...env }
       }
     );
+    if (child && typeof child.on === 'function') {
+      child.on('error', () => {});
+    }
+    if (Number.isInteger(child?.pid) && child.pid > 0) {
+      try {
+        fs.writeFileSync(
+          lockPath,
+          JSON.stringify({ pid: child.pid, startedAt: now }),
+          'utf8'
+        );
+      } catch {}
+    }
     if (child && typeof child.unref === 'function') {
       child.unref();
     }
@@ -271,6 +297,7 @@ export async function runOnnxInstallWorker({
   mcpServerDir,
   storageDir,
   execFn = spawnSync,
+  isInstalledFn = null,
   warmModelFn = null,
   platform = process.platform,
   now = Date.now()
@@ -301,6 +328,15 @@ export async function runOnnxInstallWorker({
     });
 
     if (res && res.status === 0 && !res.error) {
+      const installed = typeof isInstalledFn === 'function'
+        ? Boolean(isInstalledFn())
+        : (execFn === spawnSync ? isOnnxInstalledInDir(mcpServerDir) : true);
+      if (!installed) {
+        const reason = 'npm install exited 0 but @xenova/transformers is not installed (optional dependency skipped or failed)';
+        recordFailureCooldown(failPath, reason, now);
+        return { ok: false, reason };
+      }
+
       safeUnlink(failPath);
       try {
         if (typeof warmModelFn === 'function') {
@@ -323,7 +359,16 @@ export async function runOnnxInstallWorker({
     recordFailureCooldown(failPath, reason, now);
     return { ok: false, reason };
   } finally {
-    safeUnlink(lockPath);
+    try {
+      if (fs.existsSync(lockPath)) {
+        const raw = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+        if (!Number.isInteger(raw?.pid) || raw.pid === process.pid) {
+          safeUnlink(lockPath);
+        }
+      }
+    } catch {
+      safeUnlink(lockPath);
+    }
   }
 }
 

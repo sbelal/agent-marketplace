@@ -8,7 +8,10 @@ import { findMarkdownFiles } from '../retrieval/shadow-resolver.js';
 
 const STALE_STATE_MAX_AGE_MS = 7 * 24 * 3600 * 1000;
 const MAX_TRANSCRIPT_BYTES = 5 * 1024 * 1024;
+const MAX_STREAM_TRANSCRIPT_BYTES = 100 * 1024 * 1024;
+const STREAM_CHUNK_BYTES = 1024 * 1024;
 const MAX_FOLLOWUPS_PER_MILESTONE = 1;
+const SAFE_CONVERSATION_KEY_RE = /^[a-zA-Z0-9_-]{1,120}$/;
 
 const MUTATING_TOOL_NAMES = new Set([
   'write_file',
@@ -61,7 +64,16 @@ export function resolveConversationKey(payload = {}, workspaceRoot = process.cwd
 }
 
 function getStateFilePath(conversationKey) {
-  return path.join(getCaptureGateDir(), `${conversationKey}.json`);
+  if (typeof conversationKey !== 'string' || !SAFE_CONVERSATION_KEY_RE.test(conversationKey)) {
+    throw new Error(`Invalid conversationKey "${String(conversationKey || '')}": must match ${SAFE_CONVERSATION_KEY_RE}.`);
+  }
+  const gateDir = path.resolve(getCaptureGateDir());
+  const filePath = path.resolve(gateDir, `${conversationKey}.json`);
+  const rel = path.relative(gateDir, filePath);
+  if (!rel || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
+    throw new Error(`Security error: conversationKey "${conversationKey}" escapes capture-gate directory.`);
+  }
+  return filePath;
 }
 
 function readGitWorkspaceSignals(workspaceRoot) {
@@ -209,25 +221,6 @@ export function inspectTranscriptSignals(transcriptPath) {
     if (!stat.isFile() || stat.size === 0) return empty;
     const sizeBytes = stat.size;
 
-    let raw = '';
-    if (sizeBytes <= MAX_TRANSCRIPT_BYTES) {
-      raw = fs.readFileSync(resolvedPath, 'utf8');
-    } else {
-      const fd = fs.openSync(resolvedPath, 'r');
-      try {
-        const buf = Buffer.alloc(MAX_TRANSCRIPT_BYTES);
-        const bytesRead = fs.readSync(fd, buf, 0, MAX_TRANSCRIPT_BYTES, sizeBytes - MAX_TRANSCRIPT_BYTES);
-        raw = buf.subarray(0, bytesRead).toString('utf8');
-        const firstNl = raw.indexOf('\n');
-        if (firstNl !== -1) raw = raw.slice(firstNl + 1);
-      } finally {
-        fs.closeSync(fd);
-      }
-    }
-
-    const trimmed = raw.trim();
-    if (!trimmed) return { sizeBytes, mutatingToolCount: 0, toolErrorCount: 0 };
-
     let mutatingToolCount = 0;
     let toolErrorCount = 0;
 
@@ -272,20 +265,73 @@ export function inspectTranscriptSignals(transcriptPath) {
       }
     };
 
-    if (trimmed.startsWith('[')) {
-      const parsed = JSON.parse(trimmed);
-      if (Array.isArray(parsed)) {
-        for (const item of parsed) inspectEntry(item);
+    if (sizeBytes <= MAX_TRANSCRIPT_BYTES) {
+      const raw = fs.readFileSync(resolvedPath, 'utf8');
+      const trimmed = raw.trim();
+      if (!trimmed) return { sizeBytes, mutatingToolCount: 0, toolErrorCount: 0 };
+
+      if (trimmed.startsWith('[')) {
+        const parsed = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) {
+          for (const item of parsed) inspectEntry(item);
+        }
+        return { sizeBytes, mutatingToolCount, toolErrorCount };
+      }
+
+      const lines = trimmed.split(/\r?\n/);
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        try {
+          inspectEntry(JSON.parse(line));
+        } catch {}
       }
       return { sizeBytes, mutatingToolCount, toolErrorCount };
     }
 
-    const lines = trimmed.split(/\r?\n/);
-    for (const line of lines) {
-      if (!line.trim()) continue;
-      try {
-        inspectEntry(JSON.parse(line));
-      } catch {}
+    // Streaming O(1)-memory scan for large transcripts (>5 MB) so monotonic totals never drop on tail-window eviction
+    const fd = fs.openSync(resolvedPath, 'r');
+    try {
+      const headBuf = Buffer.alloc(64);
+      const headRead = fs.readSync(fd, headBuf, 0, 64, 0);
+      const headText = headBuf.subarray(0, headRead).toString('utf8').trimStart();
+      if (headText.startsWith('[')) {
+        // Large JSON array transcript: parse full array up to 25 MB cap
+        if (sizeBytes <= 25 * 1024 * 1024) {
+          const fullRaw = fs.readFileSync(resolvedPath, 'utf8').trim();
+          const parsed = JSON.parse(fullRaw);
+          if (Array.isArray(parsed)) {
+            for (const item of parsed) inspectEntry(item);
+          }
+        }
+        return { sizeBytes, mutatingToolCount, toolErrorCount };
+      }
+
+      const buf = Buffer.alloc(STREAM_CHUNK_BYTES);
+      let offset = 0;
+      let carry = '';
+      const scanLimit = Math.min(sizeBytes, MAX_STREAM_TRANSCRIPT_BYTES);
+      while (offset < scanLimit) {
+        const toRead = Math.min(STREAM_CHUNK_BYTES, scanLimit - offset);
+        const bytesRead = fs.readSync(fd, buf, 0, toRead, offset);
+        if (bytesRead <= 0) break;
+        offset += bytesRead;
+        const text = carry + buf.subarray(0, bytesRead).toString('utf8');
+        const lines = text.split(/\r?\n/);
+        carry = lines.pop() || '';
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          try {
+            inspectEntry(JSON.parse(line));
+          } catch {}
+        }
+      }
+      if (carry.trim()) {
+        try {
+          inspectEntry(JSON.parse(carry));
+        } catch {}
+      }
+    } finally {
+      fs.closeSync(fd);
     }
 
     return { sizeBytes, mutatingToolCount, toolErrorCount };
@@ -299,7 +345,12 @@ export function inspectTranscriptSignals(transcriptPath) {
  */
 export function readCaptureGateState(conversationKey) {
   if (!conversationKey || typeof conversationKey !== 'string') return null;
-  const filePath = getStateFilePath(conversationKey);
+  let filePath;
+  try {
+    filePath = getStateFilePath(conversationKey);
+  } catch {
+    return null;
+  }
   if (!fs.existsSync(filePath)) return null;
   try {
     const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
@@ -354,6 +405,7 @@ export function recordSessionBaseline(workspaceRoot = process.cwd(), payload = {
  */
 export function recordStopGatePrompt(conversationKey, evaluation, workspaceRoot = process.cwd()) {
   if (!conversationKey || !evaluation || typeof evaluation !== 'object') return null;
+  const statePath = getStateFilePath(conversationKey);
   const existing = readCaptureGateState(conversationKey) || {
     conversationKey,
     workspaceRoot: path.resolve(workspaceRoot || process.cwd()),
@@ -383,22 +435,61 @@ export function recordStopGatePrompt(conversationKey, evaluation, workspaceRoot 
   if (!fs.existsSync(gateDir)) {
     fs.mkdirSync(gateDir, { recursive: true });
   }
-  atomicWriteFileSync(getStateFilePath(conversationKey), JSON.stringify(updated, null, 2), 'utf8');
+  atomicWriteFileSync(statePath, JSON.stringify(updated, null, 2), 'utf8');
   return updated;
 }
 
 /**
- * Explicit command: Clears awaitingFollowupCheck (e.g., once a memory has been captured).
+ * Explicit command: Clears awaitingFollowupCheck and, when evaluation checkpoint data is supplied
+ * (e.g. after memory_already_captured), advances baseline memory/git/transcript checkpoints so
+ * subsequent work in the same conversation is not permanently suppressed.
  */
-export function clearCaptureGateFollowup(conversationKey) {
+export function clearCaptureGateFollowup(conversationKey, evaluation = null) {
+  if (!conversationKey) return null;
+  const statePath = getStateFilePath(conversationKey);
   const existing = readCaptureGateState(conversationKey);
-  if (!existing || !existing.awaitingFollowupCheck) return existing;
+  if (!existing) return null;
+  const hasCheckpointAdvance = Boolean(
+    evaluation &&
+    typeof evaluation === 'object' &&
+    evaluation.recordCaptureCheckpoint === true
+  );
+  if (!existing.awaitingFollowupCheck && !hasCheckpointAdvance) return existing;
   const updated = {
     ...existing,
     awaitingFollowupCheck: false,
     followupCountForMilestone: 0
   };
-  atomicWriteFileSync(getStateFilePath(conversationKey), JSON.stringify(updated, null, 2), 'utf8');
+  if (hasCheckpointAdvance) {
+    if (typeof evaluation.latestMemoryMtimeMs === 'number' && Number.isFinite(evaluation.latestMemoryMtimeMs)) {
+      updated.baselineMemoryLatestMtimeMs = Math.max(
+        existing.baselineMemoryLatestMtimeMs || 0,
+        evaluation.latestMemoryMtimeMs
+      );
+    }
+    if (evaluation.currentHeadCommit !== undefined) {
+      updated.baselineHeadCommit = evaluation.currentHeadCommit;
+    }
+    if (typeof evaluation.currentDirtyFingerprint === 'string') {
+      updated.baselineDirtyFingerprint = evaluation.currentDirtyFingerprint;
+    }
+    if (typeof evaluation.currentMutatingToolCount === 'number' && Number.isFinite(evaluation.currentMutatingToolCount)) {
+      updated.lastCheckedMutatingToolCount = evaluation.currentMutatingToolCount;
+    }
+    if (typeof evaluation.currentToolErrorCount === 'number' && Number.isFinite(evaluation.currentToolErrorCount)) {
+      updated.lastCheckedToolErrorCount = evaluation.currentToolErrorCount;
+    }
+    if (evaluation.milestoneFingerprint) {
+      updated.lastPromptedFingerprint = evaluation.milestoneFingerprint;
+    }
+    if (evaluation.currentUserInputHash !== undefined) {
+      updated.lastPromptedUserInputHash = evaluation.currentUserInputHash;
+    }
+    if (typeof evaluation.currentTranscriptBytes === 'number' && Number.isFinite(evaluation.currentTranscriptBytes)) {
+      updated.lastPromptedTranscriptBytes = evaluation.currentTranscriptBytes;
+    }
+  }
+  atomicWriteFileSync(statePath, JSON.stringify(updated, null, 2), 'utf8');
   return updated;
 }
 
@@ -469,6 +560,13 @@ export function evaluateStopCaptureGate(workspaceRoot = process.cwd(), payload =
   const latestMemoryMtimeMs = readLatestMemoryMtimeMs(resolvedRoot);
   const currentUserInputHash = hashUserInput(safePayload);
 
+  const milestoneFingerprint = sha256Hex(JSON.stringify({
+    head: gitSignals.headCommit,
+    dirty: gitSignals.dirtyFingerprint,
+    mut: transcriptSignals.mutatingToolCount,
+    err: transcriptSignals.toolErrorCount
+  }));
+
   // 3. Suppression if a memory entry was saved after the session started / last prompt
   const checkpointMs = state
     ? Math.max(state.startedAtMs || 0, state.lastPromptedAtMs || 0, state.baselineMemoryLatestMtimeMs || 0)
@@ -478,8 +576,16 @@ export function evaluateStopCaptureGate(workspaceRoot = process.cwd(), payload =
       shouldContinue: false,
       skipReason: 'memory_already_captured',
       clearFollowup: Boolean(state.awaitingFollowupCheck),
+      recordCaptureCheckpoint: true,
       conversationKey,
       signals: [],
+      milestoneFingerprint,
+      currentHeadCommit: gitSignals.headCommit,
+      currentDirtyFingerprint: gitSignals.dirtyFingerprint,
+      currentMutatingToolCount: transcriptSignals.mutatingToolCount,
+      currentToolErrorCount: transcriptSignals.toolErrorCount,
+      currentTranscriptBytes: transcriptSignals.sizeBytes,
+      currentUserInputHash,
       latestMemoryMtimeMs
     };
   }
@@ -507,13 +613,6 @@ export function evaluateStopCaptureGate(workspaceRoot = process.cwd(), payload =
   if (transcriptSignals.toolErrorCount > refErrors) {
     primarySignals.push('error_recovery_detected');
   }
-
-  const milestoneFingerprint = sha256Hex(JSON.stringify({
-    head: gitSignals.headCommit,
-    dirty: gitSignals.dirtyFingerprint,
-    mut: transcriptSignals.mutatingToolCount,
-    err: transcriptSignals.toolErrorCount
-  }));
 
   // Case A: New primary work or debugging recovery milestone
   if (primarySignals.length > 0 && (!state || state.lastPromptedFingerprint !== milestoneFingerprint)) {

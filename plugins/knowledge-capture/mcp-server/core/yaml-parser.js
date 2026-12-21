@@ -21,9 +21,60 @@ export function parseBooleanFlag(val) {
   return false;
 }
 
+function isSingleDoubleQuotedString(s) {
+  if (!s.startsWith('"') || !s.endsWith('"') || s.length < 2) return false;
+  for (let i = 1; i < s.length - 1; i++) {
+    if (s[i] === '\\') {
+      i++;
+      if (i >= s.length - 1) return false;
+    } else if (s[i] === '"') {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isSingleSingleQuotedString(s) {
+  if (!s.startsWith("'") || !s.endsWith("'") || s.length < 2) return false;
+  for (let i = 1; i < s.length - 1; i++) {
+    if (s[i] === "'") {
+      if (s[i + 1] === "'") {
+        i++;
+      } else {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function stripInlineYamlComment(val) {
+  if (!val || typeof val !== 'string') return '';
+  let inQuote = null;
+  for (let i = 0; i < val.length; i++) {
+    const ch = val[i];
+    if (inQuote) {
+      if (ch === '\\' && inQuote === '"' && i + 1 < val.length) {
+        i++;
+      } else if (ch === inQuote) {
+        if (inQuote === "'" && val[i + 1] === "'") {
+          i++;
+        } else {
+          inQuote = null;
+        }
+      }
+    } else if (ch === '"' || ch === "'") {
+      inQuote = ch;
+    } else if (ch === '#' && (i === 0 || /\s/.test(val[i - 1]))) {
+      return val.slice(0, i).trimEnd();
+    }
+  }
+  return val;
+}
+
 export function stripQuotes(str) {
   const s = String(str || '').trim();
-  if (s.startsWith('"') && s.endsWith('"') && s.length >= 2) {
+  if (isSingleDoubleQuotedString(s)) {
     try {
       const parsed = JSON.parse(s);
       if (typeof parsed === 'string') {
@@ -32,7 +83,7 @@ export function stripQuotes(str) {
     } catch {}
     return s.slice(1, -1).trim();
   }
-  if (s.startsWith("'") && s.endsWith("'") && s.length >= 2) {
+  if (isSingleSingleQuotedString(s)) {
     return s.slice(1, -1).replace(/''/g, "'").trim();
   }
   return s;
@@ -149,18 +200,22 @@ function repairLegacyYaml(rawYaml) {
       out.push(line);
       continue;
     }
-    if (
-      !val ||
-      val.startsWith('"') ||
-      val.startsWith("'") ||
-      val.startsWith('[') ||
-      val.startsWith('{')
-    ) {
+    if (!val || val.startsWith('[') || val.startsWith('{')) {
       out.push(line);
       continue;
     }
-    if (/:\s|:$/.test(val)) {
-      out.push(`${m[1]}: ${JSON.stringify(val)}`);
+    if (val.startsWith('"') || val.startsWith("'")) {
+      const uncommented = stripInlineYamlComment(val);
+      if (isSingleDoubleQuotedString(uncommented) || isSingleSingleQuotedString(uncommented)) {
+        out.push(line);
+      } else {
+        out.push(`${m[1]}: ${JSON.stringify(uncommented)}`);
+      }
+      continue;
+    }
+    if (/:\s|:$/.test(val) || /^[@`*&!%,?]/.test(val)) {
+      const uncommented = stripInlineYamlComment(val);
+      out.push(`${m[1]}: ${JSON.stringify(uncommented)}`);
     } else {
       out.push(line);
     }
@@ -170,13 +225,62 @@ function repairLegacyYaml(rawYaml) {
 
 function parseLenientFallback(rawYaml) {
   const result = {};
+  const lines = rawYaml.split(/\r?\n/);
   let currentKey = null;
-  for (const line of rawYaml.split(/\r?\n/)) {
+  let blockMode = null; // null | '|' | '>'
+  let blockLines = [];
+  let flowKey = null;
+  let flowBuffer = '';
+
+  const flushBlock = () => {
+    if (!blockMode || !currentKey) return;
+    let minIndent = Infinity;
+    for (const l of blockLines) {
+      if (l.trim().length === 0) continue;
+      const m = l.match(/^(\s*)/);
+      if (m && m[1].length < minIndent) minIndent = m[1].length;
+    }
+    if (!Number.isFinite(minIndent)) minIndent = 0;
+    const dedented = blockLines.map((l) => (l.length >= minIndent ? l.slice(minIndent) : l.trimStart()));
+    while (dedented.length > 0 && dedented[dedented.length - 1] === '') {
+      dedented.pop();
+    }
+    result[currentKey] = blockMode === '>' ? dedented.join(' ').trim() : dedented.join('\n');
+    blockMode = null;
+    blockLines = [];
+  };
+
+  for (const line of lines) {
+    if (flowKey) {
+      if (!/^\s/.test(line) && !line.trimStart().startsWith(']') && /^[A-Za-z0-9_.-]+[ \t]*:/.test(line)) {
+        // Unclosed flow array terminated by a new top-level key: flush and parse this line normally
+        result[flowKey] = parseInlineArrayOrList(flowBuffer.trim(), { stripMd: false });
+        flowKey = null;
+        flowBuffer = '';
+      } else {
+        flowBuffer += ' ' + stripInlineYamlComment(line).trim();
+        if (flowBuffer.trimEnd().endsWith(']')) {
+          result[flowKey] = parseInlineArrayOrList(flowBuffer.trim(), { stripMd: false });
+          flowKey = null;
+          flowBuffer = '';
+        }
+        continue;
+      }
+    }
+
+    if (blockMode) {
+      if (line.length === 0 || /^\s/.test(line)) {
+        blockLines.push(line);
+        continue;
+      }
+      flushBlock();
+    }
+
     if (!line || /^\s*#/.test(line)) continue;
     const listMatch = line.match(/^\s*-\s+(.+)$/);
     if (listMatch && currentKey && (result[currentKey] === '' || Array.isArray(result[currentKey]))) {
       if (!Array.isArray(result[currentKey])) result[currentKey] = [];
-      result[currentKey].push(stripQuotes(listMatch[1]));
+      result[currentKey].push(stripQuotes(stripInlineYamlComment(listMatch[1])));
       continue;
     }
     if (/^\s/.test(line)) continue;
@@ -188,12 +292,24 @@ function parseLenientFallback(rawYaml) {
       continue;
     }
     currentKey = key;
-    const rawVal = line.slice(colonIdx + 1).trim();
-    if (rawVal.startsWith('[') && rawVal.endsWith(']')) {
+    const rawVal = stripInlineYamlComment(line.slice(colonIdx + 1).trim()).trim();
+    if (/^[|>](?:[+-]?\d*|\d*[+-]?)$/.test(rawVal)) {
+      blockMode = rawVal[0];
+      blockLines = [];
+      result[key] = '';
+    } else if (rawVal.startsWith('[') && rawVal.endsWith(']')) {
       result[key] = parseInlineArrayOrList(rawVal, { stripMd: false });
+    } else if (rawVal.startsWith('[') && !rawVal.endsWith(']')) {
+      flowKey = key;
+      flowBuffer = rawVal;
     } else {
       result[key] = stripQuotes(rawVal);
     }
+  }
+
+  flushBlock();
+  if (flowKey) {
+    result[flowKey] = parseInlineArrayOrList(flowBuffer.trim(), { stripMd: false });
   }
   return result;
 }
