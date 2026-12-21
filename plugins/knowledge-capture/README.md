@@ -141,17 +141,14 @@ These skills appear directly in the user's slash command palette:
 | Slash Command / Skill | Arguments | Description |
 | :--- | :--- | :--- |
 | **`/kc-init`** | None | Scaffolds directory layout, tests remote Git connectivity (`git ls-remote`), and configures multi-team repositories and private stores in `settings.json`. |
-| **`/kc-bootstrap`** | None | Scans project ADRs, CI workflows, linters, Dockerfiles, and contribution guides to auto-discover and bootstrap Workspace memory rules. |
+| **`/kc-bootstrap`** | `[files\|history\|all] [maxCommits]` | Discovers repo governance files (ADRs, CI workflows, linters, Dockerfiles) and/or mines Git commit history (reverts, bug fixes, gotchas) to propose grounded memories. |
 | **`/kc-capture`** | None | Captures and elicits durable session learnings, auditing uncommitted diffs when invoked manually or when edits exist, with Full-Envelope Repurposing (`EXTEND` / `REPURPOSE-SLUG` / `MERGE`). |
-| **`/kc-drift`** | `[domain]` | Runs the Semantic Contradiction & Codebase Drift Detection Engine across memories to discover conflicting directives and outdated rules. |
-| **`/kc-dream`** | `[domain] [threshold]` | Clusters semantically overlapping memories using multi-vector embeddings and proposes consolidated master architectural guidelines. |
+| **`/kc-consolidate`** | `[scope\|domain] [threshold] [--audit-only]` | Runs deterministic drift/contradiction checks (`detect_contradictions_and_drift`) and multi-vector dream clustering (`dream_memory_consolidation`) to merge fragmented slugs, adjudicate contradictions, prune orphaned overrides, repair broken `related` links, refresh stale (>180d) entries, and govern `always_load` caps. |
 | **`/kc-studio`** | `[port]` | Launches the interactive standalone Knowledge Capture Studio and visual memory graph in your local browser with D3 force physics, Connect Mode, Quick Edit Drawer, and direct 1-click browser-to-disk auto-save persistence (`POST /api/patch`). |
 | **`/kc-status`** | None | Prints detailed health, active domain breakdown, stale entry counts (`verified` > 180 days), multi-team repository status, and uncommitted modifications across layers. |
 | **`/kc-pull`** | `[team\|private\|all\|<slug>]` | Fast-forwards the local private store or configured team memory repositories from their remote upstreams. |
 | **`/kc-commit`** | `[message]` | Audits private memory for sensitive credentials, validates upstream remotes, commits pending changes, and pushes to Git. |
 | **`/kc-promote`** | `[slug]` | Creates an isolated branch (`promote/<date>-<slug>`), scrubs personal context, halts for developer diff inspection, and prepares a GitHub PR. |
-| **`/kc-archeology`** | `[maxCommits]` | Mines Git history, revert commits, and bug fixes to discover undocumented tacit knowledge and workarounds. |
-| **`/kc-consolidate`**| `[scope\|domain]` | Runs a 4-point **"Lint & Dream"** pass: merges fragmented/co-triggered slugs, prunes orphaned overrides or redundant private copies, repairs broken `related` graph links, and refreshes stale (>180d) or conflicting entries. |
 | **`/kc-update`** | None | Audits upstream releases and safely executes autonomous plugin updates across source and copy install modes. |
 
 ---

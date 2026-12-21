@@ -22,7 +22,7 @@ const SIGNAL_RULES = [
 ];
 
 /**
- * Deterministic Git Commit Signal Scanner (/kc-archeology).
+ * Deterministic Git Commit Signal Scanner (/kc-bootstrap history).
  * Scans recent non-merge commits for bug fixes, reverts, workarounds, and resource issues,
  * returning structured commit records without hardcoded domain/type guesses or boilerplate prose.
  */

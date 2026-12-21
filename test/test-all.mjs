@@ -376,7 +376,7 @@ ${testEntry.body}
   console.log('  ✔ Passed: Session-End deterministic snapshot sentinel audits workspace modifications without boilerplate.\n');
 
   // ==========================================
-  // TEST 10: Semantic Contradiction & Drift Engine (/kc-drift)
+  // TEST 10: Semantic Contradiction & Drift Engine (/kc-consolidate)
   // ==========================================
   console.log('Test 10: Semantic Contradiction & Codebase Drift Detection Engine...');
   const driftWs = path.join(tempRoot, 'drift-ws');
@@ -436,9 +436,9 @@ Never use pnpm, always enforce npm install with package-lock.json.
   console.log('  ✔ Passed: Deterministic Drift & Overlap Engine detects codebase divergence and overlapping pairs accurately.\n');
 
   // ==========================================
-  // TEST 11: Deterministic Git Commit Signal Scanner (/kc-archeology)
+  // TEST 11: Deterministic Git Commit Signal Scanner (/kc-bootstrap history)
   // ==========================================
-  console.log('Test 11: Deterministic Git Commit Signal Scanner (/kc-archeology)...');
+  console.log('Test 11: Deterministic Git Commit Signal Scanner (/kc-bootstrap history)...');
   const archeologyResult = mineGitHistoryMemories(process.cwd(), { maxCommits: 50 });
   assert.equal(archeologyResult.status, 'SUCCESS', 'Archeology scan must return SUCCESS status');
   assert.ok(typeof archeologyResult.commits_analyzed === 'number', 'commits_analyzed must be a number');
@@ -980,9 +980,9 @@ Enforce runAsNonRoot: true in production, allow exceptions in dev.
   console.log('  ✔ Passed: 3-way conflict detection, visual diff summary, and resolution strategies verified.\n');
 
   // ==========================================
-  // TEST 24: Memory Dreaming & Autonomous Semantic Synthesis (/kc-dream)
+  // TEST 24: Memory Dreaming & Autonomous Semantic Synthesis (/kc-consolidate)
   // ==========================================
-  console.log('Test 24: Memory Dreaming & Autonomous Semantic Synthesis (/kc-dream)...');
+  console.log('Test 24: Memory Dreaming & Autonomous Semantic Synthesis (/kc-consolidate)...');
 
   // Create two closely related, fragmented memories in workspace
   const dreamDir = path.join(ws1Root, '.agents', 'rules', 'memory');
@@ -3186,11 +3186,24 @@ meta:
     assert.equal(studioHtml52.includes('<option value="general">general</option>'), false, 'Studio HTML must not offer legacy general option in type selector');
 
     const captureSkill = fs.readFileSync(path.resolve(process.cwd(), 'plugins', 'knowledge-capture', 'skills', 'kc-capture', 'SKILL.md'), 'utf8');
+    const consolidateSkill = fs.readFileSync(path.resolve(process.cwd(), 'plugins', 'knowledge-capture', 'skills', 'kc-consolidate', 'SKILL.md'), 'utf8');
+    const bootstrapSkill = fs.readFileSync(path.resolve(process.cwd(), 'plugins', 'knowledge-capture', 'skills', 'kc-bootstrap', 'SKILL.md'), 'utf8');
     const promoteSkill = fs.readFileSync(path.resolve(process.cwd(), 'plugins', 'knowledge-capture', 'skills', 'kc-promote', 'SKILL.md'), 'utf8');
     assert.equal(/`gotcha`/.test(captureSkill), false, 'kc-capture must not reference stale `gotcha` type');
     assert.equal(/user-invocable:\s*true/.test(captureSkill), true, 'kc-capture must be user-invocable');
     assert.equal(/disable-slash-command:\s*true/.test(captureSkill), false, 'kc-capture must not disable slash command invocation');
-    assert.equal(fs.existsSync(path.resolve(process.cwd(), 'plugins', 'knowledge-capture', 'skills', 'kc-elicit')), false, 'legacy kc-elicit skill directory must be removed');
+    for (const retiredSkill of ['kc-elicit', 'kc-dream', 'kc-drift', 'kc-archeology']) {
+      assert.equal(
+        fs.existsSync(path.resolve(process.cwd(), 'plugins', 'knowledge-capture', 'skills', retiredSkill)),
+        false,
+        `legacy ${retiredSkill} skill directory must be removed`
+      );
+    }
+    assert.ok(consolidateSkill.includes('detect_contradictions_and_drift'), 'kc-consolidate must invoke detect_contradictions_and_drift');
+    assert.ok(consolidateSkill.includes('dream_memory_consolidation'), 'kc-consolidate must invoke dream_memory_consolidation');
+    assert.ok(consolidateSkill.includes('always_load'), 'kc-consolidate must pass always_load in merge/save instructions');
+    assert.ok(bootstrapSkill.includes('bootstrap_workspace_memories'), 'kc-bootstrap must invoke bootstrap_workspace_memories');
+    assert.ok(bootstrapSkill.includes('mine_git_history_memories'), 'kc-bootstrap must invoke mine_git_history_memories');
     assert.ok(promoteSkill.includes('teamSlug'), 'kc-promote must document teamSlug targeting');
 
     // 52.3 Workspace-partitioned telemetry & schema v3 migration
