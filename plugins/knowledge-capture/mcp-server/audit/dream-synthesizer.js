@@ -236,7 +236,7 @@ function loadDreamCandidates(workspaceRoot, options = {}) {
 }
 
 /**
- * Synchronous Deterministic Memory Clustering & Always-Load Telemetry Audit (/kc-dream).
+ * Synchronous Deterministic Memory Clustering & Always-Load Telemetry Audit (/kc-consolidate).
  */
 export function dreamMemoryConsolidation(workspaceRoot = process.cwd(), options = {}) {
   const { resolvedRoot, candidates, cachedVectors } = loadDreamCandidates(workspaceRoot, options);
@@ -306,7 +306,7 @@ export function dreamMemoryConsolidation(workspaceRoot = process.cwd(), options 
 }
 
 /**
- * Async Deterministic Memory Clustering & Always-Load Telemetry Audit (/kc-dream).
+ * Async Deterministic Memory Clustering & Always-Load Telemetry Audit (/kc-consolidate).
  * Uses active ONNX / Heuristic embedding provider for uncached entries.
  */
 export async function dreamMemoryConsolidationAsync(workspaceRoot = process.cwd(), options = {}) {

@@ -74,12 +74,11 @@ Consult memory at the start of complex tasks using pure read queries first (size
 
 MCP tools perform strictly deterministic storage, indexing, graph traversal, and Git/file scans; the host agent performs semantic elicitation, prose synthesis, and contradiction adjudication:
 * **`/kc-promote <slug>`:** Scrubs PII/paths, neutralizes voice, opens `promote/<date>-<slug>` in `team/<team-slug>/`, halts for user diff check before PR.
-* **`/kc-bootstrap`:** Calls `bootstrap_workspace_memories` for a deterministic governance file inventory, reads discovered files on the host agent, and authors grounded Workspace rules.
+* **`/kc-bootstrap [files|history|all]`:** Calls `bootstrap_workspace_memories` (governance files) and/or `mine_git_history_memories` (Git commit signals), inspects artifacts/diffs on the host agent, and authors grounded memories.
 * **`/kc-capture`:** Audits live session context (plus `git status`/`git diff` on manual sweeps or when edits exist) on the host agent, cross-checking existing rules via `get_memory_summary` for Full-Envelope Repurposing before halting for approval.
 * **`/kc-studio`:** Interactive Visual Memory Studio (`render_visual_memory_studio` or `node ./bin/studio.js`) with `/api/patch`.
 * **`record_memory_efficacy` / `correlate_test_efficacy`:** Records explicit verification feedback (`slugs` required on `correlate_test_efficacy`; unverified entries report `efficacyStatus: "unverified"`).
-* **`/kc-drift`:** Calls `detect_contradictions_and_drift` for deterministic structural/filesystem/runtime drifts and high-overlap pairs, then adjudicates semantic contradictions on the host agent.
-* **`/kc-consolidate` (`/kc-dream`):** Calls `dream_memory_consolidation` for deterministic vector clusters and `always_load` telemetry recommendations, then synthesizes consolidated rules on the host agent (cap: 20/domain, 10 for `general`).
+* **`/kc-consolidate [scope|domain] [threshold] [--audit-only]`:** Calls `detect_contradictions_and_drift` (drifts and high-overlap pairs) and `dream_memory_consolidation` (vector clusters and `always_load` telemetry), then adjudicates contradictions and synthesizes consolidated rules on the host agent (cap: 20/domain, 10 for `general`).
 
 ---
 

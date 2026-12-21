@@ -234,7 +234,7 @@ const TOOL_DEFINITIONS = [
   {
     name: 'mine_git_history_memories',
     description:
-      'Deterministic Git commit signal scanner (/kc-archeology). Scans recent non-merge commits for bug fixes, reverts, workarounds, and resource issues, returning structured commit records for host-agent analysis.',
+      'Deterministic Git commit signal scanner (/kc-bootstrap history). Scans recent non-merge commits for bug fixes, reverts, workarounds, and resource issues, returning structured commit records for host-agent analysis.',
     schema: z.object({
       workspaceRoot: workspaceRootField,
       maxCommits: z.number().int().min(1).max(500).optional().describe('Maximum commits to scan (integer 1 to 500, default: 100).'),
@@ -408,7 +408,7 @@ const TOOL_DEFINITIONS = [
   {
     name: 'detect_contradictions_and_drift',
     description:
-      'Deterministic codebase drift and overlapping-pair audit (/kc-drift). Detects staleness (>180d), missing/invalid verified dates, dangling overrides, broken related links, missing referenced config files, Node runtime mismatches, and high-similarity overlapping memory pairs for host-agent semantic contradiction adjudication.',
+      'Deterministic codebase drift and overlapping-pair audit (/kc-consolidate). Detects staleness (>180d), missing/invalid verified dates, dangling overrides, broken related links, missing referenced config files, Node runtime mismatches, and high-similarity overlapping memory pairs for host-agent semantic contradiction adjudication.',
     schema: z.object({
       workspaceRoot: workspaceRootField,
       domain: z.string().optional().describe('Optional category filter to isolate checks to a specific domain.'),
@@ -542,7 +542,7 @@ const TOOL_DEFINITIONS = [
   {
     name: 'dream_memory_consolidation',
     description:
-      'Deterministic vector clustering and always_load telemetry audit (/kc-dream). Clusters overlapping writable memories with exact cosine similarity statistics, embeddingProvider provenance, and always_load governance recommendations for host-agent synthesis.',
+      'Deterministic vector clustering and always_load telemetry audit (/kc-consolidate). Clusters overlapping writable memories with exact cosine similarity statistics, embeddingProvider provenance, and always_load governance recommendations for host-agent synthesis.',
     schema: z.object({
       domain: z.string().optional().describe('Optional category filter to isolate clustering to a specific domain.'),
       threshold: z.number().min(0).max(1).optional().describe('Cosine similarity threshold in [0.0, 1.0] for clustering (default: 0.65).'),
