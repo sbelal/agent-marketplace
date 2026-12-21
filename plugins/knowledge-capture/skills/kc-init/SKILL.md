@@ -87,7 +87,7 @@ When the developer provides a repository URL:
 Save the validated configuration:
 ```bash
 # Add or update team repository (omit --team-repo-slug to auto-derive slug from URL):
-node "<plugin-root>/bin/setup.js" --private-url "<validatedPrivateUrl>" --team-repo-url "<validatedTeamUrl>"
+node "<plugin-root>/bin/setup.js" --no-install --private-url "<validatedPrivateUrl>" --team-repo-url "<validatedTeamUrl>"
 
 # Or supply a custom slug explicitly:
 #   --team-repo-slug "<customSlug>"

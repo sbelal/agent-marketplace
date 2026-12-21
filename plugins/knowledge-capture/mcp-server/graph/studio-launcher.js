@@ -23,12 +23,42 @@ function sanitizeHtmlFileName(rawName) {
   return base;
 }
 
+function resolveNearestRealPath(targetPath) {
+  const resolved = path.resolve(targetPath);
+  let current = resolved;
+  const tail = [];
+  while (!fs.existsSync(current)) {
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    tail.unshift(path.basename(current));
+    current = parent;
+  }
+  const realBase = fs.existsSync(current) ? fs.realpathSync(current) : current;
+  return tail.length > 0 ? path.join(realBase, ...tail) : realBase;
+}
+
 function assertFileInDir(dirPath, filePath) {
   const resolvedDir = path.resolve(dirPath);
   const resolvedFile = path.resolve(filePath);
   const rel = path.relative(resolvedDir, resolvedFile);
   if (!rel || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
     throw new Error(`Security error: Studio artifact path "${filePath}" escapes "${resolvedDir}".`);
+  }
+
+  try {
+    const lstat = fs.lstatSync(resolvedFile);
+    if (lstat.isSymbolicLink() || !lstat.isFile()) {
+      throw new Error(`Security error: Studio artifact path "${filePath}" must not be a symlink or non-regular file.`);
+    }
+  } catch (err) {
+    if (err && err.code !== 'ENOENT') throw err;
+  }
+
+  const realDir = resolveNearestRealPath(resolvedDir);
+  const realFile = resolveNearestRealPath(resolvedFile);
+  const realRel = path.relative(realDir, realFile);
+  if (!realRel || realRel === '..' || realRel.startsWith('..' + path.sep) || path.isAbsolute(realRel)) {
+    throw new Error(`Security error: Studio artifact realpath "${realFile}" escapes "${realDir}".`);
   }
   return resolvedFile;
 }
@@ -66,7 +96,7 @@ export async function renderVisualMemoryStudio(workspaceRoot = process.cwd(), op
   if (!artifactDir) {
     if (process.env.ANTIGRAVITY_CONVERSATION_ID) {
       const convId = String(process.env.ANTIGRAVITY_CONVERSATION_ID).trim();
-      if (!convId || convId.includes('..') || convId.includes('\0') || path.isAbsolute(convId)) {
+      if (!convId || convId.includes('..') || convId.includes('\0') || convId.includes('/') || convId.includes('\\') || path.isAbsolute(convId)) {
         artifactDir = path.join(paths.baseDir, 'artifacts');
       } else {
         const appDataBase = process.env.GEMINI_APP_DATA_DIR || path.join(os.homedir(), '.gemini', 'jetski');
@@ -136,13 +166,14 @@ export async function renderVisualMemoryStudio(workspaceRoot = process.cwd(), op
   let htmlWriteError = null;
   try {
     fs.mkdirSync(artifactDir, { recursive: true });
+    assertFileInDir(artifactDir, resolvedHtmlPath);
     fs.writeFileSync(resolvedHtmlPath, htmlContent, 'utf8');
     htmlWritten = true;
   } catch (err1) {
     try {
       const fallbackDir = path.join(paths.baseDir, 'artifacts');
-      const fallbackPath = assertFileInDir(fallbackDir, path.join(fallbackDir, htmlFileName));
       fs.mkdirSync(fallbackDir, { recursive: true });
+      const fallbackPath = assertFileInDir(fallbackDir, path.join(fallbackDir, htmlFileName));
       fs.writeFileSync(fallbackPath, htmlContent, 'utf8');
       resolvedHtmlPath = fallbackPath;
       htmlWritten = true;

@@ -128,17 +128,45 @@ function resolveDefaultBranch(repoPath, localBranches, currentBranch) {
 function fetchMergedPRBranches(repoPath) {
   const res = runCmd(
     'gh',
-    ['pr', 'list', '--state', 'merged', '--limit', '200', '--json', 'headRefName'],
+    ['pr', 'list', '--state', 'merged', '--limit', '200', '--json', 'headRefName,headRefOid'],
     repoPath
   );
-  if (!res.ok || !res.stdout) return new Set();
+  if (!res.ok || !res.stdout) return new Map();
   try {
     const arr = JSON.parse(res.stdout);
-    if (!Array.isArray(arr)) return new Set();
-    return new Set(arr.map(x => x && x.headRefName).filter(Boolean));
+    if (!Array.isArray(arr)) return new Map();
+    const map = new Map();
+    for (const item of arr) {
+      const refName = typeof item?.headRefName === 'string' ? item.headRefName.trim() : '';
+      const refOid = typeof item?.headRefOid === 'string' ? item.headRefOid.trim().toLowerCase() : '';
+      if (!refName || !/^[0-9a-f]{7,64}$/.test(refOid)) continue;
+      if (!map.has(refName)) map.set(refName, new Set());
+      map.get(refName).add(refOid);
+    }
+    return map;
   } catch {
-    return new Set();
+    return new Map();
   }
+}
+
+function isBranchTipMergedInPR(repoPath, branchName, mergedOids) {
+  if (!mergedOids || typeof mergedOids[Symbol.iterator] !== 'function') return false;
+  const oids = Array.from(mergedOids)
+    .map(v => (typeof v === 'string' ? v.trim().toLowerCase() : ''))
+    .filter(v => /^[0-9a-f]{7,64}$/.test(v));
+  if (oids.length === 0) return false;
+
+  const tipRes = git(repoPath, 'rev-parse', '--verify', `refs/heads/${branchName}`);
+  if (!tipRes.ok || !tipRes.stdout) return false;
+  const localTip = tipRes.stdout.trim().toLowerCase();
+  if (!localTip) return false;
+
+  if (oids.includes(localTip)) return true;
+  for (const oid of oids) {
+    const anc = git(repoPath, 'merge-base', '--is-ancestor', localTip, oid);
+    if (anc.ok) return true;
+  }
+  return false;
 }
 
 export function syncSingleRepo(repoPath, options = {}) {
@@ -268,12 +296,18 @@ export function syncSingleRepo(repoPath, options = {}) {
     }
   }
 
-  let squashMergedPRs = new Set();
+  const fetchMergedPRBranchesFn = typeof options.fetchMergedPRBranchesFn === 'function'
+    ? options.fetchMergedPRBranchesFn
+    : fetchMergedPRBranches;
+  let squashMergedPRs = new Map();
   const nonDefaultRemaining = branchesNow.filter(
     b => b !== defaultBranch && !regularMerged.has(b) && !worktreeBranches.has(b)
   );
   if (includeSquashMerged && hasOrigin && nonDefaultRemaining.length > 0) {
-    squashMergedPRs = fetchMergedPRBranches(repoPath);
+    const fetched = fetchMergedPRBranchesFn(repoPath);
+    if (fetched instanceof Map) {
+      squashMergedPRs = fetched;
+    }
   }
 
   const deletedBranches = [];
@@ -288,7 +322,7 @@ export function syncSingleRepo(repoPath, options = {}) {
         const del = git(repoPath, 'branch', '-d', br);
         if (del.ok) deletedBranches.push(br);
       }
-    } else if (includeSquashMerged && squashMergedPRs.has(br)) {
+    } else if (includeSquashMerged && isBranchTipMergedInPR(repoPath, br, squashMergedPRs.get(br))) {
       if (dryRun) {
         wouldDeleteBranches.push(br);
       } else {

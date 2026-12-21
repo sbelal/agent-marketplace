@@ -675,7 +675,39 @@ class OrderedStdioTransport {
         return;
       }
 
-      const hasId = parsed.id !== undefined && parsed.id !== null;
+      const isValidId = (id) => typeof id === 'string' || (typeof id === 'number' && Number.isInteger(id));
+      const hasRawId = parsed.id !== undefined && parsed.id !== null;
+      if (hasRawId && !isValidId(parsed.id)) {
+        this._requestQueue = this._requestQueue.then(() =>
+          this._writeRaw({
+            jsonrpc: '2.0',
+            id: null,
+            error: {
+              code: ErrorCode.InvalidRequest,
+              message: 'Invalid Request: id must be a string or integer'
+            }
+          })
+        );
+        return;
+      }
+
+      const hasId = hasRawId && isValidId(parsed.id);
+      const replyId = hasId ? parsed.id : null;
+
+      if (parsed.jsonrpc !== '2.0') {
+        this._requestQueue = this._requestQueue.then(() =>
+          this._writeRaw({
+            jsonrpc: '2.0',
+            id: replyId,
+            error: {
+              code: ErrorCode.InvalidRequest,
+              message: 'Invalid Request: jsonrpc must be "2.0"'
+            }
+          })
+        );
+        return;
+      }
+
       const isClientResponse = !parsed.method && hasId && ('result' in parsed || 'error' in parsed);
 
       // Dispatch client responses immediately so server-to-client requests (e.g. roots/list)
@@ -689,7 +721,13 @@ class OrderedStdioTransport {
         return;
       }
 
-      if (typeof parsed.method !== 'string') {
+      if (
+        typeof parsed.method !== 'string' ||
+        parsed.method.length === 0 ||
+        'result' in parsed ||
+        'error' in parsed ||
+        (parsed.params !== undefined && (parsed.params === null || typeof parsed.params !== 'object' || Array.isArray(parsed.params)))
+      ) {
         if (hasId) {
           this._requestQueue = this._requestQueue.then(() =>
             this._writeRaw({
@@ -707,14 +745,14 @@ class OrderedStdioTransport {
 
       if (parsed.method === 'initialize') {
         if (parsed.params && typeof parsed.params === 'object' && !Array.isArray(parsed.params)) {
-          if (!parsed.params.clientInfo || typeof parsed.params.clientInfo !== 'object') {
+          if (!parsed.params.clientInfo || typeof parsed.params.clientInfo !== 'object' || Array.isArray(parsed.params.clientInfo)) {
             parsed.params = {
-              clientInfo: { name: 'unknown-client', version: '0.0.0' },
-              ...parsed.params
+              ...parsed.params,
+              clientInfo: { name: 'unknown-client', version: '0.0.0' }
             };
           }
-          if (!parsed.params.capabilities || typeof parsed.params.capabilities !== 'object') {
-            parsed.params = { capabilities: {}, ...parsed.params };
+          if (!parsed.params.capabilities || typeof parsed.params.capabilities !== 'object' || Array.isArray(parsed.params.capabilities)) {
+            parsed.params = { ...parsed.params, capabilities: {} };
           }
         }
         this.onInitializeMessage?.();
@@ -735,9 +773,13 @@ class OrderedStdioTransport {
       this._requestQueue = this._requestQueue.then(
         () =>
           new Promise((resolve) => {
+            if (typeof this.onmessage !== 'function') {
+              resolve();
+              return;
+            }
             this._pendingReplyResolvers.set(parsed.id, resolve);
             try {
-              this.onmessage?.(parsed);
+              this.onmessage(parsed);
             } catch (err) {
               this._pendingReplyResolvers.delete(parsed.id);
               this.onerror?.(err instanceof Error ? err : new Error(String(err)));

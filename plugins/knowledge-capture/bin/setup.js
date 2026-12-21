@@ -200,10 +200,12 @@ export function setupEnvironment(options = {}) {
         if (!options.silent) {
           console.log('\n\x1b[36mInstalling @xenova/transformers in MCP server for Local ONNX...\x1b[0m');
         }
-        execFileSync('npm', ['install', '--no-audit', '--no-fund', '@xenova/transformers'], {
+        const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+        execFileSync(npmCmd, ['install', '--no-package-lock', '--no-audit', '--no-fund', '--omit=dev'], {
           cwd: mcpServerDir,
           stdio: options.silent ? 'ignore' : 'inherit',
           shell: process.platform === 'win32',
+          windowsHide: true,
           timeout: 120000
         });
       }

@@ -43,17 +43,19 @@ export function ingestTeamAdr(workspaceRoot, adrFilePath, options = {}) {
   if (!stat.isFile()) {
     throw new Error(`ADR path is not a regular file: ${resolvedAdrPath}`);
   }
+  const realAdr = fs.realpathSync(resolvedAdrPath);
   if (safeOpts.allowExternalPath !== true && fs.existsSync(resolvedWorkspace)) {
     const realWs = fs.realpathSync(resolvedWorkspace);
-    const realAdr = fs.realpathSync(resolvedAdrPath);
     const realRel = path.relative(realWs, realAdr);
     if (!realRel || realRel === '..' || realRel.startsWith('..' + path.sep) || path.isAbsolute(realRel)) {
       throw new Error(`Security error: ADR symlink resolves outside workspace "${realWs}".`);
     }
   }
   const ext = path.extname(resolvedAdrPath).toLowerCase();
-  if (!ALLOWED_ADR_EXTENSIONS.has(ext)) {
-    throw new Error(`Unsupported ADR file extension "${ext || '(none)'}". Expected .md, .markdown, or .txt.`);
+  const realExt = path.extname(realAdr).toLowerCase();
+  if (!ALLOWED_ADR_EXTENSIONS.has(ext) || !ALLOWED_ADR_EXTENSIONS.has(realExt)) {
+    const badExt = !ALLOWED_ADR_EXTENSIONS.has(ext) ? ext : realExt;
+    throw new Error(`Unsupported ADR file extension "${badExt || '(none)'}". Expected .md, .markdown, or .txt.`);
   }
   if (stat.size > MAX_ADR_BYTES) {
     throw new Error(`ADR file exceeds maximum allowed size of ${MAX_ADR_BYTES} bytes.`);

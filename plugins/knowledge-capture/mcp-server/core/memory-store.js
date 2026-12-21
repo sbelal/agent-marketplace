@@ -1076,12 +1076,27 @@ export function saveMemoryEntry(workspaceRoot, params = {}) {
   }
 
   const lp = createLayerProvider(workspaceRoot);
-  const isSameSlugUpdate = !cleanOldSlug || cleanOldSlug.toLowerCase() === cleanSlug.toLowerCase();
   const existingMatch = lp.findMemoryFile(cleanSlug, normLayer);
+  const isCanonicalSameSlug = Boolean(
+    existingMatch &&
+    existingMatch.slug &&
+    stripMdExt(existingMatch.slug).toLowerCase() === cleanSlug.toLowerCase()
+  );
   let targetFile = path.join(targetDir, `${cleanSlug}.md`);
 
+  if (existingMatch && !isCanonicalSameSlug) {
+    const sameFlatCollision =
+      path.resolve(existingMatch.path).toLowerCase() === path.resolve(targetFile).toLowerCase() ||
+      isSameInode(existingMatch.path, targetFile);
+    if (sameFlatCollision) {
+      throw new Error(
+        `Cannot save memory '${cleanSlug}': file '${path.basename(existingMatch.path)}' belongs to memory '${existingMatch.slug}'. Rename or delete '${existingMatch.slug}' first.`
+      );
+    }
+  }
+
   if (
-    existingMatch &&
+    isCanonicalSameSlug &&
     path.dirname(path.resolve(existingMatch.path)) !== path.resolve(targetDir) &&
     stripMdExt(existingMatch.path).toLowerCase() === cleanSlug.toLowerCase()
   ) {
@@ -1095,7 +1110,7 @@ export function saveMemoryEntry(workspaceRoot, params = {}) {
   const fileContent = serializeYamlFrontmatter(frontmatter, markdownBody);
   atomicWriteFileSync(targetFile, fileContent, 'utf8');
 
-  if (existingMatch && existingMatch.path !== targetFile && fs.existsSync(existingMatch.path)) {
+  if (isCanonicalSameSlug && existingMatch.path !== targetFile && fs.existsSync(existingMatch.path)) {
     if (!isSameInode(existingMatch.path, targetFile)) {
       fs.unlinkSync(existingMatch.path);
     } else if (path.basename(existingMatch.path) !== path.basename(targetFile)) {
@@ -1108,13 +1123,18 @@ export function saveMemoryEntry(workspaceRoot, params = {}) {
   let rewiredCount = 0;
   if (cleanOldSlug && cleanOldSlug.toLowerCase() !== cleanSlug.toLowerCase()) {
     const oldMatch = lp.findMemoryFile(cleanOldSlug, normLayer);
-    if (oldMatch && oldMatch.path !== targetFile && fs.existsSync(oldMatch.path)) {
+    const isCanonicalOldSlug = Boolean(
+      oldMatch &&
+      (!oldMatch.slug || stripMdExt(oldMatch.slug).toLowerCase() === cleanOldSlug.toLowerCase())
+    );
+    if (isCanonicalOldSlug && oldMatch.path !== targetFile && fs.existsSync(oldMatch.path)) {
       if (!isSameInode(oldMatch.path, targetFile)) {
         fs.unlinkSync(oldMatch.path);
       }
     }
     rewiredCount = rewireMemoryReferences(workspaceRoot, cleanOldSlug, cleanSlug, { scopeLayer: normLayer });
     if (
+      isCanonicalOldSlug &&
       oldMatch?.slug &&
       stripMdExt(oldMatch.slug).toLowerCase() !== cleanOldSlug.toLowerCase() &&
       stripMdExt(oldMatch.slug).toLowerCase() !== cleanSlug.toLowerCase()
@@ -1169,10 +1189,17 @@ export function mergeMemoryEntries(workspaceRoot, params = {}) {
   }
 
   const lp = createLayerProvider(workspaceRoot);
-  const resolvedSources = validatedSourceSlugs.map(cleanSrc => ({
-    cleanSrc,
-    match: lp.findMemoryFile(cleanSrc, normLayer)
-  }));
+  const resolvedSources = validatedSourceSlugs.map(cleanSrc => {
+    const rawMatch = lp.findMemoryFile(cleanSrc, normLayer);
+    const isCanonicalMatch = Boolean(
+      rawMatch &&
+      (!rawMatch.slug || stripMdExt(rawMatch.slug).toLowerCase() === cleanSrc.toLowerCase())
+    );
+    return {
+      cleanSrc,
+      match: isCanonicalMatch ? rawMatch : null
+    };
+  });
 
   let effectiveAlwaysLoad = alwaysLoad !== undefined
     ? parseBooleanFlag(alwaysLoad)
@@ -1251,6 +1278,13 @@ export function deleteMemoryEntry(workspaceRoot, params = {}) {
 
   if (!match || !fs.existsSync(match.path)) {
     return { success: false, message: `File '${cleanSlug}.md' not found in layer '${normLayer}'.` };
+  }
+
+  if (match.slug && stripMdExt(match.slug).toLowerCase() !== cleanSlug.toLowerCase()) {
+    return {
+      success: false,
+      message: `Refused to delete '${path.basename(match.path)}': file belongs to memory '${match.slug}', not '${cleanSlug}'.`
+    };
   }
 
   fs.unlinkSync(match.path);
